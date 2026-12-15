@@ -1,0 +1,65 @@
+apply plugin: 'java'
+defaultTasks 'jar', 'test'
+sourceSets.main.java.srcDirs = ['src/']
+sourceSets.test.java.srcDirs = ['test/']
+javadoc.enabled = false
+
+// Hyphanet runs on Java 8 and later, so Freechat must too. Since Java 9, "release" also checks that
+// only the API of Java 8 is used, which source and target compatibility alone do not.
+java { sourceCompatibility = targetCompatibility = JavaVersion.VERSION_1_8 }
+tasks.withType(JavaCompile) {
+	options.encoding = 'UTF-8'
+	if(JavaVersion.current().isJava9Compatible())
+		options.release = 8
+}
+
+// Only the unit tests' JUnit is downloaded. Its checksums are pinned in
+// gradle/verification-metadata.xml, so a tampered artifact fails the build.
+repositories { mavenCentral() }
+
+dependencies {
+	// fred and its dependencies: run fred's Gradle with "./gradlew jar copyRuntimeLibs" to produce
+	// this directory, or pass another one with -PfredOutput=...
+	// They are provided by the node at runtime, so they are not bundled in Freechat.jar.
+	compileOnly fileTree(dir: findProperty('fredOutput') ?: '../fred/build/output/', include: '*.jar')
+	testImplementation fileTree(dir: findProperty('fredOutput') ?: '../fred/build/output/',
+		include: '*.jar')
+	testImplementation 'junit:junit:4.13.2'
+}
+
+task getGitRevision(type: Exec) {
+	commandLine 'git', 'describe', '--always', '--abbrev=4', '--dirty'
+	standardOutput = new ByteArrayOutputStream()
+	ext.output = { return standardOutput.toString().trim() }
+}
+
+// plugins/Freechat/Version.properties, read by class Version.
+def generatedResources = layout.buildDirectory.dir('generated-resources/main')
+sourceSets.main.output.dir(generatedResources, builtBy: 'prepareVersionFile')
+task prepareVersionFile(dependsOn: getGitRevision) {
+	def versionFile = generatedResources.map { it.file('plugins/Freechat/Version.properties') }
+	outputs.file versionFile
+	outputs.upToDateWhen { false }
+	doLast {
+		// Properties.load() reads ISO 8859-1, and git revisions are ASCII.
+		versionFile.get().asFile.setText('git.revision=' + getGitRevision.output() + '\n',
+			'ISO-8859-1')
+	}
+}
+
+jar {
+	archiveBaseName = 'Freechat'
+	destinationDirectory = new File(projectDir, 'dist')
+	preserveFileTimestamps = false
+	reproducibleFileOrder = true
+	manifest { attributes('Plugin-Main-Class': 'plugins.Freechat.Freechat') }
+}
+
+test {
+	testLogging {
+		events 'passed', 'skipped', 'failed'
+		exceptionFormat = 'full'
+	}
+}
+
+clean { delete "${projectDir}/dist" }
