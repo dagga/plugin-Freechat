@@ -2,9 +2,24 @@
 # which Hyphanet supports. Modelled on the CI of plugin-Freetalk.
 name: CI
 on:
+  # Pushes to other branches are tested through their pull request, not twice.
   push:
+    branches: [master]
   pull_request:
   workflow_dispatch:
+
+env:
+  # Maven Central sometimes answers "429 Too Many Requests" to the GitHub runners, so the steps
+  # which download dependencies try up to 3 times, 60 s apart.
+  RETRY: |
+    retry() {
+      for attempt in 1 2 3 ; do
+        "$@" && return 0
+        echo "Attempt $attempt of 3 failed: $*"
+        [ $attempt -lt 3 ] && sleep 60
+      done
+      return 1
+    }
 
 jobs:
   build:
@@ -54,11 +69,12 @@ jobs:
       if: steps.cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
+        eval "$RETRY"
         cd "$GITHUB_WORKSPACE/fred"
         # "clean" runs on its own: fred's class Version is not in freenet.jar otherwise.
         ./gradlew clean
         # "copyRuntimeLibs" puts freenet.jar and its dependencies into build/output/.
-        ./gradlew jar copyRuntimeLibs -x test
+        retry ./gradlew jar copyRuntimeLibs -x test
 
     - name: Check out Freechat
       uses: actions/checkout@v4
@@ -73,7 +89,10 @@ jobs:
         cd "$GITHUB_WORKSPACE/plugin-Freechat"
         echo 'Checksums of the fred JARs:' ; sha256sum ../fred/build/output/*
         ./gradlew --version
-        ./gradlew clean jar test
+        eval "$RETRY"
+        # Compiling the tests downloads JUnit: retried. The tests themselves run only once.
+        retry ./gradlew clean jar compileTestJava
+        ./gradlew test
 
     - name: Upload Freechat.jar
       if: matrix.os == 'ubuntu-latest' && matrix.java-version == 8
