@@ -6,14 +6,17 @@ package plugins.Freechat.wot;
 import java.io.IOException;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 
 import freenet.clients.fcp.FCPPluginConnection;
 import freenet.clients.fcp.FCPPluginMessage;
@@ -31,18 +34,33 @@ import freenet.support.SimpleFieldSet;
  * It talks to WoT over the plugin FCP of fred, with
  * {@link PluginRespirator#connectToOtherPlugin(String, ClientSideFCPMessageHandler)} and the
  * asynchronous {@link FCPPluginConnection#send(FCPPluginMessage)}, as Freetalk does: the replies
- * arrive in a thread of fred, so no thread waits for WoT, which can stay busy for minutes while
- * it computes scores. One connection is kept, since fred closes it when it is garbage
- * collected, and opened again when WoT was unloaded or reloaded: a connection keeps sending to
- * the WoT it was opened to, even after it was unloaded.
+ * arrive in a thread of fred, so no thread of Freechat waits for WoT. One connection is kept,
+ * since fred closes it when it is garbage collected, and opened again when WoT was unloaded or
+ * reloaded: a connection keeps sending to the WoT it was opened to, even after it was unloaded.
+ *
+ * <h1>Busy WoT</h1>
+ * WoT handles each message in a thread of fred, which waits for the lock of WoT: all the
+ * messages sent here take it. While WoT computes scores, which can last minutes, each message
+ * keeps a thread of fred parked, even after its request timed out here. So that Freechat does
+ * not pile them up:
+ * <ul>
+ * <li>A request equal to one which waits for its reply is not sent again: the callers share
+ *     its result. At most one request waits per own identity and kind, plus one per identity
+ *     and own identity for {@link #getIdentity(String, String)}.</li>
+ * <li>Once a request timed out, WoT is busy: the new requests fail at once with
+ *     {@link WoTException.Kind#BUSY}, without being sent, until WoT replied to every request
+ *     which timed out, or {@link #DEFAULT_BUSY_MILLIS} after the last timeout in case a reply
+ *     was lost, or WoT was reloaded.</li>
+ * </ul>
  *
  * <h1>Results</h1>
- * Each request returns at once a {@link CompletableFuture}. It completes with the result, or
- * fails with a {@link WoTException} whose {@link WoTException.Kind} says why: WoT is not loaded,
- * it replied with an error, it did not reply within the timeout, and so on. A request never
- * blocks the caller. The callbacks of the future run in the thread which completes it, a thread
- * of fred or the timeout thread of this class: they must not block, else use the async methods
- * of the future with an executor.
+ * Each request returns at once a {@link CompletableFuture} of its own. It completes with the
+ * result, or fails with a {@link WoTException} whose {@link WoTException.Kind} says why: WoT is
+ * not loaded or busy, it replied with an error, it did not reply within the timeout... A
+ * request never blocks the caller. The callbacks of the future run in the thread which
+ * completes it, a thread of fred, the timeout thread of this class or the caller's: they must
+ * not block, else use the async methods of the future with an executor. The lists returned are
+ * unmodifiable, since callers may share them.
  *
  * <h1>Trust</h1>
  * This client only reads, except for {@link #addFreechatContext(String)}, which the user asks
@@ -63,6 +81,11 @@ public final class WoTClient {
 	 *  within seconds, unless it computes scores, which can last much longer. */
 	public static final long DEFAULT_TIMEOUT_MILLIS = TimeUnit.MINUTES.toMillis(1);
 
+	/** How long WoT stays busy at most after the last timeout, if a reply to a request which
+	 *  timed out never arrives: WoT replies to every message, but a reply may be lost when WoT
+	 *  is unloaded, for example. */
+	public static final long DEFAULT_BUSY_MILLIS = TimeUnit.MINUTES.toMillis(10);
+
 	/**
 	 * Opens the connections to WoT. An interface so that the tests can replace the node.
 	 */
@@ -80,70 +103,101 @@ public final class WoTClient {
 	}
 
 	/** Turns the params of a successful reply into the result of a request. */
-	private interface ReplyParser<T> {
+	interface ReplyParser<T> {
 		T parse(SimpleFieldSet params) throws WoTException;
 	}
 
 	/** A request sent to WoT whose reply has not arrived yet. */
 	private static final class Request<T> {
+		/** The "Message" of the request. */
 		final String message;
+		/** Equal for the requests which WoT would answer the same: see {@link WoTClient}. */
+		final String key;
 		final String expectedReply;
 		final ReplyParser<T> parser;
 		/** The identity which the request is about, null if none. */
 		final String identityID;
 		/** The own identity of the request, null if none. */
 		final String ownIdentityID;
+		/** Shared by the callers: each one gets a future of its own, see {@link #share()}. */
 		final CompletableFuture<T> result = new CompletableFuture<T>();
-		/** Null until scheduled, see {@link WoTClient#send(SimpleFieldSet, String,
-		 *  ReplyParser)}. */
-		volatile ScheduledFuture<?> timeout;
+		/** The identifier of the FCP message; set before sending, under the lock. */
+		String identifier;
+		/** Set before sending, under the lock. */
+		ScheduledFuture<?> timeout;
 
-		Request(String message, String expectedReply, ReplyParser<T> parser, String identityID,
-				String ownIdentityID) {
-			this.message = message;
+		Request(SimpleFieldSet params, String key, String expectedReply, ReplyParser<T> parser,
+				String identityID, String ownIdentityID) {
+			this.message = params.get("Message");
+			this.key = key;
 			this.expectedReply = expectedReply;
 			this.parser = parser;
 			this.identityID = identityID;
 			this.ownIdentityID = ownIdentityID;
 		}
 
+		/**
+		 * Completes the result with the reply. Called once, without holding the lock.
+		 *
+		 * @throws Error If the parser threw it, after failing the result: an Error must not
+		 *     leave the callers waiting forever, nor be swallowed.
+		 */
 		void complete(FCPPluginMessage reply) {
-			cancelTimeout();
 			try {
-				SimpleFieldSet params =
-					WoTReplyParser.checkReply(message, expectedReply, identityID,
-						ownIdentityID, reply);
-				result.complete(parser.parse(params));
+				SimpleFieldSet replyParams = WoTReplyParser.checkReply(message, expectedReply,
+					identityID, ownIdentityID, reply);
+				result.complete(parser.parse(replyParams));
 			} catch(WoTException e) {
 				result.completeExceptionally(e);
-			} catch(RuntimeException e) {
+			} catch(Throwable t) {
 				result.completeExceptionally(new WoTException(WoTException.Kind.BAD_REPLY,
-					"Cannot parse the reply to " + message, e));
+					"Cannot parse the reply to " + message, t));
+				if(t instanceof Error)
+					throw (Error)t;
+			} finally {
+				cancelTimeout();
 			}
 		}
 
+		/** Fails the result. Called without holding the lock. */
 		void fail(WoTException e) {
-			cancelTimeout();
 			result.completeExceptionally(e);
+			cancelTimeout();
 		}
 
 		private void cancelTimeout() {
-			ScheduledFuture<?> t = timeout;
+			ScheduledFuture<?> t;
+			synchronized(this) {
+				t = timeout;
+			}
 			if(t != null)
 				t.cancel(false);
+		}
+
+		/** A future of the caller's own, so that a caller who completes or cancels it does not
+		 *  change the result of the others. */
+		CompletableFuture<T> share() {
+			final CompletableFuture<T> mine = new CompletableFuture<T>();
+			result.whenComplete(new BiConsumer<T, Throwable>() {
+				@Override
+				public void accept(T value, Throwable failure) {
+					if(failure != null)
+						mine.completeExceptionally(failure);
+					else
+						mine.complete(value);
+				}
+			});
+			return mine;
 		}
 	}
 
 	private final Connector connector;
 	private final long timeoutMillis;
+	private final long busyMillis;
 
 	/** Fails the requests which WoT did not answer in time. A thread of our own: fred's Ticker
 	 *  would tie the tests to a node. */
 	private final ScheduledThreadPoolExecutor timeouts;
-
-	/** Key: the identifier of the FCP message of the request. */
-	private final ConcurrentHashMap<String, Request<?>> requests =
-		new ConcurrentHashMap<String, Request<?>>();
 
 	private final ClientSideFCPMessageHandler handler = new ClientSideFCPMessageHandler() {
 		@Override
@@ -153,15 +207,30 @@ public final class WoTClient {
 		}
 	};
 
-	/** Protects {@link #connection} and {@link #connectedWoT}. */
-	private final Object connectionLock = new Object();
+	/** Protects all the fields below. No future is completed while holding it. */
+	private final Object lock = new Object();
+
+	/** The requests waiting for their reply. Key: the identifier of their FCP message. */
+	private final HashMap<String, Request<?>> requests = new HashMap<String, Request<?>>();
+
+	/** The same requests. Key: {@link Request#key}. */
+	private final HashMap<String, Request<?>> requestsByKey = new HashMap<String, Request<?>>();
+
+	/** The identifiers of the requests which timed out and whose reply has not arrived yet.
+	 *  WoT is busy while it is not empty, see {@link #isBusy(long)}. */
+	private final HashSet<String> timedOut = new HashSet<String>();
+
+	/** When the last request timed out, in the milliseconds of {@link #now()}. */
+	private long lastTimeout;
+
 	/** Null if there is none. */
 	private FCPPluginConnection connection;
+
 	/** The WoT which {@link #connection} was opened to. Weak, not to keep an unloaded WoT in
 	 *  memory. */
 	private WeakReference<Object> connectedWoT;
 
-	private volatile boolean terminated;
+	private boolean terminated;
 
 	/** A client of the WoT of the node, with the {@link #DEFAULT_TIMEOUT_MILLIS}. */
 	public WoTClient(PluginRespirator pr) {
@@ -181,16 +250,17 @@ public final class WoTClient {
 					throws PluginNotFoundException {
 				return pr.connectToOtherPlugin(WOT_PLUGIN_NAME, handler);
 			}
-		}, timeoutMillis);
+		}, timeoutMillis, DEFAULT_BUSY_MILLIS);
 	}
 
-	WoTClient(Connector connector, long timeoutMillis) {
+	WoTClient(Connector connector, long timeoutMillis, long busyMillis) {
 		if(connector == null)
 			throw new NullPointerException();
-		if(timeoutMillis <= 0)
-			throw new IllegalArgumentException("timeoutMillis must be positive");
+		if(timeoutMillis <= 0 || busyMillis <= 0)
+			throw new IllegalArgumentException("The delays must be positive");
 		this.connector = connector;
 		this.timeoutMillis = timeoutMillis;
+		this.busyMillis = busyMillis;
 		timeouts = new ScheduledThreadPoolExecutor(1, new ThreadFactory() {
 			@Override
 			public Thread newThread(Runnable r) {
@@ -209,11 +279,11 @@ public final class WoTClient {
 	public CompletableFuture<List<OwnIdentity>> getOwnIdentities() {
 		SimpleFieldSet params = new SimpleFieldSet(true);
 		params.putOverwrite("Message", "GetOwnIdentities");
-		return send(params, "OwnIdentities", null, null,
+		return request(params, "GetOwnIdentities", "OwnIdentities", null, null,
 				new ReplyParser<List<OwnIdentity>>() {
 			@Override
 			public List<OwnIdentity> parse(SimpleFieldSet reply) throws WoTException {
-				return WoTReplyParser.parseOwnIdentities(reply);
+				return Collections.unmodifiableList(WoTReplyParser.parseOwnIdentities(reply));
 			}
 		});
 	}
@@ -236,7 +306,8 @@ public final class WoTClient {
 		params.putOverwrite("Message", "AddContext");
 		params.putOverwrite("Identity", ownIdentityID);
 		params.putOverwrite("Context", CONTEXT);
-		return send(params, "ContextAdded", null, ownIdentityID, new ReplyParser<Void>() {
+		return request(params, "AddContext\n" + ownIdentityID, "ContextAdded", null,
+				ownIdentityID, new ReplyParser<Void>() {
 			@Override
 			public Void parse(SimpleFieldSet reply) {
 				return null;
@@ -265,8 +336,8 @@ public final class WoTClient {
 		params.putOverwrite("Selection", "+");
 		params.putOverwrite("Context", CONTEXT);
 		params.put("WantTrustValues", false);
-		return send(params, "Identities", null, ownIdentityID,
-				new ReplyParser<List<Identity>>() {
+		return request(params, "GetIdentitiesByScore\n" + ownIdentityID, "Identities", null,
+				ownIdentityID, new ReplyParser<List<Identity>>() {
 			@Override
 			public List<Identity> parse(SimpleFieldSet reply) throws WoTException {
 				List<Identity> members = new ArrayList<Identity>();
@@ -278,16 +349,16 @@ public final class WoTClient {
 					else
 						Logger.warning(WoTClient.this, "WoT listed a non-member: " + identity);
 				}
-				return members;
+				return Collections.unmodifiableList(members);
 			}
 		});
 	}
 
 	/**
 	 * Gets one identity, with its Score from the given own identity, for example one read in
-	 * the "Seen" entries of an edition (protocol, section 6.1). It may be any identity: use
-	 * {@link Identity#isAcceptedMember()} to know whether Freechat may follow it. WoT message
-	 * "GetIdentity".
+	 * the "Seen" entries of an edition (protocol, section 6.1). It may be any identity, even an
+	 * own one: use {@link Identity#isAcceptedMember()} to know whether Freechat may follow it.
+	 * WoT message "GetIdentity".
 	 *
 	 * @return Fails with {@link WoTException.Kind#UNKNOWN_IDENTITY} if WoT does not know the
 	 *     identity, or with {@link WoTException.Kind#UNKNOWN_OWN_IDENTITY} if the own identity
@@ -307,8 +378,8 @@ public final class WoTClient {
 		params.putOverwrite("Message", "GetIdentity");
 		params.putOverwrite("Identity", identityID);
 		params.putOverwrite("Truster", ownIdentityID);
-		return send(params, "Identity", identityID, ownIdentityID,
-				new ReplyParser<Identity>() {
+		return request(params, "GetIdentity\n" + identityID + "\n" + ownIdentityID, "Identity",
+				identityID, ownIdentityID, new ReplyParser<Identity>() {
 			@Override
 			public Identity parse(SimpleFieldSet reply) throws WoTException {
 				return WoTReplyParser.parseIdentity(reply, ownIdentityID);
@@ -322,30 +393,34 @@ public final class WoTClient {
 	 * arrive afterwards are ignored.
 	 */
 	public void terminate() {
-		terminated = true;
-		synchronized(connectionLock) {
+		List<Request<?>> pending;
+		synchronized(lock) {
+			terminated = true;
 			connection = null;
 			connectedWoT = null;
+			pending = new ArrayList<Request<?>>(requests.values());
+			requests.clear();
+			requestsByKey.clear();
+			timedOut.clear();
 		}
 		timeouts.shutdownNow();
-		for(String identifier : requests.keySet()) {
-			Request<?> request = requests.remove(identifier);
-			if(request != null) {
-				request.fail(new WoTException(WoTException.Kind.TERMINATED,
-					request.message + " was not answered before the termination"));
-			}
+		for(Request<?> request : pending) {
+			request.fail(new WoTException(WoTException.Kind.TERMINATED,
+				request.message + " was not answered before the termination"));
 		}
 	}
 
 	/** The number of requests waiting for their reply. For the tests. */
 	int getPendingRequestCount() {
-		return requests.size();
+		synchronized(lock) {
+			return requests.size();
+		}
 	}
 
 	/**
 	 * Whether an ID can be sent to WoT. It may still be unknown there: this only refuses what
-	 * would break the FCP message, since SimpleFieldSet throws on a line feed. An edition may
-	 * carry any text in its "Seen" entries.
+	 * would break the FCP message, since SimpleFieldSet throws on a line feed, and the keys of
+	 * {@link Request#key}. An edition may carry any text in its "Seen" entries.
 	 */
 	static boolean isValidID(String id) {
 		if(id.isEmpty())
@@ -361,118 +436,167 @@ public final class WoTClient {
 	/** Fails without asking WoT: it cannot know an ID which {@link #isValidID(String)}
 	 *  refuses. */
 	private static <T> CompletableFuture<T> invalidID(String message, WoTException.Kind kind) {
+		return failed(new WoTException(kind, "Not sending " + message + ": invalid identity ID"));
+	}
+
+	private static <T> CompletableFuture<T> failed(WoTException e) {
 		CompletableFuture<T> result = new CompletableFuture<T>();
-		result.completeExceptionally(new WoTException(kind, "Not sending " + message
-			+ ": invalid identity ID"));
+		result.completeExceptionally(e);
 		return result;
 	}
 
 	/**
-	 * Sends a request to WoT. Does not wait.
+	 * Sends a request to WoT, unless an equal one waits for its reply already: the caller then
+	 * shares its result. Does not wait. Package-private for the tests.
 	 *
+	 * @param key Equal for the requests which WoT would answer the same.
 	 * @param expectedReply The "Message" of the reply of WoT on success.
 	 * @param identityID The identity which the request is about, null if none.
 	 * @param ownIdentityID The own identity of the request, null if none.
 	 */
-	private <T> CompletableFuture<T> send(SimpleFieldSet params, String expectedReply,
+	<T> CompletableFuture<T> request(SimpleFieldSet params, String key, String expectedReply,
 			String identityID, String ownIdentityID, ReplyParser<T> parser) {
-		final Request<T> request = new Request<T>(params.get("Message"), expectedReply, parser,
+		final Request<T> request = new Request<T>(params, key, expectedReply, parser,
 			identityID, ownIdentityID);
-		if(terminated) {
-			request.fail(new WoTException(WoTException.Kind.TERMINATED,
-				"Not sending " + request.message + ": terminated"));
-			return request.result;
-		}
-
-		final FCPPluginConnection c;
-		try {
-			c = getConnection();
-		} catch(WoTException e) {
-			request.fail(e);
-			return request.result;
-		}
-
-		FCPPluginMessage message = FCPPluginMessage.construct(params, null);
-		final String identifier = message.identifier;
-		// Before sending: the reply may arrive before send() returns.
-		requests.put(identifier, request);
-		try {
-			request.timeout = timeouts.schedule(new Runnable() {
-				@Override
-				public void run() {
-					onTimeout(identifier, request);
-				}
-			}, timeoutMillis, TimeUnit.MILLISECONDS);
-		} catch(RejectedExecutionException e) {
-			// terminate() shut the executor down meanwhile.
-			if(requests.remove(identifier, request)) {
-				request.fail(new WoTException(WoTException.Kind.TERMINATED,
+		FCPPluginMessage message;
+		FCPPluginConnection c;
+		synchronized(lock) {
+			if(terminated) {
+				return failed(new WoTException(WoTException.Kind.TERMINATED,
 					"Not sending " + request.message + ": terminated"));
 			}
-			return request.result;
+
+			@SuppressWarnings("unchecked")
+			Request<T> pending = (Request<T>)requestsByKey.get(key);
+			if(pending != null)
+				return pending.share();
+
+			try {
+				c = getConnection();
+			} catch(WoTException e) {
+				return failed(e);
+			}
+
+			if(isBusy(now())) {
+				return failed(new WoTException(WoTException.Kind.BUSY, "Not sending "
+					+ request.message + ": WoT did not reply yet to a request which timed out"));
+			}
+
+			message = FCPPluginMessage.construct(params, null);
+			final String identifier = message.identifier;
+			ScheduledFuture<?> timeout;
+			try {
+				timeout = timeouts.schedule(new Runnable() {
+					@Override
+					public void run() {
+						onTimeout(identifier);
+					}
+				}, timeoutMillis, TimeUnit.MILLISECONDS);
+			} catch(RejectedExecutionException e) {
+				// Only after terminate(), which sets terminated first: cannot happen.
+				return failed(new WoTException(WoTException.Kind.TERMINATED,
+					"Not sending " + request.message + ": terminated"));
+			}
+			synchronized(request) {
+				request.identifier = identifier;
+				request.timeout = timeout;
+			}
+			// Before sending: the reply may arrive before send() returns.
+			requests.put(identifier, request);
+			requestsByKey.put(key, request);
 		}
 
+		CompletableFuture<T> result = request.share();
 		try {
 			c.send(message);
 		} catch(IOException e) {
 			// fred: the connection is dead for ever, usually because WoT was unloaded.
 			Logger.warning(this, "Sending " + request.message + " to WoT failed", e);
-			disconnect(c);
-			if(requests.remove(identifier, request)) {
+			boolean removed;
+			synchronized(lock) {
+				removed = remove(request);
+				if(connection == c) {
+					connection = null;
+					connectedWoT = null;
+				}
+			}
+			if(removed) {
 				request.fail(new WoTException(WoTException.Kind.DISCONNECTED,
 					"Sending " + request.message + " failed", e));
 			}
 		}
-		return request.result;
+		return result;
 	}
 
 	/**
 	 * Returns the connection to WoT, after opening a new one if there is none or if WoT was
 	 * reloaded since. The requests sent on a replaced connection are left to their reply or
-	 * their timeout.
+	 * their timeout. A reloaded WoT is not busy. Must be called while holding the lock.
 	 *
 	 * @throws WoTException {@link WoTException.Kind#NOT_LOADED} if WoT is not loaded.
 	 */
 	private FCPPluginConnection getConnection() throws WoTException {
-		synchronized(connectionLock) {
-			try {
-				Object wot = connector.getLoadedWoT();
-				if(connection == null || connectedWoT.get() != wot) {
-					if(connection != null)
-						Logger.normal(this, "WoT was reloaded, connecting again");
-					connection = null;
-					connectedWoT = null;
-					FCPPluginConnection c = connector.connect(handler);
-					connection = c;
-					connectedWoT = new WeakReference<Object>(wot);
+		try {
+			Object wot = connector.getLoadedWoT();
+			if(connection == null || connectedWoT.get() != wot) {
+				if(connection != null) {
+					Logger.normal(this, "WoT was reloaded, connecting again");
+					timedOut.clear();
 				}
-				return connection;
-			} catch(PluginNotFoundException e) {
 				connection = null;
 				connectedWoT = null;
-				throw new WoTException(WoTException.Kind.NOT_LOADED,
-					"The Web of Trust plugin is not loaded");
+				FCPPluginConnection c = connector.connect(handler);
+				connection = c;
+				connectedWoT = new WeakReference<Object>(wot);
 			}
+			return connection;
+		} catch(PluginNotFoundException e) {
+			connection = null;
+			connectedWoT = null;
+			throw new WoTException(WoTException.Kind.NOT_LOADED,
+				"The Web of Trust plugin is not loaded");
 		}
 	}
 
-	/** Drops the given connection, unless it was replaced already. */
-	private void disconnect(FCPPluginConnection c) {
-		synchronized(connectionLock) {
-			if(connection == c) {
-				connection = null;
-				connectedWoT = null;
-			}
-		}
+	/**
+	 * Whether WoT is busy: a request timed out, and WoT did not reply to it yet, so that a
+	 * thread of fred may still wait for its lock. Ends at the latest {@link #busyMillis} after
+	 * the last timeout. Must be called while holding the lock.
+	 */
+	private boolean isBusy(long now) {
+		if(timedOut.isEmpty())
+			return false;
+		if(now - lastTimeout < busyMillis)
+			return true;
+		Logger.warning(this, "WoT did not reply to " + timedOut.size() + " requests which "
+			+ "timed out " + busyMillis / 1000 + " s ago or more: sending requests again");
+		timedOut.clear();
+		return false;
 	}
 
-	private void onTimeout(String identifier, Request<?> request) {
-		if(requests.remove(identifier, request)) {
-			Logger.warning(this, "WoT did not reply to " + request.message + " within "
-				+ timeoutMillis + " ms");
-			request.fail(new WoTException(WoTException.Kind.TIMEOUT, "WoT did not reply to "
-				+ request.message + " within " + timeoutMillis + " ms"));
+	/** Removes a request waiting for its reply. Must be called while holding the lock.
+	 *  @return False if it was not waiting anymore. */
+	private boolean remove(Request<?> request) {
+		if(request.identifier == null || requests.get(request.identifier) != request)
+			return false;
+		requests.remove(request.identifier);
+		requestsByKey.remove(request.key);
+		return true;
+	}
+
+	private void onTimeout(String identifier) {
+		Request<?> request;
+		synchronized(lock) {
+			request = requests.get(identifier);
+			if(request == null || !remove(request))
+				return;
+			timedOut.add(identifier);
+			lastTimeout = now();
 		}
+		Logger.warning(this, "WoT did not reply to " + request.message + " within "
+			+ timeoutMillis + " ms: it is busy, sending no other request until it replies");
+		request.fail(new WoTException(WoTException.Kind.TIMEOUT, "WoT did not reply to "
+			+ request.message + " within " + timeoutMillis + " ms"));
 	}
 
 	/** Handles a message from WoT, in a thread of fred. */
@@ -483,9 +607,18 @@ public final class WoTClient {
 			return FCPPluginMessage.constructErrorReply(message, "NotSupported",
 				"Freechat does not handle messages from WoT");
 		}
-		Request<?> request = requests.remove(message.identifier);
+		Request<?> request;
+		synchronized(lock) {
+			request = requests.get(message.identifier);
+			if(request != null) {
+				remove(request);
+			} else if(timedOut.remove(message.identifier)) {
+				if(timedOut.isEmpty())
+					Logger.normal(this, "WoT replied to the requests which timed out");
+			}
+		}
 		if(request == null) {
-			// Timed out or terminated meanwhile.
+			// Timed out, or terminated meanwhile.
 			Logger.normal(this, "Ignoring a late reply from WoT: " + describe(message));
 			return null;
 		}
@@ -498,5 +631,10 @@ public final class WoTClient {
 	private static String describe(FCPPluginMessage message) {
 		return (message.params != null ? message.params.get("Message") : null)
 			+ " (identifier " + message.identifier + ", success " + message.success + ")";
+	}
+
+	/** A monotonic clock, in milliseconds: the timeouts must not follow changes of the date. */
+	private static long now() {
+		return TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
 	}
 }

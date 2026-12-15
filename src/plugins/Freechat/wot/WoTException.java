@@ -22,6 +22,12 @@ public final class WoTException extends Exception {
 		DISCONNECTED,
 		/** WoT did not reply in time. It may be busy, for example computing scores. */
 		TIMEOUT,
+		/**
+		 * The request was not sent: WoT did not reply yet to an earlier request which timed
+		 * out, so it is likely busy, and each request sent meanwhile would keep a thread of
+		 * fred waiting. Retrying later may succeed.
+		 */
+		BUSY,
 		/** WoT does not know the identity which the request is about, or its ID is invalid. */
 		UNKNOWN_IDENTITY,
 		/**

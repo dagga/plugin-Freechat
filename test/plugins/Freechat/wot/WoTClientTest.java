@@ -119,7 +119,8 @@ public final class WoTClientTest {
 	}
 
 	private final FakeWoT wot = new FakeWoT();
-	private WoTClient client = new WoTClient(wot, TimeUnit.SECONDS.toMillis(30));
+	private WoTClient client =
+		new WoTClient(wot, TimeUnit.SECONDS.toMillis(30), TimeUnit.MINUTES.toMillis(10));
 
 	@After
 	public void tearDown() {
@@ -286,7 +287,7 @@ public final class WoTClientTest {
 	@Test
 	public void testBadReplyFailsOnlyItsRequest() throws Exception {
 		CompletableFuture<List<OwnIdentity>> first = client.getOwnIdentities();
-		CompletableFuture<List<OwnIdentity>> second = client.getOwnIdentities();
+		CompletableFuture<List<Identity>> second = client.getMembers(WoTReplyParserTest.ALICE_ID);
 		FakeConnection c = wot.last();
 		SimpleFieldSet broken = WoTReplies.handleGetOwnIdentities(WoTReplyParserTest.alice());
 		broken.removeValue("RequestURI0");
@@ -294,7 +295,7 @@ public final class WoTClientTest {
 		assertFails(WoTException.Kind.BAD_REPLY, first);
 		assertFalse(second.isDone());
 
-		c.reply(WoTReplies.reply(c.sent.get(1), WoTReplies.handleGetOwnIdentities()));
+		c.reply(WoTReplies.reply(c.sent.get(1), WoTReplies.handleGetIdentitiesByScore()));
 		assertTrue(get(second).isEmpty());
 	}
 
@@ -311,11 +312,8 @@ public final class WoTClientTest {
 		assertTrue(get(result).isEmpty());
 	}
 
-	@Test
-	public void testTimeout() throws Exception {
-		client.terminate();
-		client = new WoTClient(wot, 50);
-		CompletableFuture<List<OwnIdentity>> result = client.getOwnIdentities();
+	/** Waits for the timeout of a request, and returns the FCP message which it sent. */
+	private FCPPluginMessage awaitTimeout(CompletableFuture<?> result) throws Exception {
 		FCPPluginMessage request = wot.last().lastSent();
 		try {
 			result.get(10, TimeUnit.SECONDS);
@@ -323,11 +321,168 @@ public final class WoTClientTest {
 		} catch(ExecutionException e) {
 			assertSame(WoTException.Kind.TIMEOUT, ((WoTException)e.getCause()).getKind());
 		}
+		return request;
+	}
+
+	@Test
+	public void testTimeout() throws Exception {
+		client.terminate();
+		client = new WoTClient(wot, 50, TimeUnit.MINUTES.toMillis(10));
+		CompletableFuture<List<OwnIdentity>> result = client.getOwnIdentities();
+		FCPPluginMessage request = awaitTimeout(result);
 		assertEquals(0, client.getPendingRequestCount());
 
 		// The late reply is ignored.
 		wot.last().reply(WoTReplies.reply(request, WoTReplies.handleGetOwnIdentities()));
 		assertFails(WoTException.Kind.TIMEOUT, result);
+	}
+
+	/** After a timeout, the thread of fred which handles the request may still wait for the
+	 *  lock of WoT: nothing is sent until WoT replied to it. */
+	@Test
+	public void testBusyAfterTimeoutUntilTheLateReply() throws Exception {
+		client.terminate();
+		client = new WoTClient(wot, 50, TimeUnit.MINUTES.toMillis(10));
+		FCPPluginMessage late = awaitTimeout(client.getOwnIdentities());
+		FakeConnection c = wot.last();
+
+		assertFails(WoTException.Kind.BUSY, client.getOwnIdentities());
+		assertFails(WoTException.Kind.BUSY, client.getMembers(WoTReplyParserTest.ALICE_ID));
+		assertFails(WoTException.Kind.BUSY,
+			client.getIdentity(WoTReplyParserTest.CAROL_ID, WoTReplyParserTest.ALICE_ID));
+		assertEquals(1, c.sent.size());
+
+		c.reply(WoTReplies.reply(late, WoTReplies.handleGetOwnIdentities()));
+		CompletableFuture<List<OwnIdentity>> result = client.getOwnIdentities();
+		assertEquals(2, c.sent.size());
+		c.replyToLast(WoTReplies.handleGetOwnIdentities());
+		assertTrue(get(result).isEmpty());
+	}
+
+	/** A request which was sent before the timeout keeps waiting for its reply, and callers
+	 *  still share it. */
+	@Test
+	public void testBusyDoesNotFailTheRequestsSentBefore() throws Exception {
+		client.terminate();
+		client = new WoTClient(wot, 1000, TimeUnit.MINUTES.toMillis(10));
+		CompletableFuture<List<OwnIdentity>> first = client.getOwnIdentities();
+		Thread.sleep(500);
+		CompletableFuture<List<Identity>> second = client.getMembers(WoTReplyParserTest.ALICE_ID);
+		awaitTimeout(first);
+		assertFalse(second.isDone());
+		CompletableFuture<List<Identity>> shared =
+			client.getMembers(WoTReplyParserTest.ALICE_ID);
+		wot.last().reply(WoTReplies.reply(wot.last().sent.get(1),
+			WoTReplies.handleGetIdentitiesByScore()));
+		assertTrue(get(second).isEmpty());
+		assertTrue(get(shared).isEmpty());
+		// Still busy: the reply to the request which timed out has not arrived.
+		assertFails(WoTException.Kind.BUSY, client.getOwnIdentities());
+	}
+
+	/** A reply may be lost, for example when WoT is unloaded: being busy ends after a while. */
+	@Test
+	public void testBusyEndsAfterADelay() throws Exception {
+		client.terminate();
+		client = new WoTClient(wot, 50, 1000);
+		awaitTimeout(client.getOwnIdentities());
+		assertFails(WoTException.Kind.BUSY, client.getOwnIdentities());
+		Thread.sleep(1200);
+		client.getOwnIdentities();
+		assertEquals(2, wot.last().sent.size());
+	}
+
+	/** A reloaded WoT is a new one, whose lock nobody waits for. */
+	@Test
+	public void testBusyEndsWhenWoTIsReloaded() throws Exception {
+		client.terminate();
+		client = new WoTClient(wot, 50, TimeUnit.MINUTES.toMillis(10));
+		awaitTimeout(client.getOwnIdentities());
+		assertFails(WoTException.Kind.BUSY, client.getOwnIdentities());
+		wot.loaded = new Object();
+		client.getOwnIdentities();
+		assertEquals(2, wot.connections.size());
+		assertEquals(1, wot.last().sent.size());
+	}
+
+	/** Equal requests in flight are sent once, so that WoT keeps one thread of fred waiting
+	 *  for them, not one per caller. */
+	@Test
+	public void testEqualRequestsAreSentOnce() throws Exception {
+		String alice = WoTReplyParserTest.ALICE_ID;
+		String bob = WoTReplyParserTest.BOB_ID;
+		String carol = WoTReplyParserTest.CAROL_ID;
+		CompletableFuture<Identity> carolForAlice1 = client.getIdentity(carol, alice);
+		CompletableFuture<Identity> carolForAlice2 = client.getIdentity(carol, alice);
+		CompletableFuture<Identity> carolForBob = client.getIdentity(carol, bob);
+		CompletableFuture<List<Identity>> members1 = client.getMembers(alice);
+		CompletableFuture<List<Identity>> members2 = client.getMembers(alice);
+		CompletableFuture<List<OwnIdentity>> own1 = client.getOwnIdentities();
+		CompletableFuture<List<OwnIdentity>> own2 = client.getOwnIdentities();
+		FakeConnection c = wot.last();
+		assertEquals(4, c.sent.size());
+		assertEquals(4, client.getPendingRequestCount());
+
+		FakeIdentity carolIdentity = WoTReplyParserTest.carol();
+		c.reply(WoTReplies.reply(c.sent.get(0), WoTReplies.handleGetIdentity(carolIdentity,
+			new FakeScore(WoTReplyParserTest.alice(), carolIdentity, 3, 1, 40))));
+		assertEquals(3, get(carolForAlice1).getScore());
+		assertSame(get(carolForAlice1), get(carolForAlice2));
+		assertFalse(carolForBob.isDone());
+
+		c.reply(WoTReplies.errorMessageFCP(c.sent.get(2),
+			"java.lang.RuntimeException: database closed"));
+		assertFails(WoTException.Kind.ERROR, members1);
+		assertFails(WoTException.Kind.ERROR, members2);
+
+		c.reply(WoTReplies.reply(c.sent.get(3), WoTReplies.handleGetOwnIdentities(
+			WoTReplyParserTest.alice())));
+		assertSame(get(own1), get(own2));
+		try {
+			get(own1).clear();
+			fail("A shared list must be unmodifiable");
+		} catch(UnsupportedOperationException e) {
+			// Expected
+		}
+
+		// Once answered, a request is sent again.
+		client.getOwnIdentities();
+		assertEquals(5, c.sent.size());
+	}
+
+	/** Each caller gets a future of its own: one who cancels it does not fail the others. */
+	@Test
+	public void testCancellingASharedRequestDoesNotFailTheOthers() throws Exception {
+		CompletableFuture<List<OwnIdentity>> first = client.getOwnIdentities();
+		CompletableFuture<List<OwnIdentity>> second = client.getOwnIdentities();
+		first.cancel(false);
+		wot.last().replyToLast(WoTReplies.handleGetOwnIdentities());
+		assertTrue(get(second).isEmpty());
+	}
+
+	/** An Error of the parser must not leave the callers waiting for ever. */
+	@Test
+	public void testErrorOfTheParserFailsTheRequest() throws Exception {
+		SimpleFieldSet params = new SimpleFieldSet(true);
+		params.putOverwrite("Message", "Ping");
+		CompletableFuture<Object> result = client.request(params, "Ping", "Pong", null, null,
+				new WoTClient.ReplyParser<Object>() {
+			@Override
+			public Object parse(SimpleFieldSet reply) {
+				throw new OutOfMemoryError("Test");
+			}
+		});
+		FakeConnection c = wot.last();
+		SimpleFieldSet pong = new SimpleFieldSet(true);
+		pong.putOverwrite("Message", "Pong");
+		try {
+			c.replyToLast(pong);
+			fail();
+		} catch(OutOfMemoryError e) {
+			// fred catches and logs it.
+		}
+		assertFails(WoTException.Kind.BAD_REPLY, result);
+		assertEquals(0, client.getPendingRequestCount());
 	}
 
 	@Test
@@ -344,13 +499,14 @@ public final class WoTClientTest {
 		client.getOwnIdentities();
 		FakeConnection first = wot.last();
 		first.closed = true;
-		assertFails(WoTException.Kind.DISCONNECTED, client.getOwnIdentities());
+		assertFails(WoTException.Kind.DISCONNECTED,
+			client.getMembers(WoTReplyParserTest.ALICE_ID));
 		assertEquals(1, client.getPendingRequestCount()); // The first one waits for its reply
 
-		CompletableFuture<List<OwnIdentity>> result = client.getOwnIdentities();
+		CompletableFuture<List<Identity>> result = client.getMembers(WoTReplyParserTest.ALICE_ID);
 		FakeConnection second = wot.last();
 		assertNotSame(first, second);
-		second.replyToLast(WoTReplies.handleGetOwnIdentities());
+		second.replyToLast(WoTReplies.handleGetIdentitiesByScore());
 		assertTrue(get(result).isEmpty());
 	}
 
@@ -359,7 +515,7 @@ public final class WoTClientTest {
 		client.getOwnIdentities();
 		FakeConnection first = wot.last();
 		wot.loaded = new Object();
-		client.getOwnIdentities();
+		client.getMembers(WoTReplyParserTest.ALICE_ID);
 		assertEquals(2, wot.connections.size());
 		assertEquals(1, first.sent.size());
 		assertEquals(1, wot.last().sent.size());
@@ -373,7 +529,10 @@ public final class WoTClientTest {
 		client.terminate();
 		assertFails(WoTException.Kind.TERMINATED, pending);
 		assertFails(WoTException.Kind.TERMINATED, client.getOwnIdentities());
+		assertFails(WoTException.Kind.TERMINATED,
+			client.getMembers(WoTReplyParserTest.ALICE_ID));
 		assertEquals(1, c.sent.size());
+		assertEquals(1, wot.connections.size()); // No new connection after the termination
 
 		c.reply(WoTReplies.reply(request, WoTReplies.handleGetOwnIdentities()));
 		assertFails(WoTException.Kind.TERMINATED, pending);
