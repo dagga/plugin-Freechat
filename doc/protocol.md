@@ -1,9 +1,9 @@
 # Freechat protocol
 
-**Status: draft 0.** Nothing implements it yet. Two open questions may still change it:
+**Status: draft 1.** Nothing implements it yet.
 
-- the anonymity design (#4);
-- how a node learns that a member joined a room (#3).
+- **Anonymity (#4):** the rules of section 7 are those proposed in #4, and are still under discussion.
+- **Open question:** how a node learns that a member joined a room (#3) may still change the protocol.
 
 The figures marked *initial* come from the first latency measurement (epic #1, section 2). The next measurements (#5, #6) will confirm or change them.
 
@@ -21,7 +21,7 @@ There is no server, no index of rooms, and no history on the network. A node kee
 ## 2. Identities
 
 - **Context.** A member publishes the WoT context `Freechat`. The user adds it to an own identity to use that identity in Freechat, as for Freetalk, Sone and Freemail. Freechat reads only the identities that have this context.
-- **Trust.** A node shows the editions of an identity only if the own identity in use gives it a Score of 0 or more. Freechat never changes a trust value unless the user explicitly asks for it: a WoT trust is public. Ignoring a member is local to the node.
+- **Trust.** A node shows the editions of an identity only if the active own identity (section 7.2) gives it a Score of 0 or more. Freechat never changes a trust value unless the user explicitly asks for it: a WoT trust is public. Ignoring a member is local to the node.
 
 ## 3. Rooms and keys
 
@@ -59,12 +59,12 @@ An edition is a text in UTF-8 made of lines `key=value`, separated by a line fee
 |---|---|---|
 | `Version` | always | `1`. A reader ignores an edition with another value. |
 | `Room` | always | The room name. It must equal the one of the key, otherwise the edition is invalid. |
-| `Time` | always | Time of the insert, in seconds since 1970-01-01 UTC. Its precision is an open question (#4). |
+| `Time` | always | Time of the insert, in seconds since 1970-01-01 UTC, rounded down to the minute (section 7). |
 | `Presence` | always | `here`, or `leaving` when the member leaves the room. |
 | `Topic` | optional | The topic which the member sets, at most 200 bytes. |
-| `TopicTime` | with `Topic` | When the member set it, in seconds UTC. |
+| `TopicTime` | with `Topic` | When the member set it, in seconds UTC, rounded down to the minute. |
 | `Message.<i>.Number` | per message | The number of the message: see 4.3. |
-| `Message.<i>.Time` | per message | When the member sent it, in seconds UTC. |
+| `Message.<i>.Time` | per message | When the member sent it, in seconds UTC, rounded down to the minute. |
 | `Message.<i>.Text` | per message | The text: see 4.4. |
 | `Message.<i>.Action` | optional | `true` for an action, IRC `/me`. |
 
@@ -78,10 +78,10 @@ Room=hyphanet
 Time=1797199200
 Presence=here
 Message.0.Number=41
-Message.0.Time=1797199150
+Message.0.Time=1797199080
 Message.0.Text=hello
 Message.1.Number=42
-Message.1.Time=1797199190
+Message.1.Time=1797199140
 Message.1.Text=anyone running build 1507?
 End
 ```
@@ -111,13 +111,16 @@ A longer line is split into several messages. With 400 bytes per text, an editio
 
 All the inserts use `RealTimeFlag=true`: it was 1.5 times faster than bulk in the measurement.
 
+Only the active own identity publishes (section 7.2).
+
 | Event | Edition inserted |
 |---|---|
-| The user sends one or more messages | One edition with the new messages, batched. The random delay before the insert is an open question (#4). |
+| The user sends one or more messages | One edition, **2 to 8 s** after the first new message, at random. It holds every message sent during that delay. |
 | **Follow-up:** 20 to 30 s, at random, after an edition with new messages, if no other edition followed | One edition which repeats the last messages, with no new message. It catches a lost ULPR offer within about 30 s. |
 | The user joins the room | One edition with `Presence=here`, at once. |
-| The member is in the room and has published nothing for **10 min** ± 1 min (*initial*) | One presence edition. |
-| The user leaves the room or shuts down Freechat | One edition with `Presence=leaving`. |
+| The node starts, for each room the active identity was in | One edition with `Presence=here`, after a random delay of 0 to 5 min (section 7.1). |
+| The member is in the room and has published nothing for **10 min** ± 1 min (*initial*) | One presence edition. This goes on for as long as the node runs, even when no IRC client is connected (section 7.1). |
+| The user leaves the room explicitly | One edition with `Presence=leaving`. Nothing is published when the node or Freechat shuts down, nor when the user switches to another own identity: the member then expires after 25 min (section 7.2). |
 | The user sets the topic | One edition with `Topic` and `TopicTime`. Every later edition repeats them. |
 
 ## 6. Reading
@@ -137,7 +140,11 @@ A request for an edition that does not exist yet fails at once. It leaves ULPR e
 
 **Members who are not present.** How a node learns that such a member joins is the open question #3.
 
-**Topic.** The topic of a room is the one with the latest `TopicTime` among the editions received. It carries no authority.
+**Topic.** The topic of a room is the one with the latest `TopicTime` among the editions received, and the one received last if several have the same `TopicTime`. It carries no authority.
+
+**Order.** Messages are shown by their `Time`, then in the order of reception within the same minute.
+
+**Reading needs no presence.** The node reads a room as soon as the user is in it, including while the presence edition is delayed at startup or a switch of identity is in progress (sections 7.1 and 7.2). Reading publishes nothing.
 
 **Validation.** A node drops an edition, and logs it, if:
 
@@ -148,13 +155,47 @@ A request for an edition that does not exist yet fails at once. It leaves ULPR e
 - a text breaks 4.4;
 - its message numbers are not increasing.
 
-A `Time` more than 10 min in the future is treated as the time of reception.
+A `Time` more than 10 min in the future is treated as the time of reception. A time which is not a multiple of 60 is rounded down.
 
-## 7. Costs
+## 7. Anonymity
+
+A chat publishes when its author is present. What it must hide above all is the schedule of a pseudonym, and the link between two pseudonyms. The reasoning and the latency cost of each rule are in #4.
+
+### 7.1 One identity
+
+- **Delay before inserting:** 2 to 8 s, at random (section 5). It breaks the fine link between typing and inserting, and gives the time to batch. It does not hide the schedule, nor where an insert comes from.
+- **Batching:** every message sent during that delay goes into the same edition. There is no minimum gap between editions.
+- **Presence tied to the node:** Freechat stays present in the rooms it joined for as long as the node runs, even when no IRC client is connected. Presence then tells when the node runs, not when the person is at the screen. The messages received meanwhile are kept and shown when the client reconnects.
+- **Delayed return at startup:** when the node starts, the identity rejoins its rooms after a random delay of 0 to 5 min, and no `leaving` is published at shutdown. Opennet peers see when the IP address of a node is online: without the delay, an identity reappearing the second its node restarts would be easy to match with that address. Messages which the user sends during this delay wait for its end: sending them at once would end the delay.
+- **Times rounded down to the minute:** a time precise to the second, compared with the moment the edition appears on the network, would reveal the clock skew of the node, which identifies a machine.
+
+### 7.2 Several identities on one node
+
+A node may hold several own identities with the context `Freechat`, but **only one of them is in use at a time**, in all the rooms: the **active identity**. Two identities used at the same time from the same node would be easy to link, so there is no exception and no option to allow it.
+
+- **Only the active identity publishes:** editions of every kind, in every room. The IRC server accepts a login only as the active identity.
+- **Switching to another identity:**
+  - the old identity stops publishing, without `leaving`, and expires in each room after its 25 min of silence;
+  - the new identity publishes nothing until the old one has expired everywhere, plus a random delay of 0 to 5 min;
+  - a switch therefore takes **25 to 30 min**. Meanwhile the node keeps reading the rooms, with the trust view of the new identity, but nothing can be sent.
+- **No `leaving` at shutdown:** a `leaving` would publish the exact moment the node stops, or the exact moment of a switch.
+- **Data from the node's view:** since two own identities are never in use at the same time, an edition may hold data that reflects what the node sees, such as the members it sees present in the room: every node in a room sees about the same.
+
+### 7.3 Limits
+
+These points must be stated to the user, in the documentation and in the welcome message of the IRC server:
+
+- **Source tracing.** An attacker near the node, tracing the source of the inserts, can find which node an identity uses. This is a limit of Hyphanet, not of Freechat.
+- **Switches of identity.** The new identity appears 25 to 30 min after the last edition of the old one, and two identities of a node are never present together. Other members can notice this pattern, all the more as switches are frequent. Switching rarely, and at a restart of the node rather than while it runs, makes it harder to notice.
+- **Uptime of the node.** An identity is never present while its node is off. An attacker who sees the IP address of a node come and go, for example through many opennet nodes, can match it with the presence of an identity over time. The delay at startup and the expiry after 25 min blur each event, but not a long series. This is a limit of every service on Hyphanet which publishes while its node runs.
+- **Long observation.** Two identities of the same node are never present at the same time, and their presence is tied to the uptime of the node. An observer who compares over weeks the restarts of the node and the moments when one identity disappears and the other appears can still link them. The only protection is to use them on two different nodes.
+
+## 8. Costs
 
 With *p* members present, each publishing *m* editions per minute:
 
 - **Inserts:** about *p*·*m* SSK inserts per minute, plus their follow-ups.
 - **Requests:** about *p*·(*p* − 1) requests every 20 s to 2 min.
+- **Presence:** one edition per 10 min and per room, for the active identity, for as long as the node runs (section 7.1). Members who stay present all day also stay in the requests of the others.
 
 The load measurement (#6) will give the limit of members present per room, expected between a few dozen and about a hundred.
