@@ -3,8 +3,11 @@
  * http://www.gnu.org/ for further details of the GPL. */
 package plugins.Freechat.transport;
 
+import static java.util.concurrent.TimeUnit.MINUTES;
+
 import java.net.MalformedURLException;
 import java.nio.charset.StandardCharsets;
+import java.util.Random;
 
 import freenet.client.InsertBlock;
 import freenet.client.InsertContext;
@@ -28,30 +31,51 @@ import freenet.support.io.ResumeFailedException;
  *
  * <h3>Date hints</h3>
  * Inserting the SSK directly skips fred's USKInserter, and with it the date hints which it inserts
- * after every edition. {@link LatestEditionLookup} needs them: without them, fred's USK lookup
- * of a member which the node never read searches from edition 0, a few editions at a time, while
- * a member present for a month has thousands. So after an edition is inserted, this inserter
- * inserts the date hints of fred's format, {@code freechat-<room>-DATEHINT-<period>}, but only for
- * the periods which have no hint yet ({@link DateHintSchedule}): at most four small SSK inserts on
- * the first edition of a day, none on the others. They are bulk inserts of low priority, which
- * nobody waits for, and their failures are only logged.
+ * after every edition. {@link FredLatestEditionLookup} needs them: without them, a lookup of a
+ * member which the node never read searches from edition 0, while a member present for a month
+ * has thousands of editions. So this inserter inserts the date hints of fred's format,
+ * {@code freechat-<room>-DATEHINT-<period>}, for the year, month, week and day:
+ * <ul>
+ * <li>only after a presence edition, never after an edition with messages: the time of a hint
+ * must not tell when the member was typing;</li>
+ * <li>after a random delay of 0 to {@link #MAX_DATE_HINT_DELAY_MILLIS}: the DAY hint marks the
+ * first edition after the node's clock passed 00:00 UTC, and without the delay an observer
+ * watching a room around midnight would learn the clock skew of the node, which section 7.1
+ * hides by rounding the times to the minute;</li>
+ * <li>only for the periods which have no hint yet ({@link DateHintSchedule}): at most four small
+ * SSK inserts on the first presence edition of a day, none on the others;</li>
+ * <li>as bulk inserts of low priority, since nobody waits for them. Their failures are only
+ * logged.</li>
+ * </ul>
+ * The hints still tell, per room, on which UTC days a member was present: doc/protocol.md section
+ * 7.3.
  */
 final class FredEditionInserter implements EditionInserter {
 
 	/** The priority of the inserts of date hints. */
 	static final short DATE_HINT_PRIORITY = RequestStarter.UPDATE_PRIORITY_CLASS;
 
+	/** The longest random delay between a presence edition and its date hints. */
+	static final long MAX_DATE_HINT_DELAY_MILLIS = MINUTES.toMillis(10);
+
 	private final FredNode node;
+
+	private final RequestSet requests;
+
+	/** For the delays of the date hints, which must not be predictable. */
+	private final Random random;
 
 	private final DateHintSchedule dateHints = new DateHintSchedule();
 
-	FredEditionInserter(FredNode node) {
+	FredEditionInserter(FredNode node, RequestSet requests, Random random) {
 		this.node = node;
+		this.requests = requests;
+		this.random = random;
 	}
 
 	@Override
 	public Cancellable insert(FreenetURI identityInsertURI, String room, long edition,
-			byte[] data, Callback callback) {
+			byte[] data, boolean isPresenceEdition, Callback callback) {
 		if(callback == null)
 			throw new NullPointerException("callback");
 		if(data.length > MAX_EDITION_SIZE) {
@@ -59,7 +83,8 @@ final class FredEditionInserter implements EditionInserter {
 				+ data.length + " bytes > " + MAX_EDITION_SIZE);
 		}
 		FreenetURI insertURI = RoomKeys.editionInsertURI(identityInsertURI, room, edition);
-		Request request = new Request(identityInsertURI, room, edition, callback);
+		Request request = new Request(identityInsertURI, room, edition, isPresenceEdition,
+			callback);
 		try {
 			request.started(node.insert(newInsertBlock(insertURI, data), newInsertContext(),
 				FredRequest.PRIORITY, request));
@@ -94,9 +119,12 @@ final class FredEditionInserter implements EditionInserter {
 		return context;
 	}
 
-	/** Starts the inserts of the date hints which are due for this room USK, see the class
-	 *  documentation. */
-	private void insertDateHints(FreenetURI identityInsertURI, String room, long edition) {
+	/**
+	 * Schedules the inserts of the date hints which are due for this room USK, after a random
+	 * delay, see the class documentation. The hints and their data are those of the time of the
+	 * edition, even if a period ends during the delay.
+	 */
+	private void scheduleDateHints(FreenetURI identityInsertURI, String room, long edition) {
 		InsertableUSK usk;
 		try {
 			usk = InsertableUSK.createInsertable(
@@ -113,18 +141,65 @@ final class FredEditionInserter implements EditionInserter {
 		// The request URI rather than the insert URI identifies the USK in memory and in the log.
 		String uskID = usk.getUSK().copy(0).getURI().toString();
 		boolean[] due = dateHints.takeDue(uskID, periods);
-		// In the order of USKDateHint.Type.values(), as the periods.
-		FreenetURI[] uris = hint.getInsertURIs(usk);
-		byte[] data = hint.getData(edition).getBytes(StandardCharsets.UTF_8);
-		for(int i = 0; i < types.length; i++) {
-			if(!due[i])
-				continue;
-			DateHintInsert insert = new DateHintInsert(uskID, i, periods[i]);
-			try {
-				insert.started(node.insert(newInsertBlock(uris[i], data), newInsertContext(),
-					DATE_HINT_PRIORITY, insert));
-			} catch(InsertException e) {
-				insert.onFailure(e, null);
+		boolean anyDue = false;
+		for(boolean d : due)
+			anyDue |= d;
+		if(!anyDue)
+			return;
+		long delay = (long) (random.nextDouble() * MAX_DATE_HINT_DELAY_MILLIS);
+		DelayedDateHints hints;
+		try {
+			// In the order of USKDateHint.Type.values(), as the periods.
+			hints = new DelayedDateHints(uskID, periods, due, hint.getInsertURIs(usk),
+				hint.getData(edition).getBytes(StandardCharsets.UTF_8));
+		} catch(IllegalStateException e) {
+			return; // Terminated
+		}
+		hints.started(node.schedule(hints, delay));
+	}
+
+	/** The date hints of a presence edition, waiting for their random delay. */
+	private final class DelayedDateHints extends FredRequest implements Runnable {
+
+		private final String uskID;
+
+		private final String[] periods;
+
+		private final boolean[] due;
+
+		private final FreenetURI[] uris;
+
+		private final byte[] data;
+
+		DelayedDateHints(String uskID, String[] periods, boolean[] due, FreenetURI[] uris,
+				byte[] data) {
+			super(requests);
+			this.uskID = uskID;
+			this.periods = periods;
+			this.due = due;
+			this.uris = uris;
+			this.data = data;
+		}
+
+		@Override
+		public void run() {
+			if(!finish())
+				return; // Terminated
+			for(int i = 0; i < uris.length; i++) {
+				if(!due[i])
+					continue;
+				DateHintInsert insert;
+				try {
+					insert = new DateHintInsert(uskID, i, periods[i]);
+				} catch(IllegalStateException e) {
+					return; // Terminated
+				}
+				try {
+					insert.started(node.insert(newInsertBlock(uris[i], data), newInsertContext(),
+						DATE_HINT_PRIORITY, insert));
+				} catch(InsertException e) {
+					insert.onFailure(e, null);
+				}
 			}
 		}
 	}
@@ -138,12 +213,17 @@ final class FredEditionInserter implements EditionInserter {
 
 		private final long edition;
 
+		private final boolean isPresenceEdition;
+
 		private final Callback callback;
 
-		Request(FreenetURI identityInsertURI, String room, long edition, Callback callback) {
+		Request(FreenetURI identityInsertURI, String room, long edition,
+				boolean isPresenceEdition, Callback callback) {
+			super(requests);
 			this.identityInsertURI = identityInsertURI;
 			this.room = room;
 			this.edition = edition;
+			this.isPresenceEdition = isPresenceEdition;
 			this.callback = callback;
 		}
 
@@ -153,7 +233,8 @@ final class FredEditionInserter implements EditionInserter {
 				return;
 			Logger.normal(this, "Inserted edition " + edition + " in room " + room);
 			callback.onInserted(node.currentTimeMillis());
-			insertDateHints(identityInsertURI, room, edition);
+			if(isPresenceEdition)
+				scheduleDateHints(identityInsertURI, room, edition);
 		}
 
 		@Override
@@ -205,6 +286,7 @@ final class FredEditionInserter implements EditionInserter {
 		private final String period;
 
 		DateHintInsert(String uskID, int type, String period) {
+			super(requests);
 			this.uskID = uskID;
 			this.type = type;
 			this.period = period;

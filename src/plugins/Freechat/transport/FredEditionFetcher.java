@@ -32,16 +32,30 @@ final class FredEditionFetcher implements EditionFetcher {
 
 	private final FredNode node;
 
-	FredEditionFetcher(FredNode node) {
+	private final RequestSet requests;
+
+	FredEditionFetcher(FredNode node, RequestSet requests) {
 		this.node = node;
+		this.requests = requests;
 	}
 
 	@Override
 	public Cancellable fetch(FreenetURI identityRequestURI, String room, long edition,
 			Callback callback) {
+		return fetchKey(RoomKeys.editionRequestURI(identityRequestURI, room, edition), edition,
+			callback);
+	}
+
+	/**
+	 * Requests any SSK of at most {@link #MAX_EDITION_SIZE} bytes as an edition: an edition, or a
+	 * date hint for {@link FredLatestEditionLookup}.
+	 *
+	 * @param edition Only given back to the callback.
+	 * @throws IllegalStateException If the transport was terminated.
+	 */
+	Cancellable fetchKey(FreenetURI uri, long edition, Callback callback) {
 		if(callback == null)
 			throw new NullPointerException("callback");
-		FreenetURI uri = RoomKeys.editionRequestURI(identityRequestURI, room, edition);
 		Request request = new Request(uri, edition, callback);
 		try {
 			request.started(node.fetch(uri, newFetchContext(), FredRequest.PRIORITY, request));
@@ -84,6 +98,7 @@ final class FredEditionFetcher implements EditionFetcher {
 		private final Callback callback;
 
 		Request(FreenetURI uri, long edition, Callback callback) {
+			super(requests);
 			this.uri = uri;
 			this.edition = edition;
 			this.callback = callback;

@@ -41,7 +41,7 @@ USK@<routing key>,<crypto key>,<extra>/freechat-<room>/<edition>
 - The keys are those of the request URI of the member's WoT identity. The member inserts with the insert URI of that identity.
 - The edition numbers start at 0 and grow by 1 with each insert.
 - Edition N is the SSK `SSK@<keys>/freechat-<room>-<N>`, which is what fred requests for edition N of the USK. Freechat inserts and requests this SSK directly, not through fred's USK insert, which searches for the latest edition first.
-- **Date hints.** The first edition of each day, week, month and year is followed by fred's USK date hints of that period, `SSK@<keys>/freechat-<room>-DATEHINT-<period>`, which hold its edition number in fred's format. A node which never read the member in this room finds its latest edition through them (section 6.1, "First request").
+- **Date hints.** The first presence edition of each day, week, month and year (UTC) is followed by fred's USK date hints of that period, `SSK@<keys>/freechat-<room>-DATEHINT-<period>`, which hold its edition number in fred's format. They are inserted after a random delay of 0 to 10 min, and never after an edition with messages (section 7.1). A node which never read the member in this room starts its search for the latest edition from them (section 6.1, "First request").
 
 ## 4. Editions
 
@@ -114,7 +114,7 @@ A longer line is split into several messages. With 400 bytes per text, an editio
 
 ## 5. Publishing
 
-All the inserts use `RealTimeFlag=true`: it was 1.5 times faster than bulk in the measurement.
+All the editions are inserted with `RealTimeFlag=true`: it was 1.5 times faster than bulk in the measurement. The date hints (section 3) are bulk inserts: nobody waits for them.
 
 Only the active own identity publishes (section 7.2).
 
@@ -220,6 +220,7 @@ These points must be stated to the user, in the documentation and in the welcome
 - **Source tracing.** An attacker near the node, tracing the source of the inserts, can find which node an identity uses. This is a limit of Hyphanet, not of Freechat.
 - **Switches of identity.** The new identity appears 25 to 30 min after the last edition of the old one, and two identities of a node are never present together. Other members can notice this pattern, all the more as switches are frequent. Switching rarely, and at a restart of the node rather than while it runs, makes it harder to notice.
 - **Uptime of the node.** An identity is never present while its node is off. An attacker who sees the IP address of a node come and go, for example through many opennet nodes, can match it with the presence of an identity over time. The delay at startup and the expiry after 25 min blur each event, but not a long series. This is a limit of every service on Hyphanet which publishes while its node runs.
+- **Days of activity.** The date hints (section 3) tell, for each room, on which days (UTC) a member was present. Anyone can read them, without being in the room at that time.
 - **Long observation.** Two identities of the same node are never present at the same time, and their presence is tied to the uptime of the node. An observer who compares over weeks the restarts of the node and the moments when one identity disappears and the other appears can still link them. The only protection is to use them on two different nodes.
 
 ## 8. Costs

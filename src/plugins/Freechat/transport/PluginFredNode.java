@@ -11,29 +11,26 @@ import freenet.client.InsertContext;
 import freenet.client.InsertException;
 import freenet.client.async.ClientContext;
 import freenet.client.async.ClientGetCallback;
-import freenet.client.async.ClientGetState;
 import freenet.client.async.ClientGetter;
 import freenet.client.async.ClientPutCallback;
 import freenet.client.async.ClientPutter;
-import freenet.client.async.USKFetcherCallback;
-import freenet.client.async.USKManager;
 import freenet.keys.FreenetURI;
-import freenet.keys.USK;
 import freenet.node.Node;
 import freenet.node.NodeClientCore;
+import freenet.support.Logger;
 import freenet.support.Ticker;
 
 /**
  * {@link FredNode} on a running node. It only passes the calls on to fred, so that the rest of the
- * transport can be tested without a node; it is not unit tested itself.
+ * transport can be tested without a node; it is not unit tested itself. Its cancellations catch
+ * whatever fred throws, since fred may log or fail when a request is cancelled in an unusual
+ * state.
  */
 final class PluginFredNode implements FredNode {
 
 	private final HighLevelSimpleClient client;
 
 	private final ClientContext clientContext;
-
-	private final USKManager uskManager;
 
 	private final Ticker ticker;
 
@@ -44,7 +41,6 @@ final class PluginFredNode implements FredNode {
 		NodeClientCore core = node.getClientCore();
 		client = core.makeClient(FredRequest.PRIORITY, false, true);
 		clientContext = core.getClientContext();
-		uskManager = core.getUskManager();
 		ticker = node.getTicker();
 	}
 
@@ -59,12 +55,16 @@ final class PluginFredNode implements FredNode {
 	}
 
 	@Override
-	public Cancellable fetch(FreenetURI uri, FetchContext context, short priority,
+	public Cancellable fetch(final FreenetURI uri, FetchContext context, short priority,
 			ClientGetCallback callback) throws FetchException {
 		final ClientGetter getter = client.fetch(uri, callback, context, priority);
 		return new Cancellable() {
 			@Override public void cancel() {
-				getter.cancel(clientContext);
+				try {
+					getter.cancel(clientContext);
+				} catch(Throwable t) {
+					Logger.error(this, "Cancelling the fetch of " + uri + " failed", t);
+				}
 			}
 		};
 	}
@@ -77,29 +77,13 @@ final class PluginFredNode implements FredNode {
 		final ClientPutter putter = client.insert(block, null, false, context, callback, priority);
 		return new Cancellable() {
 			@Override public void cancel() {
-				putter.cancel(clientContext);
+				try {
+					putter.cancel(clientContext);
+				} catch(Throwable t) {
+					Logger.error(this, "Cancelling an insert failed", t);
+				}
 			}
 		};
-	}
-
-	@Override
-	public Cancellable lookUp(USK usk, FetchContext context, boolean realTime,
-			USKFetcherCallback callback) {
-		// As Freetalk's WoTNewMessageListFetcher.Check: a USKFetcherTag which is not persistent,
-		// does not keep the data and searches the network, then calls back once.
-		final ClientGetState tag = uskManager.getFetcher(usk, context, false, false, realTime,
-			callback, false, clientContext, false);
-		tag.schedule(clientContext);
-		return new Cancellable() {
-			@Override public void cancel() {
-				tag.cancel(clientContext);
-			}
-		};
-	}
-
-	@Override
-	public long latestKnownEdition(USK usk) {
-		return uskManager.lookupLatestSlot(usk);
 	}
 
 	@Override
@@ -107,7 +91,11 @@ final class PluginFredNode implements FredNode {
 		ticker.queueTimedJob(job, "Freechat transport", delayMillis, false, false);
 		return new Cancellable() {
 			@Override public void cancel() {
-				ticker.removeQueuedJob(job);
+				try {
+					ticker.removeQueuedJob(job);
+				} catch(Throwable t) {
+					Logger.error(this, "Removing a job from the ticker failed", t);
+				}
 			}
 		};
 	}

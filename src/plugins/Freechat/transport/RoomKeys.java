@@ -33,8 +33,8 @@ import freenet.keys.FreenetURI;
  * <li>a request of a USK URI starts a background USK fetcher in the node, and may follow a
  * redirect: Freechat polls the editions itself (section 6) and never wants a redirect.</li>
  * </ul>
- * The editions are nevertheless a valid USK, which fred's USK lookup can search
- * ({@link LatestEditionLookup}).
+ * The editions are nevertheless a valid USK, with fred's date hints, which any USK client of fred
+ * can read.
  *
  * <h3>No two rooms share a key</h3>
  * The edition is the digits after the last {@code '-'} of the document name, so two different

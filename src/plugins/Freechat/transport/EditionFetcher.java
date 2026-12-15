@@ -31,12 +31,16 @@ public interface EditionFetcher {
 	 * @return A handle to cancel the request.
 	 * @throws IllegalArgumentException If the URI, the room name or the edition is not valid, see
 	 *     {@link RoomKeys}.
+	 * @throws IllegalStateException If the transport was terminated.
 	 */
 	Cancellable fetch(FreenetURI identityRequestURI, String room, long edition, Callback callback);
 
 	/**
-	 * The result of a request. Called on a thread of fred, at most once per request, never after
-	 * {@link Cancellable#cancel()}: it must return quickly.
+	 * The result of a request, given at most once per request, never after
+	 * {@link Cancellable#cancel()}. It is usually called on a thread of fred, and must return
+	 * quickly. If fred refuses the request at once, it is called on the caller's thread before
+	 * {@link EditionFetcher#fetch} returns: the caller must not hold a lock which the callback
+	 * takes.
 	 */
 	interface Callback {
 

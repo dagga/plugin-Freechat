@@ -14,10 +14,8 @@ import freenet.client.InsertContext;
 import freenet.client.InsertException;
 import freenet.client.async.ClientGetCallback;
 import freenet.client.async.ClientPutCallback;
-import freenet.client.async.USKFetcherCallback;
 import freenet.client.events.SimpleEventProducer;
 import freenet.keys.FreenetURI;
-import freenet.keys.USK;
 import freenet.support.io.ArrayBucketFactory;
 
 /**
@@ -67,21 +65,6 @@ final class FakeFredNode implements FredNode {
 		}
 	}
 
-	static final class Lookup extends Started {
-		final USK usk;
-		final FetchContext context;
-		final boolean realTime;
-		final USKFetcherCallback callback;
-
-		Lookup(USK usk, FetchContext context, boolean realTime, USKFetcherCallback callback) {
-			super(callback.getPollingPriorityNormal());
-			this.usk = usk;
-			this.context = context;
-			this.realTime = realTime;
-			this.callback = callback;
-		}
-	}
-
 	static final class Job extends Started {
 		final Runnable job;
 		final long delayMillis;
@@ -91,15 +74,19 @@ final class FakeFredNode implements FredNode {
 			this.job = job;
 			this.delayMillis = delayMillis;
 		}
+
+		/** Runs the job, as the ticker would after the delay unless it was cancelled. */
+		void run() {
+			if(cancelCount == 0)
+				job.run();
+		}
 	}
 
 	final List<Fetch> fetches = new ArrayList<Fetch>();
 	final List<Insert> inserts = new ArrayList<Insert>();
-	final List<Lookup> lookups = new ArrayList<Lookup>();
 	final List<Job> jobs = new ArrayList<Job>();
 
 	long now = 1797199200000L;
-	long latestKnownEdition = -1;
 
 	/** If set, {@link #fetch} throws it instead of starting the fetch. */
 	FetchException fetchRefusal = null;
@@ -137,19 +124,6 @@ final class FakeFredNode implements FredNode {
 		Insert insert = new Insert(block, context, priority, callback);
 		inserts.add(insert);
 		return insert;
-	}
-
-	@Override
-	public Cancellable lookUp(USK usk, FetchContext context, boolean realTime,
-			USKFetcherCallback callback) {
-		Lookup lookup = new Lookup(usk, context, realTime, callback);
-		lookups.add(lookup);
-		return lookup;
-	}
-
-	@Override
-	public long latestKnownEdition(USK usk) {
-		return latestKnownEdition;
 	}
 
 	@Override

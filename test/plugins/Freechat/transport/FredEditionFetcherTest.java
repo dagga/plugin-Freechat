@@ -11,6 +11,7 @@ import static org.junit.Assert.fail;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Random;
 
 import org.junit.Test;
 
@@ -26,7 +27,7 @@ public final class FredEditionFetcherTest {
 
 	private final FakeFredNode node = new FakeFredNode();
 
-	private final EditionFetcher fetcher = new FredTransport(node).getFetcher();
+	private final EditionFetcher fetcher = new FredTransport(node, new Random(1)).getFetcher();
 
 	private final TestIdentity identity = new TestIdentity(1);
 
@@ -133,6 +134,23 @@ public final class FredEditionFetcherTest {
 		node.fetches.get(0).callback.onSuccess(
 			new FetchResult(new ClientMetadata(), new ArrayBucket(new byte[1])), null);
 		assertEquals(1, callback.results.size());
+	}
+
+	@Test
+	public void testTerminateCancelsTheRequests() {
+		FredTransport transport = new FredTransport(node, new Random(1));
+		transport.getFetcher().fetch(identity.requestURI, "hyphanet", 42, callback);
+		transport.terminate();
+		assertEquals(1, node.fetches.get(0).cancelCount);
+		node.fetches.get(0).callback.onFailure(
+			new FetchException(FetchExceptionMode.DATA_NOT_FOUND), null);
+		assertTrue(callback.results.isEmpty());
+		try {
+			transport.getFetcher().fetch(identity.requestURI, "hyphanet", 43, callback);
+			fail("Fetched after terminate()");
+		} catch(IllegalStateException e) {
+			// Expected
+		}
 	}
 
 	private static final class RecordingCallback implements EditionFetcher.Callback {

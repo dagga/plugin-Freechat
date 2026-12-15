@@ -10,12 +10,12 @@ import freenet.client.InsertContext;
 import freenet.client.InsertException;
 import freenet.client.async.ClientGetCallback;
 import freenet.client.async.ClientPutCallback;
-import freenet.client.async.USKFetcherCallback;
 import freenet.keys.FreenetURI;
-import freenet.keys.USK;
 
 /**
- * The few calls which the transport makes to a running node, see {@link PluginFredNode}.
+ * The few calls which the transport makes to a running node, see {@link PluginFredNode}. The
+ * {@link Cancellable}s which it returns never throw: cancelling a request which fred has finished
+ * already must not break the caller.
  *
  * Everything else of the transport, which builds the keys and the contexts and turns fred's
  * callbacks into its own, is tested against a fake of this interface: these calls cannot run
@@ -49,17 +49,7 @@ interface FredNode {
 	Cancellable insert(InsertBlock block, InsertContext context, short priority,
 		ClientPutCallback callback) throws InsertException;
 
-	/**
-	 * Starts a one-shot USK lookup from the suggested edition of the USK, which calls the
-	 * callback once when it has searched. The priority is the one of the callback.
-	 */
-	Cancellable lookUp(USK usk, FetchContext context, boolean realTime,
-		USKFetcherCallback callback);
-
-	/** @return The latest edition of the USK which the node has seen, or -1. */
-	long latestKnownEdition(USK usk);
-
-	/** Runs the job once after the delay, on a thread of the node. */
+	/** Runs the job once after the delay, on a thread of the node, unless it is cancelled. */
 	Cancellable schedule(Runnable job, long delayMillis);
 
 	long currentTimeMillis();
