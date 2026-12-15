@@ -21,12 +21,14 @@ public final class PublishedMessage {
 	 * @param number The number of the message in the room (protocol, section 4.3).
 	 * @param time When it was sent, in milliseconds since 1970-01-01 UTC.
 	 * @param text The text. It must not contain a line feed or a carriage return, which the state
-	 *     files cannot hold; section 4.4 of the protocol forbids them anyway.
+	 *     files cannot hold (section 4.4 of the protocol forbids them anyway), nor a lone
+	 *     surrogate, which UTF-8 cannot encode.
 	 * @param action True for an IRC action ({@code /me}).
 	 */
 	public PublishedMessage(long number, long time, String text, boolean action) {
 		if(number < 0)
 			throw new IllegalArgumentException("Negative message number: " + number);
+		StateStore.checkTime("message time", time);
 		StateStore.checkValue("text", text, true);
 		this.number = number;
 		this.time = time;

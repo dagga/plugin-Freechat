@@ -14,6 +14,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.Arrays;
 
 import org.junit.Before;
 import org.junit.Rule;
@@ -40,7 +41,7 @@ public final class StateFileTest {
 	@Before
 	public void setUp() throws IOException {
 		directory = folder.newFolder();
-		stateFile = new StateFile(directory, "test.sfs");
+		stateFile = new StateFile(directory, "test.sfs", true);
 	}
 
 	private void write(String value) throws IOException {
@@ -95,8 +96,10 @@ public final class StateFileTest {
 		write("v");
 		Files.write(stateFile.getFile().toPath(), "garbage".getBytes(StandardCharsets.US_ASCII));
 		assertEquals("v", stateFile.read(VALUE));
-		File corrupt = new File(directory, "test.sfs" + StateFile.CORRUPT_SUFFIX);
-		assertEquals("garbage", new String(Files.readAllBytes(corrupt.toPath()),
+		File[] corrupt = directory.listFiles((dir, name) ->
+			name.startsWith("test.sfs" + StateFile.CORRUPT_SUFFIX));
+		assertEquals(1, corrupt.length);
+		assertEquals("garbage", new String(Files.readAllBytes(corrupt[0].toPath()),
 			StandardCharsets.US_ASCII));
 		StateFile.parse(stateFile.getFile());
 	}
@@ -111,6 +114,53 @@ public final class StateFileTest {
 		stateFile.write(bad);
 		Files.write(stateFile.getBackup().toPath(), backup);
 		assertEquals("good", stateFile.read(VALUE));
+	}
+
+	/** A write by an interrupted thread is still synced, and the thread stays interrupted. */
+	@Test
+	public void testWriteByAnInterruptedThread() throws IOException {
+		Thread.currentThread().interrupt();
+		try {
+			write("interrupted");
+			assertTrue(Thread.currentThread().isInterrupted());
+		} finally {
+			Thread.interrupted();
+		}
+		assertEquals("interrupted", stateFile.read(VALUE));
+	}
+
+	@Test
+	public void testNonCriticalModeHasNoBackupAndSetsDamageAside() throws IOException {
+		StateFile members = new StateFile(directory, "members.sfs", false);
+		SimpleFieldSet fs = new SimpleFieldSet(true);
+		fs.putSingle("Value", "m");
+		members.write(fs);
+		assertFalse(members.getBackup().exists());
+		assertEquals("m", members.read(VALUE));
+		Files.write(members.getFile().toPath(), new byte[] { 'x' });
+		assertNull(members.read(VALUE));
+		assertFalse(members.getFile().exists());
+		assertEquals(1, directory.list((dir, name) ->
+			name.startsWith("members.sfs" + StateFile.CORRUPT_SUFFIX)).length);
+	}
+
+	@Test
+	public void testUnsupportedFormatIsNeitherReplacedNorSetAside() throws IOException {
+		write("v");
+		StateFile.Decoder<String> later = fs -> {
+			throw new UnsupportedFormatException("later");
+		};
+		byte[] before = Files.readAllBytes(stateFile.getFile().toPath());
+		try {
+			stateFile.read(later);
+			fail();
+		} catch(UnsupportedFormatException e) {
+			// Expected.
+		}
+		assertArrayEquals(before, Files.readAllBytes(stateFile.getFile().toPath()));
+		String[] names = directory.list();
+		Arrays.sort(names);
+		assertArrayEquals(new String[] { "test.sfs", "test.sfs.bak" }, names);
 	}
 
 	@Test
