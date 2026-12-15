@@ -9,15 +9,20 @@ on:
   workflow_dispatch:
 
 env:
-  # Maven Central sometimes answers "429 Too Many Requests", or even "not found", to the GitHub
-  # runners, so the steps which download dependencies try up to 3 times, 60 s apart. They pass
-  # --refresh-dependencies: Gradle would otherwise reuse the failure it cached at the first try.
-  # The runners start without a Gradle cache, so it costs nothing.
+  # Maven Central often answers "429 Too Many Requests", or even "not found", to the GitHub
+  # runners. So Freechat's dependencies are cached between runs (step "Use or populate the cache
+  # of Freechat's dependencies"), and the steps which download dependencies try up to 3 times,
+  # 60 s apart. Only the retries pass --refresh-dependencies: Gradle would otherwise reuse the
+  # failure it cached at the first try, but the first try must be able to use the cache.
   RETRY: |
-    retry() {
+    retry_gradle() {
       for attempt in 1 2 3 ; do
-        "$@" && return 0
-        echo "Attempt $attempt of 3 failed: $*"
+        if [ $attempt = 1 ] ; then
+          ./gradlew "$@" && return 0
+        else
+          ./gradlew --refresh-dependencies "$@" && return 0
+        fi
+        echo "Attempt $attempt of 3 failed: ./gradlew $*"
         [ $attempt -lt 3 ] && sleep 60
       done
       return 1
@@ -71,15 +76,22 @@ jobs:
         cd "$GITHUB_WORKSPACE/fred"
         # "clean" runs on its own: fred's class Version is not in freenet.jar otherwise.
         # It downloads the plugins of fred's build script too, so it is retried as well.
-        retry ./gradlew --refresh-dependencies clean
+        retry_gradle clean
         # "copyRuntimeLibs" puts freenet.jar and its dependencies into build/output/.
-        retry ./gradlew --refresh-dependencies jar copyRuntimeLibs -x test
+        retry_gradle jar copyRuntimeLibs -x test
 
     - name: Check out Freechat
       uses: actions/checkout@v4
       with:
         path: plugin-Freechat
         fetch-depth: 0 # For "git describe" in the build.
+
+    - name: Use or populate the cache of Freechat's dependencies
+      uses: actions/cache@v4
+      with:
+        # Only the downloaded modules: JUnit and Hamcrest, whose checksums are pinned anyway.
+        path: ~/.gradle/caches/modules-2
+        key: freechat-dependencies_${{ runner.os }}_${{ hashFiles('plugin-Freechat/build.gradle', 'plugin-Freechat/gradle/verification-metadata.xml') }}
 
     - name: Build and test Freechat
       shell: bash
@@ -90,7 +102,7 @@ jobs:
         ./gradlew --version
         eval "$RETRY"
         # Compiling the tests downloads JUnit: retried. The tests themselves run only once.
-        retry ./gradlew --refresh-dependencies clean jar compileTestJava
+        retry_gradle clean jar compileTestJava
         ./gradlew test
 
     - name: Upload Freechat.jar
