@@ -68,7 +68,8 @@ jobs:
         eval "$RETRY"
         cd "$GITHUB_WORKSPACE/fred"
         # "clean" runs on its own: fred's class Version is not in freenet.jar otherwise.
-        ./gradlew clean
+        # It downloads the plugins of fred's build script too, so it is retried as well.
+        retry ./gradlew clean
         # "copyRuntimeLibs" puts freenet.jar and its dependencies into build/output/.
         retry ./gradlew jar copyRuntimeLibs -x test
 
