@@ -40,6 +40,8 @@ USK@<routing key>,<crypto key>,<extra>/freechat-<room>/<edition>
 
 - The keys are those of the request URI of the member's WoT identity. The member inserts with the insert URI of that identity.
 - The edition numbers start at 0 and grow by 1 with each insert.
+- Edition N is the SSK `SSK@<keys>/freechat-<room>-<N>`, which is what fred requests for edition N of the USK. Freechat inserts and requests this SSK directly, not through fred's USK insert, which searches for the latest edition first.
+- **Date hints.** The first edition of each day, week, month and year is followed by fred's USK date hints of that period, `SSK@<keys>/freechat-<room>-DATEHINT-<period>`, which hold its edition number in fred's format. A node which never read the member in this room finds its latest edition through them (section 6.1, "First request").
 
 ## 4. Editions
 
