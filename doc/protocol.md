@@ -47,10 +47,10 @@ USK@<routing key>,<crypto key>,<extra>/freechat-<room>/<edition>
 
 An edition is a text in UTF-8 made of lines `key=value`, separated by a line feed and ended by a line `End`. This is the format of fred's `SimpleFieldSet`, written and read without Base64 and without multiple values. Reading without Base64 matters: a text which starts with `=` is written `Text==…`, which a reader with Base64 enabled would misread.
 
-- **Keys:** printable ASCII. A key appears at most once.
+- **Keys:** printable ASCII, without spaces: fred's `SimpleFieldSet` trims them. A key appears at most once.
 - **Values:** everything after the first `=`. A value never contains a line feed or a carriage return.
 - **Unknown keys:** a reader ignores them. A later minor change can therefore add keys.
-- **Strict format:** no carriage return, no empty line, no comment line starting with `#`, and nothing after the line `End`. The final line feed after `End` is optional. Numbers may have leading zeros, except the indices `<i>` and `<j>`.
+- **Strict format:** no carriage return, no empty line, no comment line starting with `#`, and nothing after the line `End`. The final line feed after `End` is optional. Numbers may have leading zeros, `Version` included, except the indices `<i>` and `<j>`.
 
 **Filling order.** When everything does not fit, an edition keeps, in this order: the fields which are always there, the topic, the new messages, the repeated messages, then the `Seen` entries.
 
