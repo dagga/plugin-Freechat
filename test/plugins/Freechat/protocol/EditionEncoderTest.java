@@ -224,7 +224,7 @@ public final class EditionEncoderTest {
 	public void testOneNewMessageAlwaysFits() throws Exception {
 		long farTime = 99999999999L * 60;
 		Message message = new Message(Long.MAX_VALUE, farTime, maximalText('m'), true);
-		Topic topic = new Topic(TextRulesTest.repeat('€', 66) + "tt", farTime);
+		Topic topic = new Topic(TextRulesTest.repeat('\u20ac', 66) + "tt", farTime);
 		assertEquals(TextRules.MAX_TOPIC_BYTES, TextRules.utf8Length(topic.getText()));
 		EncodedEdition encoded = EditionEncoder.encode(
 			new EditionCandidate(LONGEST_ROOM, farTime, Presence.LEAVING)
@@ -256,6 +256,36 @@ public final class EditionEncoderTest {
 			Arrays.asList(candidate.getRepeatedMessages().get(0),
 				candidate.getNewMessages().get(0)),
 			Collections.<String>emptyList()));
+	}
+
+	/**
+	 * A long line of characters of 4 bytes, split and queued as new messages with the longest
+	 * topic: every edition takes at least the oldest one, so the queue never blocks.
+	 */
+	@Test
+	public void testSplitLinesNeverBlockTheNewMessages() throws Exception {
+		List<String> texts = TextRules.toMessageTexts(
+			ProtocolTestData.repeat(ProtocolTestData.U_2D800, 1000)
+			+ ProtocolTestData.repeat(ProtocolTestData.U_10D800, 1000));
+		assertEquals(20, texts.size());
+		List<Message> queue = new ArrayList<Message>();
+		for(int i = 0; i < texts.size(); i++) {
+			assertEquals(TextRules.MAX_MESSAGE_BYTES, utf8(texts.get(i)).length);
+			queue.add(new Message(Long.MAX_VALUE - texts.size() + i, TIME, texts.get(i), true));
+		}
+		Topic topic = new Topic(ProtocolTestData.repeat(ProtocolTestData.U_10D800, 50), TIME);
+		int editions = 0;
+		while(!queue.isEmpty()) {
+			EncodedEdition encoded = EditionEncoder.encode(
+				new EditionCandidate(LONGEST_ROOM, TIME, Presence.LEAVING).setTopic(topic)
+				.setNewMessages(queue));
+			assertTrue(encoded.getLength() <= Edition.MAX_BYTES);
+			assertEquals(queue.subList(0, 1), encoded.getNewMessages());
+			assertDecodesTo(encoded);
+			queue = queue.subList(1, queue.size());
+			editions++;
+		}
+		assertEquals(texts.size(), editions);
 	}
 
 	/**

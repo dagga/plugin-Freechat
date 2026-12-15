@@ -14,6 +14,7 @@ import static plugins.Freechat.protocol.ProtocolTestData.ROOM;
 import static plugins.Freechat.protocol.ProtocolTestData.utf8;
 
 import java.io.ByteArrayOutputStream;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -21,6 +22,9 @@ import java.util.Random;
 
 import org.junit.Test;
 
+import freenet.support.Logger;
+import freenet.support.Logger.LogLevel;
+import freenet.support.LoggerHook;
 import freenet.support.SimpleFieldSet;
 import plugins.Freechat.protocol.InvalidEditionException.Reason;
 
@@ -142,7 +146,7 @@ public final class EditionDecoderTest {
 		assertInvalid(Reason.INVALID_ENCODING, HEADER + "# comment\nEnd\n");
 		assertInvalid(Reason.INVALID_ENCODING, HEADER + "#Foo=bar\nEnd\n");
 		// A byte order mark.
-		assertInvalid(Reason.INVALID_ENCODING, "﻿" + HEADER + "End\n");
+		assertInvalid(Reason.INVALID_ENCODING, "\ufeff" + HEADER + "End\n");
 	}
 
 	@Test
@@ -150,7 +154,7 @@ public final class EditionDecoderTest {
 		assertInvalid(Reason.INVALID_ENCODING, HEADER + "=value\nEnd\n");
 		assertInvalid(Reason.INVALID_ENCODING, HEADER + " Foo=value\nEnd\n");
 		assertInvalid(Reason.INVALID_ENCODING, HEADER + "Foo =value\nEnd\n");
-		assertInvalid(Reason.INVALID_ENCODING, HEADER + "Föo=value\nEnd\n");
+		assertInvalid(Reason.INVALID_ENCODING, HEADER + "F\u00f6o=value\nEnd\n");
 		assertInvalid(Reason.INVALID_ENCODING, HEADER + "Foo\u0001=value\nEnd\n");
 		assertInvalid(Reason.INVALID_ENCODING, HEADER + ".Foo=value\nEnd\n");
 		assertInvalid(Reason.INVALID_ENCODING, HEADER + "Foo.=value\nEnd\n");
@@ -195,10 +199,16 @@ public final class EditionDecoderTest {
 	}
 
 	@Test
-	public void testVersion() {
+	public void testVersion() throws Exception {
 		assertInvalid(Reason.UNSUPPORTED_VERSION, HEADER.replace("Version=1", "Version=2")
 			+ "End\n");
-		assertInvalid(Reason.UNSUPPORTED_VERSION, HEADER.replace("Version=1", "Version=01")
+		assertInvalid(Reason.UNSUPPORTED_VERSION, HEADER.replace("Version=1", "Version=0")
+			+ "End\n");
+		assertInvalid(Reason.UNSUPPORTED_VERSION, HEADER.replace("Version=1", "Version=10")
+			+ "End\n");
+		assertInvalid(Reason.UNSUPPORTED_VERSION, HEADER.replace("Version=1", "Version=1.0")
+			+ "End\n");
+		assertInvalid(Reason.UNSUPPORTED_VERSION, HEADER.replace("Version=1", "Version=+1")
 			+ "End\n");
 		assertInvalid(Reason.UNSUPPORTED_VERSION, HEADER.replace("Version=1", "Version=1 ")
 			+ "End\n");
@@ -206,6 +216,10 @@ public final class EditionDecoderTest {
 			+ "End\n");
 		// The version is checked first: another version may have other fields.
 		assertInvalid(Reason.UNSUPPORTED_VERSION, "Version=2\nEnd\n");
+		// A number may have leading zeros (section 4.1).
+		assertEquals(1, decode(HEADER.replace("Version=1", "Version=01") + "End\n")
+			.getVersion());
+		decode(HEADER.replace("Version=1", "Version=0001") + "End\n");
 	}
 
 	@Test
@@ -231,7 +245,7 @@ public final class EditionDecoderTest {
 
 	@Test
 	public void testMalformedNumbers() {
-		String[] values = { "", "-60", "+60", " 60", "60 ", "6e1", "0x3c", "1.5", "٠",
+		String[] values = { "", "-60", "+60", " 60", "60 ", "6e1", "0x3c", "1.5", "\u0660",
 			"99999999999999999999" };
 		for(String value : values) {
 			assertInvalid(Reason.INVALID_ENCODING,
@@ -266,15 +280,20 @@ public final class EditionDecoderTest {
 		assertEquals("=a=b", decodeText("=a=b"));
 		assertEquals("==", decodeText("=="));
 		assertEquals(" spaces ", decodeText(" spaces "));
-		assertEquals("\u0080 ", decodeText("\u0080 "));
+		assertEquals("\u0080\u00a0", decodeText("\u0080\u00a0"));
 		assertInvalidText(maximal + "x");
-		assertInvalidText(TextRulesTest.repeat('é', 201));
+		assertInvalidText(TextRulesTest.repeat('\u00e9', 201));
 		assertInvalidText("a\tb");
 		assertInvalidText("\u000304red");
 		assertInvalidText("\u0001ACTION waves\u0001");
 		assertInvalidText("a\u0000");
 		assertInvalidText("a\u007f");
 		assertInvalidText("\u001f");
+		// Characters of 4 bytes whose low 16 bits look like a surrogate.
+		String astral = ProtocolTestData.repeat(ProtocolTestData.U_2D800, 100);
+		assertEquals(astral, decodeText(astral));
+		assertInvalidText(astral + ProtocolTestData.U_2D800);
+		assertInvalidText(ProtocolTestData.repeat(ProtocolTestData.U_10D800, 101));
 	}
 
 	@Test
@@ -311,14 +330,31 @@ public final class EditionDecoderTest {
 		assertInvalid(Reason.INVALID_ENCODING, HEADER + message(0, "1", "0", "a")
 			+ message(0, "2", "0", "b").replace("Message.0.", "Message.00.") + "End\n");
 		assertInvalid(Reason.INVALID_ENCODING, HEADER
-			+ message(0, "1", "0", "a").replace("Message.0.", "Message.x.") + "End\n");
+			+ message(0, "1", "0", "a").replace("Message.0.", "Message.01.") + "End\n");
 		assertInvalid(Reason.INVALID_ENCODING, HEADER
-			+ message(0, "1", "0", "a").replace("Message.0.", "Message.-0.") + "End\n");
+			+ message(0, "1", "0", "a").replace("Message.0.", "Message.9999999999.") + "End\n");
 		// In any order in the text.
 		Edition edition = decode(HEADER + message(1, "2", "0", "b") + message(0, "1", "0", "a")
 			+ "End\n");
 		assertEquals(1, edition.getMessages().get(0).getNumber());
 		assertEquals(2, edition.getMessages().get(1).getNumber());
+	}
+
+	/** A name under Message which is not made of digits is an unknown key (section 4.1): a
+	 *  later minor change may add one. It neither counts as a message nor breaks the
+	 *  indices. */
+	@Test
+	public void testNonNumericNamesUnderMessageAreIgnored() throws Exception {
+		Edition edition = decode(HEADER
+			+ "Message.Foo.Bar=1\n"
+			+ message(0, "1", "0", "a").replace("Message.0.", "Message.x.")
+			+ message(0, "1", "0", "a").replace("Message.0.", "Message.-0.")
+			+ message(0, "1", "0", "a").replace("Message.0.", "Message.1e1.")
+			+ message(0, "5", "0", "kept")
+			+ "End\n");
+		assertEquals(Arrays.asList(new Message(5, 0, "kept", false)), edition.getMessages());
+		assertEquals(Collections.emptyList(),
+			decode(HEADER + "Message.Foo.Bar=1\nEnd\n").getMessages());
 	}
 
 	@Test
@@ -341,11 +377,13 @@ public final class EditionDecoderTest {
 			+ "\nEnd\n");
 		assertEquals(new Topic("Welcome = hi", TIME - 60), edition.getTopic());
 		assertEquals("", decode(HEADER + "Topic=\nTopicTime=0\nEnd\n").getTopic().getText());
-		String maximal = TextRulesTest.repeat('é', 100);
+		String maximal = TextRulesTest.repeat('\u00e9', 100);
 		assertEquals(maximal, decode(HEADER + "Topic=" + maximal + "\nTopicTime=0\nEnd\n")
 			.getTopic().getText());
 		assertInvalid(Reason.INVALID_TEXT, HEADER + "Topic=" + maximal + "x\nTopicTime=0\nEnd\n");
 		assertInvalid(Reason.INVALID_TEXT, HEADER + "Topic=a\u0002b\nTopicTime=0\nEnd\n");
+		assertInvalid(Reason.INVALID_TEXT, HEADER + "Topic="
+			+ ProtocolTestData.repeat(ProtocolTestData.U_10D800, 51) + "\nTopicTime=0\nEnd\n");
 		assertInvalid(Reason.INVALID_ENCODING, HEADER + "Topic=a\nEnd\n");
 		assertInvalid(Reason.INVALID_ENCODING, HEADER + "TopicTime=0\nEnd\n");
 	}
@@ -414,6 +452,41 @@ public final class EditionDecoderTest {
 			+ "End\n");
 		assertEquals(Arrays.asList(valid, ids.get(2)), edition.getSeen());
 		assertEquals(1, edition.getMessages().size());
+	}
+
+	/** One hostile edition must not flood the log: one line at level MINOR for all its
+	 *  ignored Seen entries. */
+	@Test
+	public void testIgnoredSeenEntriesAreLoggedOnce() throws Exception {
+		StringBuilder text = new StringBuilder(HEADER);
+		for(int j = 0; j < 80; j++)
+			text.append("Seen.").append(j).append("=x\n");
+		final List<String> lines = new ArrayList<String>();
+		final List<LogLevel> levels = new ArrayList<LogLevel>();
+		LoggerHook hook = new LoggerHook(LogLevel.MINIMAL) {
+			@Override
+			public void log(Object o, Class<?> source, String message, Throwable e,
+					LogLevel priority) {
+				if(source == EditionDecoder.class) {
+					lines.add(message);
+					levels.add(priority);
+				}
+			}
+		};
+		LogLevel threshold = Logger.globalGetThresholdNew();
+		Logger.globalAddHook(hook);
+		Logger.globalSetThreshold(LogLevel.MINIMAL);
+		try {
+			assertEquals(Collections.emptyList(), decode(text + "End\n").getSeen());
+			decode(EXAMPLE);
+		} finally {
+			Logger.globalSetThreshold(threshold);
+			Logger.globalRemoveHook(hook);
+			Logger.destroyChainIfEmpty();
+		}
+		assertEquals(1, lines.size());
+		assertEquals(LogLevel.MINOR, levels.get(0));
+		assertTrue(lines.get(0), lines.get(0).startsWith("Ignored 80 Seen entries"));
 	}
 
 	@Test

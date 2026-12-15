@@ -52,8 +52,8 @@ public final class IdentityIdsTest {
 		assertFalse(IdentityIds.isValid(valid.replace('-', '/')));
 		assertFalse(IdentityIds.isValid(valid.replace('Q', '=')));
 		assertFalse(IdentityIds.isValid(valid.replace('Q', ' ')));
-		assertFalse(IdentityIds.isValid(valid.replace('Q', 'é')));
-		assertFalse(IdentityIds.isValid(valid.replace('Q', 'Ā')));
+		assertFalse(IdentityIds.isValid(valid.replace('Q', '\u00e9')));
+		assertFalse(IdentityIds.isValid(valid.replace('Q', '\u0100')));
 	}
 
 	/** The last character carries 2 bits beyond the 256 of the key: they must be zero. */

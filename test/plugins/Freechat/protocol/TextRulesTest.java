@@ -6,7 +6,11 @@ package plugins.Freechat.protocol;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static plugins.Freechat.protocol.ProtocolTestData.U_10D800;
+import static plugins.Freechat.protocol.ProtocolTestData.U_2D800;
+import static plugins.Freechat.protocol.ProtocolTestData.utf8;
 import static plugins.Freechat.protocol.TextRules.MAX_MESSAGE_BYTES;
+import static plugins.Freechat.protocol.TextRules.MAX_TOPIC_BYTES;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -28,7 +32,7 @@ public final class TextRulesTest {
 		all.append('\u007f');
 		assertEquals("", TextRules.sanitize(all.toString()));
 		// Not control characters for section 4.4: kept.
-		assertEquals("a\u0080\u009f b", TextRules.sanitize("a\u0080\u009f b"));
+		assertEquals("a\u0080\u009f\u00a0b", TextRules.sanitize("a\u0080\u009f\u00a0b"));
 		assertEquals("=;.# ", TextRules.sanitize("=;.# "));
 	}
 
@@ -62,21 +66,79 @@ public final class TextRulesTest {
 		assertEquals("ab", TextRules.sanitize("a\ud83db"));
 		assertEquals("ab", TextRules.sanitize("a\ude00b"));
 		assertEquals("a", TextRules.sanitize("a\ud83d"));
-		assertEquals("😀", TextRules.sanitize("😀"));
-		assertEquals("😀", TextRules.sanitize("\ude00😀\ud83d"));
+		assertEquals("\ud83d\ude00", TextRules.sanitize("\ud83d\ude00"));
+		assertEquals("\ud83d\ude00", TextRules.sanitize("\ude00\ud83d\ude00\ud83d"));
 	}
 
 	@Test
 	public void testUtf8Length() {
 		assertEquals(0, TextRules.utf8Length(""));
 		assertEquals(1, TextRules.utf8Length("a"));
-		assertEquals(2, TextRules.utf8Length("é"));
-		assertEquals(3, TextRules.utf8Length("€"));
-		assertEquals(4, TextRules.utf8Length("😀"));
+		assertEquals(2, TextRules.utf8Length("\u00e9"));
+		assertEquals(3, TextRules.utf8Length("\u20ac"));
+		assertEquals(4, TextRules.utf8Length("\ud83d\ude00"));
 		Random random = new Random(2);
 		for(int i = 0; i < 100; i++) {
 			String text = ProtocolTestData.randomText(random, 500);
 			assertEquals(ProtocolTestData.utf8(text).length, TextRules.utf8Length(text));
+		}
+	}
+
+	/** Code points above U+FFFF whose low 16 bits look like a surrogate take 4 bytes too. */
+	@Test
+	public void testCharactersOf4BytesInTheRangeOfSurrogates() {
+		for(String c : new String[] { U_2D800, U_10D800, new String(Character.toChars(0x1D800)),
+				new String(Character.toChars(0x2DFFF)) }) {
+			assertEquals(4, utf8(c).length);
+			assertEquals(4, TextRules.utf8Length(c));
+			assertEquals(c, TextRules.sanitize(c));
+		}
+		String max = ProtocolTestData.repeat(U_2D800, 100);
+		assertEquals(400, utf8(max).length);
+		assertEquals(400, TextRules.utf8Length(max));
+		assertTrue(TextRules.isValid(max, MAX_MESSAGE_BYTES));
+		assertFalse(TextRules.isValid(max + U_10D800, MAX_MESSAGE_BYTES));
+		assertFalse(TextRules.isValid(max + "a", MAX_MESSAGE_BYTES));
+		assertFalse(TextRules.isValid(ProtocolTestData.repeat(U_10D800, 51), MAX_TOPIC_BYTES));
+
+		assertEquals(Arrays.asList(max, U_2D800),
+			TextRules.split(max + U_2D800, MAX_MESSAGE_BYTES));
+		List<String> texts = TextRules.toMessageTexts(ProtocolTestData.repeat(U_10D800, 250));
+		assertEquals(3, texts.size());
+		for(String text : texts)
+			assertTrue(utf8(text).length <= MAX_MESSAGE_BYTES);
+		assertEquals(ProtocolTestData.repeat(U_10D800, 100), texts.get(0));
+
+		assertEquals(ProtocolTestData.repeat(U_10D800, 50),
+			TextRules.truncate(ProtocolTestData.repeat(U_10D800, 51), MAX_TOPIC_BYTES));
+		assertEquals("abc" + ProtocolTestData.repeat(U_2D800, 49),
+			TextRules.truncate("abc" + ProtocolTestData.repeat(U_2D800, 50), MAX_TOPIC_BYTES));
+	}
+
+	/** utf8Length, isValid, split and truncate agree with Java's encoder on random texts of
+	 *  any code point. */
+	@Test
+	public void testLengthsAgreeWithTheEncoder() {
+		Random random = new Random(15);
+		for(int i = 0; i < 500; i++) {
+			StringBuilder text = new StringBuilder();
+			for(int j = random.nextInt(300); j > 0; j--) {
+				int codePoint;
+				do {
+					codePoint = random.nextInt(Character.MAX_CODE_POINT + 1);
+				} while(Character.getType(codePoint) == Character.SURROGATE
+					|| codePoint <= 0x1f || codePoint == 0x7f);
+				text.appendCodePoint(codePoint);
+			}
+			String value = text.toString();
+			assertEquals(utf8(value).length, TextRules.utf8Length(value));
+			assertEquals(utf8(value).length <= MAX_MESSAGE_BYTES,
+				TextRules.isValid(value, MAX_MESSAGE_BYTES));
+			for(String part : TextRules.split(value, MAX_MESSAGE_BYTES))
+				assertTrue(utf8(part).length <= MAX_MESSAGE_BYTES);
+			String start = TextRules.truncate(value, MAX_TOPIC_BYTES);
+			assertTrue(utf8(start).length <= MAX_TOPIC_BYTES);
+			assertTrue(value.startsWith(start));
 		}
 	}
 
@@ -94,8 +156,8 @@ public final class TextRulesTest {
 		assertFalse(TextRules.isValid("\u0001ACTION waves\u0001", MAX_MESSAGE_BYTES));
 		assertFalse(TextRules.isValid("a\ud83d", MAX_MESSAGE_BYTES));
 		assertFalse(TextRules.isValid("\ude00a", MAX_MESSAGE_BYTES));
-		assertTrue(TextRules.isValid("😀", 4));
-		assertFalse(TextRules.isValid("😀", 3));
+		assertTrue(TextRules.isValid("\ud83d\ude00", 4));
+		assertFalse(TextRules.isValid("\ud83d\ude00", 3));
 	}
 
 	@Test
@@ -114,17 +176,17 @@ public final class TextRulesTest {
 	/** A character whose UTF-8 sequence would cross the limit goes whole into the next text. */
 	@Test
 	public void testSplitNeverCutsAUtf8Sequence() {
-		assertEquals(Arrays.asList(repeat('a', 399), "é"),
-			TextRules.split(repeat('a', 399) + "é", MAX_MESSAGE_BYTES));
-		assertEquals(Arrays.asList(repeat('a', 398), "€"),
-			TextRules.split(repeat('a', 398) + "€", MAX_MESSAGE_BYTES));
-		assertEquals(Arrays.asList(repeat('a', 397), "😀b"),
-			TextRules.split(repeat('a', 397) + "😀b", MAX_MESSAGE_BYTES));
-		assertEquals(Arrays.asList(repeat('a', 396) + "😀", "b"),
-			TextRules.split(repeat('a', 396) + "😀b", MAX_MESSAGE_BYTES));
+		assertEquals(Arrays.asList(repeat('a', 399), "\u00e9"),
+			TextRules.split(repeat('a', 399) + "\u00e9", MAX_MESSAGE_BYTES));
+		assertEquals(Arrays.asList(repeat('a', 398), "\u20ac"),
+			TextRules.split(repeat('a', 398) + "\u20ac", MAX_MESSAGE_BYTES));
+		assertEquals(Arrays.asList(repeat('a', 397), "\ud83d\ude00b"),
+			TextRules.split(repeat('a', 397) + "\ud83d\ude00b", MAX_MESSAGE_BYTES));
+		assertEquals(Arrays.asList(repeat('a', 396) + "\ud83d\ude00", "b"),
+			TextRules.split(repeat('a', 396) + "\ud83d\ude00b", MAX_MESSAGE_BYTES));
 		// 134 characters of 3 bytes: 133 fit in 399 bytes.
-		List<String> parts = TextRules.split(repeat('中', 134), MAX_MESSAGE_BYTES);
-		assertEquals(Arrays.asList(repeat('中', 133), "中"), parts);
+		List<String> parts = TextRules.split(repeat('\u4e2d', 134), MAX_MESSAGE_BYTES);
+		assertEquals(Arrays.asList(repeat('\u4e2d', 133), "\u4e2d"), parts);
 	}
 
 	@Test
@@ -163,8 +225,43 @@ public final class TextRulesTest {
 	public void testToMessageTexts() {
 		assertEquals(Collections.emptyList(), TextRules.toMessageTexts("\u0002\u000304\u000f"));
 		assertEquals(Arrays.asList("red text"), TextRules.toMessageTexts("\u000304red\u0003 text"));
-		List<String> texts = TextRules.toMessageTexts("\u0002" + repeat('é', 201));
-		assertEquals(Arrays.asList(repeat('é', 200), "é"), texts);
+		List<String> texts = TextRules.toMessageTexts("\u0002" + repeat('\u00e9', 201));
+		assertEquals(Arrays.asList(repeat('\u00e9', 200), "\u00e9"), texts);
+	}
+
+	/** Section 4.4: a CTCP ACTION is published with the action flag, any other CTCP never. */
+	@Test
+	public void testCtcp() {
+		assertEquals(Collections.emptyList(), TextRules.toMessageTexts("\u0001VERSION\u0001"));
+		assertEquals(Collections.emptyList(), TextRules.toMessageTexts("\u0001PING 123\u0001"));
+		assertEquals(Collections.emptyList(), TextRules.toMessageTexts("\u0001ACTIONS\u0001"));
+		assertEquals(Collections.emptyList(), TextRules.toMessageTexts("\u0001"));
+		assertFalse(TextRules.isCtcpAction("\u0001VERSION\u0001"));
+		assertFalse(TextRules.isCtcpAction("\u0001ACTIONS waves\u0001"));
+
+		assertTrue(TextRules.isCtcpAction("\u0001ACTION waves\u0001"));
+		assertEquals(Arrays.asList("waves"),
+			TextRules.toMessageTexts("\u0001ACTION waves\u0001"));
+		// Some clients leave out the closing delimiter.
+		assertTrue(TextRules.isCtcpAction("\u0001ACTION waves"));
+		assertEquals(Arrays.asList("waves"), TextRules.toMessageTexts("\u0001ACTION waves"));
+		assertEquals(Arrays.asList(" two"),
+			TextRules.toMessageTexts("\u0001ACTION  two\u0001"));
+		assertEquals(Arrays.asList("red"),
+			TextRules.toMessageTexts("\u0001ACTION \u000304red\u0001"));
+		// An action without text is one empty text (section 4.4).
+		for(String empty : new String[] { "\u0001ACTION\u0001", "\u0001ACTION \u0001",
+				"\u0001ACTION", "\u0001ACTION \u0002\u0001" }) {
+			assertTrue(TextRules.isCtcpAction(empty));
+			assertEquals(Arrays.asList(""), TextRules.toMessageTexts(empty));
+		}
+		assertEquals(Arrays.asList(repeat('a', 400), "a"),
+			TextRules.toMessageTexts("\u0001ACTION " + repeat('a', 401) + "\u0001"));
+
+		// Not a CTCP: an ordinary line.
+		assertFalse(TextRules.isCtcpAction("ACTION waves"));
+		assertEquals(Arrays.asList("ACTION waves"), TextRules.toMessageTexts("ACTION waves"));
+		assertFalse(TextRules.isCtcpAction("hello"));
 	}
 
 	@Test
@@ -172,10 +269,10 @@ public final class TextRulesTest {
 		assertEquals("", TextRules.truncate("", 200));
 		assertEquals("abc", TextRules.truncate("abc", 200));
 		assertEquals(repeat('a', 200), TextRules.truncate(repeat('a', 250), 200));
-		assertEquals(repeat('a', 199), TextRules.truncate(repeat('a', 199) + "é", 200));
-		assertEquals(repeat('a', 197), TextRules.truncate(repeat('a', 197) + "😀", 200));
-		assertEquals(repeat('a', 196) + "😀",
-			TextRules.truncate(repeat('a', 196) + "😀", 200));
+		assertEquals(repeat('a', 199), TextRules.truncate(repeat('a', 199) + "\u00e9", 200));
+		assertEquals(repeat('a', 197), TextRules.truncate(repeat('a', 197) + "\ud83d\ude00", 200));
+		assertEquals(repeat('a', 196) + "\ud83d\ude00",
+			TextRules.truncate(repeat('a', 196) + "\ud83d\ude00", 200));
 	}
 
 	static String repeat(char c, int count) {

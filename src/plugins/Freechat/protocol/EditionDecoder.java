@@ -70,9 +70,11 @@ public final class EditionDecoder {
 			throw new InvalidEditionException(Reason.INVALID_ENCODING, e.toString());
 		}
 
-		// The version first: another version may have other fields.
+		// The version first: another version may have other fields. Like every number, it may
+		// have leading zeros (section 4.1).
 		String version = required(fields, VERSION);
-		if(!version.equals(Integer.toString(Edition.VERSION))) {
+		if(!isDigits(version) || !version.replaceFirst("^0+", "").equals(
+				Integer.toString(Edition.VERSION))) {
 			throw new InvalidEditionException(Reason.UNSUPPORTED_VERSION, "Version "
 				+ quote(version));
 		}
@@ -185,21 +187,30 @@ public final class EditionDecoder {
 		return new Topic(text, parseTime(TOPIC_TIME, time, receptionTime));
 	}
 
-	/** The messages {@code Message.<i>.*}, whose indices must be 0 to n - 1. */
+	/**
+	 * The messages {@code Message.<i>.*}, whose indices must be 0 to n - 1. A name under
+	 * {@code Message} which is not made of digits, such as {@code Message.Foo.Bar}, is an
+	 * unknown key, ignored so that a later minor change can add one (section 4.1). A name of
+	 * digits with a leading zero or out of range is an invalid index.
+	 */
 	private static List<Message> readMessages(SimpleFieldSet fields, long receptionTime)
 			throws InvalidEditionException {
 		List<Message> messages = new ArrayList<Message>();
 		SimpleFieldSet messageFields = fields.subset(MESSAGE);
 		if(messageFields == null)
 			return messages;
-		// The direct values, such as Message.Foo=bar, are unknown keys.
-		String[] names = messageFields.namesOfDirectSubsets();
-		SimpleFieldSet[] byIndex = new SimpleFieldSet[names.length];
+		// The direct values, such as Message.Foo=bar, are unknown keys too.
+		List<String> names = new ArrayList<String>();
+		for(String name : messageFields.namesOfDirectSubsets()) {
+			if(isDigits(name))
+				names.add(name);
+		}
+		SimpleFieldSet[] byIndex = new SimpleFieldSet[names.size()];
 		for(String name : names) {
 			int index = parseIndex(name);
 			if(index < 0 || index >= byIndex.length) {
 				throw new InvalidEditionException(Reason.INVALID_ENCODING, "The indices of the "
-					+ names.length + " messages are not 0 to " + (names.length - 1) + ": "
+					+ names.size() + " messages are not 0 to " + (names.size() - 1) + ": "
 					+ MESSAGE + "." + quote(name));
 			}
 			byIndex[index] = messageFields.subset(name);
@@ -246,59 +257,72 @@ public final class EditionDecoder {
 
 	/**
 	 * The {@code Seen.<j>} entries in increasing {@code <j>}. An invalid entry is only ignored
-	 * and logged (section 6): an entry with an invalid index or ID, an ID listed twice, and
-	 * the entries after the first {@link Edition#MAX_SEEN} valid ones.
+	 * (section 6): an entry with an invalid index or ID, an ID listed twice, and the entries
+	 * after the first {@link Edition#MAX_SEEN} valid ones. A name which is not made of digits
+	 * is an unknown key.
+	 *
+	 * The ignored entries are logged in a single line per edition, at level MINOR: an edition
+	 * may hold a hundred of them and arrives every 20 to 30 s, which must not flood the log.
 	 */
 	private static List<String> readSeen(SimpleFieldSet fields, RoomName room) {
 		List<String> seen = new ArrayList<String>();
 		SimpleFieldSet seenFields = fields.subset(SEEN);
 		if(seenFields == null)
 			return seen;
+		int ignored = 0;
+		String firstIgnored = null;
 		TreeMap<Integer, String> byIndex = new TreeMap<Integer, String>();
 		for(Map.Entry<String, String> entry : seenFields.directKeyValues().entrySet()) {
+			if(!isDigits(entry.getKey()))
+				continue;
 			int index = parseIndex(entry.getKey());
-			if(index < 0)
-				ignoreSeen(room, SEEN + "." + quote(entry.getKey()), "invalid index");
-			else
+			if(index < 0) {
+				if(ignored++ == 0)
+					firstIgnored = SEEN + "." + quote(entry.getKey()) + ": invalid index";
+			} else
 				byIndex.put(index, entry.getValue());
 		}
 		for(Map.Entry<Integer, String> entry : byIndex.entrySet()) {
-			String key = SEEN + "." + entry.getKey();
 			String id = entry.getValue();
+			String why = null;
 			if(!IdentityIds.isValid(id))
-				ignoreSeen(room, key, "invalid identity ID " + quote(id));
+				why = "invalid identity ID " + quote(id);
 			else if(seen.contains(id))
-				ignoreSeen(room, key, "identity ID listed twice");
+				why = "identity ID listed twice";
 			else if(seen.size() == Edition.MAX_SEEN)
-				ignoreSeen(room, key, "more than " + Edition.MAX_SEEN + " entries");
+				why = "more than " + Edition.MAX_SEEN + " entries";
 			else
 				seen.add(id);
+			if(why != null && ignored++ == 0)
+				firstIgnored = SEEN + "." + entry.getKey() + ": " + why;
+		}
+		if(ignored > 0) {
+			Logger.minor(EditionDecoder.class, "Ignored " + ignored + " Seen entries of an"
+				+ " edition in #" + room + ", the first one " + firstIgnored);
 		}
 		return seen;
 	}
 
-	private static void ignoreSeen(RoomName room, String key, String why) {
-		Logger.normal(EditionDecoder.class, "Ignoring " + key + " of an edition in #" + room
-			+ ": " + why);
+	private static boolean isDigits(String value) {
+		if(value.isEmpty())
+			return false;
+		for(int i = 0; i < value.length(); i++) {
+			if(value.charAt(i) < '0' || value.charAt(i) > '9')
+				return false;
+		}
+		return true;
 	}
 
 	/** The index {@code <i>} or {@code <j>} in its only form, without leading zero, or -1. */
 	private static int parseIndex(String value) {
-		if(value.isEmpty() || value.length() > 9 || (value.length() > 1 && value.charAt(0) == '0'))
+		if(!isDigits(value) || value.length() > 9 || (value.length() > 1 && value.charAt(0) == '0'))
 			return -1;
-		for(int i = 0; i < value.length(); i++) {
-			if(value.charAt(i) < '0' || value.charAt(i) > '9')
-				return -1;
-		}
 		return Integer.parseInt(value);
 	}
 
-	/** A decimal number of 0 or more: digits only, no sign. */
+	/** A decimal number of 0 or more: digits only, no sign, leading zeros allowed. */
 	private static long parseNumber(String key, String value) throws InvalidEditionException {
-		boolean digitsOnly = !value.isEmpty();
-		for(int i = 0; i < value.length(); i++)
-			digitsOnly &= value.charAt(i) >= '0' && value.charAt(i) <= '9';
-		if(digitsOnly) {
+		if(isDigits(value)) {
 			try {
 				return Long.parseLong(value);
 			} catch(NumberFormatException e) {

@@ -36,6 +36,9 @@ public final class EditionEncoder {
 	 * Each step measures the whole text again, so the size is exact even when an index
 	 * {@code <i>} gets one more digit.
 	 *
+	 * The oldest new message is always kept: section 4.4 guarantees the room for it, so the
+	 * new messages never wait forever.
+	 *
 	 * @throws IllegalArgumentException If a repeated message does not have a lower number than
 	 *     every new message.
 	 */
@@ -64,6 +67,14 @@ public final class EditionEncoder {
 				break;
 			}
 			bytes = attempt;
+		}
+		// The first new message always fits: even with numbers and times of 19 digits, the
+		// fixed fields take at most 94 bytes, the topic 237 and a message 510, since Message
+		// refuses a text of more than 400 bytes: 841 in all. A message which did not fit here
+		// would never fit and block every later one: fail loudly instead.
+		if(content.newMessages.isEmpty() && !newMessages.isEmpty()) {
+			throw new IllegalStateException("A new message never fits in an edition: "
+				+ newMessages.get(0));
 		}
 
 		for(int i = repeatedMessages.size() - 1; i >= 0; i--) {

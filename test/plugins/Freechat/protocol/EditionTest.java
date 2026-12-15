@@ -65,12 +65,16 @@ public final class EditionTest {
 		assertMessageInvalid(0, 0, "a\nb");
 		assertMessageInvalid(0, 0, "\u000304red");
 		assertMessageInvalid(0, 0, ProtocolTestData.maximalText('x') + "x");
+		// 101 characters of 4 bytes, which a length counted on chars would accept.
+		new Message(0, 0, ProtocolTestData.repeat(ProtocolTestData.U_2D800, 100), false);
+		assertMessageInvalid(0, 0, ProtocolTestData.repeat(ProtocolTestData.U_2D800, 101));
+		assertMessageInvalid(0, 0, ProtocolTestData.repeat(ProtocolTestData.U_10D800, 101));
 	}
 
 	@Test
 	public void testTopic() {
 		assertEquals("", new Topic("", 0).getText());
-		new Topic(TextRulesTest.repeat('é', 100), 0);
+		new Topic(TextRulesTest.repeat('\u00e9', 100), 0);
 		try {
 			new Topic(TextRulesTest.repeat('a', 201), 0);
 			fail();
@@ -79,6 +83,13 @@ public final class EditionTest {
 		}
 		try {
 			new Topic("a\u0002b", 0);
+			fail();
+		} catch(IllegalArgumentException e) {
+			// Expected.
+		}
+		new Topic(ProtocolTestData.repeat(ProtocolTestData.U_10D800, 50), 0);
+		try {
+			new Topic(ProtocolTestData.repeat(ProtocolTestData.U_10D800, 51), 0);
 			fail();
 		} catch(IllegalArgumentException e) {
 			// Expected.

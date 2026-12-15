@@ -32,6 +32,14 @@ final class ProtocolTestData {
 	/** The time of the example edition. */
 	static final long EXAMPLE_TIME = 1797199200L;
 
+	/**
+	 * Characters of 4 bytes in UTF-8 whose code point has low 16 bits in the range of the
+	 * surrogates, U+D800 to U+DFFF: a length computed on a char instead of the code point
+	 * would count them as unpaired surrogates.
+	 */
+	static final String U_2D800 = new String(Character.toChars(0x2D800));
+	static final String U_10D800 = new String(Character.toChars(0x10D800));
+
 	/** A room name of the maximal length. */
 	static final RoomName LONGEST_ROOM = RoomName.parse("abcdefghijklmnopqrstuvwxyz-_0123");
 
@@ -54,7 +62,7 @@ final class ProtocolTestData {
 	/** A text of exactly {@link TextRules#MAX_MESSAGE_BYTES} bytes mixing 1, 2, 3 and 4 bytes
 	 *  sequences. */
 	static String maximalText(char filler) {
-		StringBuilder text = new StringBuilder("é€😀"); // 2 + 3 + 4 bytes
+		StringBuilder text = new StringBuilder("\u00e9\u20ac\ud83d\ude00"); // 2 + 3 + 4 bytes
 		while(TextRules.utf8Length(text.toString()) < TextRules.MAX_MESSAGE_BYTES)
 			text.append(filler);
 		return text.toString();
@@ -63,8 +71,8 @@ final class ProtocolTestData {
 	/** A random text which follows section 4.4, of at most maxBytes, with characters of every
 	 *  size, '=' and spaces. */
 	static String randomText(Random random, int maxBytes) {
-		String[] pieces = { "a", "Z", "=", " ", "é", "€", "😀", "中",
-			";", ".", "#", "~" };
+		String[] pieces = { "a", "Z", "=", " ", "\u00e9", "\u20ac", "\ud83d\ude00", "\u4e2d",
+			";", ".", "#", "~", U_2D800, U_10D800 };
 		StringBuilder text = new StringBuilder();
 		int target = random.nextInt(maxBytes + 1);
 		while(true) {
@@ -73,6 +81,13 @@ final class ProtocolTestData {
 				return text.toString();
 			text.append(piece);
 		}
+	}
+
+	static String repeat(String text, int count) {
+		StringBuilder result = new StringBuilder();
+		for(int i = 0; i < count; i++)
+			result.append(text);
+		return result.toString();
 	}
 
 	static byte[] utf8(String text) {

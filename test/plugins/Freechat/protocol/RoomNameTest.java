@@ -42,11 +42,11 @@ public final class RoomNameTest {
 		assertInvalid("hyphanet ");
 		assertInvalid("hyph.anet");
 		assertInvalid("hyph#anet");
-		assertInvalid("café");
-		assertInvalid("Été");
+		assertInvalid("caf\u00e9");
+		assertInvalid("\u00c9t\u00e9");
 		// String.toLowerCase() would map these to ASCII letters.
-		assertInvalid("K"); // Kelvin sign, lower case "k".
-		assertInvalid("İstanbul"); // Capital I with dot.
+		assertInvalid("\u212a"); // Kelvin sign, lower case "k".
+		assertInvalid("\u0130stanbul"); // Capital I with dot.
 		assertInvalid("room\u0000");
 		assertInvalid("&local");
 	}

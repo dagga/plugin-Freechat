@@ -14,8 +14,9 @@ import java.util.regex.Pattern;
  * {@link #MAX_TOPIC_BYTES} for the topic.
  *
  * The author's node cleans a line with {@link #sanitize(String)}, then splits it with
- * {@link #split(String, int)}, as {@link #toMessageTexts(String)} does. A reader only checks the
- * texts with {@link #isValid(String, int)}: an edition with an invalid text is dropped.
+ * {@link #split(String, int)}, as {@link #toMessageTexts(String)} does, which also handles the
+ * CTCPs. A reader only checks the texts with {@link #isValid(String, int)}: an edition with an
+ * invalid text is dropped.
  */
 public final class TextRules {
 
@@ -35,6 +36,12 @@ public final class TextRules {
 		"\\x03(?:[0-9]{1,2}(?:,[0-9]{1,2})?)?"
 		+ "|\\x04(?:[0-9A-Fa-f]{6}(?:,[0-9A-Fa-f]{6})?)?");
 
+	/** The delimiter of an IRC CTCP, at the start and the end of the text of a PRIVMSG. */
+	private static final String CTCP_DELIMITER = "\u0001";
+
+	/** The CTCP of IRC's {@code /me}, the only one which is published. */
+	private static final String CTCP_ACTION = "ACTION";
+
 	private TextRules() {}
 
 	/**
@@ -42,6 +49,9 @@ public final class TextRules {
 	 * control characters U+0000 to U+001F and U+007F (which include the other IRC formatting
 	 * codes: bold, italic, underline, reverse, reset...), and any unpaired surrogate, which has
 	 * no UTF-8 encoding.
+	 *
+	 * It does not recognize a CTCP: it would turn {@code \x01VERSION\x01} into "VERSION". A line
+	 * from IRC goes through {@link #toMessageTexts(String)}, which does.
 	 */
 	public static String sanitize(String text) {
 		String withoutColours = IRC_COLOUR.matcher(text).replaceAll("");
@@ -104,9 +114,12 @@ public final class TextRules {
 			return 1;
 		if(codePoint < 0x800)
 			return 2;
-		if(Character.isSurrogate((char)codePoint))
-			return 1;
-		return codePoint < 0x10000 ? 3 : 4;
+		if(codePoint < 0x10000) {
+			// Only here can a code point be an unpaired surrogate: above U+FFFF, the low 16
+			// bits of a code point such as U+2D800 look like one but mean nothing.
+			return Character.isSurrogate((char)codePoint) ? 1 : 3;
+		}
+		return 4;
 	}
 
 	/**
@@ -141,12 +154,47 @@ public final class TextRules {
 	}
 
 	/**
-	 * The texts of the messages which publish one line typed by the user: the line sanitized,
-	 * then split into texts of at most {@link #MAX_MESSAGE_BYTES} bytes. Empty if nothing is
-	 * left of the line.
+	 * The texts of the messages which publish one line sent by the user, the text of an IRC
+	 * PRIVMSG: the line sanitized, then split into texts of at most {@link #MAX_MESSAGE_BYTES}
+	 * bytes.
+	 *
+	 * A CTCP, a line which starts with {@code \x01}, is handled as section 4.4 says:
+	 * - a CTCP {@code ACTION} (IRC {@code /me}) gives the texts of its argument, without its
+	 *   delimiters, and at least one text, which may be empty: the caller publishes them with
+	 *   the action flag, see {@link #isCtcpAction(String)};
+	 * - any other CTCP, such as {@code VERSION}, gives no text: it is never published.
+	 *
+	 * Otherwise the result is empty if nothing is left of the line.
 	 */
 	public static List<String> toMessageTexts(String line) {
+		if(isCtcp(line)) {
+			if(!isCtcpAction(line))
+				return Collections.emptyList();
+			String argument = line.substring(1 + CTCP_ACTION.length());
+			if(argument.endsWith(CTCP_DELIMITER))
+				argument = argument.substring(0, argument.length() - 1);
+			if(argument.startsWith(" "))
+				argument = argument.substring(1);
+			List<String> texts = split(sanitize(argument), MAX_MESSAGE_BYTES);
+			return texts.isEmpty() ? Collections.singletonList("") : texts;
+		}
 		return split(sanitize(line), MAX_MESSAGE_BYTES);
+	}
+
+	/**
+	 * True if the line is a CTCP {@code ACTION}, IRC {@code /me}: {@code \x01ACTION},
+	 * optionally followed by a space and the text, and by the closing {@code \x01}, which
+	 * some clients leave out. Its messages are published with {@code Action=true}.
+	 */
+	public static boolean isCtcpAction(String line) {
+		if(!line.startsWith(CTCP_DELIMITER + CTCP_ACTION))
+			return false;
+		String rest = line.substring(1 + CTCP_ACTION.length());
+		return rest.isEmpty() || rest.startsWith(" ") || rest.startsWith(CTCP_DELIMITER);
+	}
+
+	private static boolean isCtcp(String line) {
+		return line.startsWith(CTCP_DELIMITER);
 	}
 
 	/**
