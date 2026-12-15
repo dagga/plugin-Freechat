@@ -91,7 +91,8 @@ public final class FredEditionInserterTest {
 		assertFailure(InsertExceptionMode.COLLISION, "failed COLLISION");
 		assertFailure(InsertExceptionMode.ROUTE_REALLY_NOT_FOUND, "failed TRANSIENT");
 		assertFailure(InsertExceptionMode.REJECTED_OVERLOAD, "failed TRANSIENT");
-		assertFailure(InsertExceptionMode.INTERNAL_ERROR, "failed FATAL");
+		assertFailure(InsertExceptionMode.INVALID_URI, "failed FATAL");
+		assertFailure(InsertExceptionMode.INTERNAL_ERROR, "failed TRANSIENT");
 	}
 
 	private void assertFailure(InsertExceptionMode mode, String expected) {
@@ -105,7 +106,7 @@ public final class FredEditionInserterTest {
 
 	@Test
 	public void testInsertRefusedByFredIsAFailure() {
-		node.insertRefusal = new InsertException(InsertExceptionMode.INTERNAL_ERROR);
+		node.insertRefusal = new InsertException(InsertExceptionMode.INVALID_URI);
 		inserter.insert(identity.insertURI, "hyphanet", 42, new byte[10], callback);
 		assertEquals(1, callback.results.size());
 		assertEquals("failed FATAL", callback.results.get(0));

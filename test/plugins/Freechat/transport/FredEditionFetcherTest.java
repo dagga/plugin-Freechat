@@ -93,6 +93,8 @@ public final class FredEditionFetcherTest {
 		assertResult(FetchExceptionMode.REJECTED_OVERLOAD, "failed 42 TRANSIENT");
 		assertResult(FetchExceptionMode.TOO_BIG, "failed 42 FATAL");
 		assertResult(FetchExceptionMode.INVALID_METADATA, "failed 42 FATAL");
+		assertResult(FetchExceptionMode.NOT_ENOUGH_DISK_SPACE, "failed 42 TRANSIENT");
+		assertResult(FetchExceptionMode.CANCELLED, "failed 42 TRANSIENT");
 	}
 
 	private void assertResult(FetchExceptionMode mode, String expected) {
@@ -109,7 +111,7 @@ public final class FredEditionFetcherTest {
 		node.fetchRefusal = new FetchException(FetchExceptionMode.INTERNAL_ERROR);
 		fetcher.fetch(identity.requestURI, "hyphanet", 42, callback);
 		assertEquals(1, callback.results.size());
-		assertEquals("failed 42 FATAL", callback.results.get(0));
+		assertEquals("failed 42 TRANSIENT", callback.results.get(0));
 	}
 
 	@Test

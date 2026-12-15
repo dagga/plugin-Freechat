@@ -35,7 +35,12 @@ public final class FredFailuresTest {
 		assertFetchFailure(Kind.FATAL, FetchExceptionMode.TOO_BIG);
 		assertFetchFailure(Kind.FATAL, FetchExceptionMode.INVALID_METADATA);
 		assertFetchFailure(Kind.FATAL, FetchExceptionMode.BLOCK_DECODE_ERROR);
-		assertFetchFailure(Kind.FATAL, FetchExceptionMode.INTERNAL_ERROR);
+		assertFetchFailure(Kind.FATAL, FetchExceptionMode.UNKNOWN_METADATA);
+		// Errors of the local node: the edition may well exist.
+		assertFetchFailure(Kind.TRANSIENT, FetchExceptionMode.INTERNAL_ERROR);
+		assertFetchFailure(Kind.TRANSIENT, FetchExceptionMode.BUCKET_ERROR);
+		assertFetchFailure(Kind.TRANSIENT, FetchExceptionMode.NOT_ENOUGH_DISK_SPACE);
+		assertFetchFailure(Kind.TRANSIENT, FetchExceptionMode.CANCELLED);
 	}
 
 	@Test
@@ -46,8 +51,11 @@ public final class FredFailuresTest {
 		assertInsertFailure(Kind.TRANSIENT, InsertExceptionMode.REJECTED_OVERLOAD);
 		assertInsertFailure(Kind.TRANSIENT, InsertExceptionMode.TOO_MANY_RETRIES_IN_BLOCKS);
 		assertInsertFailure(Kind.FATAL, InsertExceptionMode.INVALID_URI);
-		assertInsertFailure(Kind.FATAL, InsertExceptionMode.INTERNAL_ERROR);
 		assertInsertFailure(Kind.FATAL, InsertExceptionMode.TOO_BIG);
+		assertInsertFailure(Kind.FATAL, InsertExceptionMode.META_STRINGS_NOT_SUPPORTED);
+		assertInsertFailure(Kind.TRANSIENT, InsertExceptionMode.INTERNAL_ERROR);
+		assertInsertFailure(Kind.TRANSIENT, InsertExceptionMode.BUCKET_ERROR);
+		assertInsertFailure(Kind.TRANSIENT, InsertExceptionMode.CANCELLED);
 	}
 
 	private static void assertFetchFailure(Kind expected, FetchExceptionMode mode) {

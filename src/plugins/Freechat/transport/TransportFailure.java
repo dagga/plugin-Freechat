@@ -14,8 +14,9 @@ public final class TransportFailure {
 	public enum Kind {
 		/**
 		 * The same request may succeed later: the node had too few peers, a peer was overloaded,
-		 * an insert ran out of retries... The engine requests again at its usual interval, or
-		 * inserts the same edition again.
+		 * an insert ran out of retries, the node had a local error such as a full temporary disk,
+		 * or it stopped the request at its shutdown... The engine requests again at its usual
+		 * interval, or inserts the same edition again.
 		 */
 		TRANSIENT,
 		/**
@@ -25,8 +26,9 @@ public final class TransportFailure {
 		 */
 		COLLISION,
 		/**
-		 * Retrying cannot help: the data is invalid or too big, or the node had an internal
-		 * error. For a fetch, the edition is dropped (doc/protocol.md section 6, "Validation").
+		 * Retrying cannot help: the data under the key is invalid or too big, or the key itself
+		 * is invalid. For a fetch, the edition is dropped (doc/protocol.md section 6,
+		 * "Validation").
 		 */
 		FATAL
 	}
