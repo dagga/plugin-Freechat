@@ -89,22 +89,30 @@ public final class WoTClient {
 		final String message;
 		final String expectedReply;
 		final ReplyParser<T> parser;
+		/** The identity which the request is about, null if none. */
+		final String identityID;
+		/** The own identity of the request, null if none. */
+		final String ownIdentityID;
 		final CompletableFuture<T> result = new CompletableFuture<T>();
 		/** Null until scheduled, see {@link WoTClient#send(SimpleFieldSet, String,
 		 *  ReplyParser)}. */
 		volatile ScheduledFuture<?> timeout;
 
-		Request(String message, String expectedReply, ReplyParser<T> parser) {
+		Request(String message, String expectedReply, ReplyParser<T> parser, String identityID,
+				String ownIdentityID) {
 			this.message = message;
 			this.expectedReply = expectedReply;
 			this.parser = parser;
+			this.identityID = identityID;
+			this.ownIdentityID = ownIdentityID;
 		}
 
 		void complete(FCPPluginMessage reply) {
 			cancelTimeout();
 			try {
 				SimpleFieldSet params =
-					WoTReplyParser.checkReply(message, expectedReply, reply);
+					WoTReplyParser.checkReply(message, expectedReply, identityID,
+						ownIdentityID, reply);
 				result.complete(parser.parse(params));
 			} catch(WoTException e) {
 				result.completeExceptionally(e);
@@ -201,7 +209,8 @@ public final class WoTClient {
 	public CompletableFuture<List<OwnIdentity>> getOwnIdentities() {
 		SimpleFieldSet params = new SimpleFieldSet(true);
 		params.putOverwrite("Message", "GetOwnIdentities");
-		return send(params, "OwnIdentities", new ReplyParser<List<OwnIdentity>>() {
+		return send(params, "OwnIdentities", null, null,
+				new ReplyParser<List<OwnIdentity>>() {
 			@Override
 			public List<OwnIdentity> parse(SimpleFieldSet reply) throws WoTException {
 				return WoTReplyParser.parseOwnIdentities(reply);
@@ -215,16 +224,19 @@ public final class WoTClient {
 	 * changes if the identity has the context already. WoT message "AddContext".
 	 *
 	 * @return Completes with null once WoT stored the context. Fails with
-	 *     {@link WoTException.Kind#UNKNOWN_IDENTITY} if the ID is not an own identity.
+	 *     {@link WoTException.Kind#UNKNOWN_OWN_IDENTITY} if the ID is not an own identity.
+	 * @throws NullPointerException If the ID is null: a programming error.
 	 */
 	public CompletableFuture<Void> addFreechatContext(String ownIdentityID) {
 		if(ownIdentityID == null)
 			throw new NullPointerException();
+		if(!isValidID(ownIdentityID))
+			return invalidID("AddContext", WoTException.Kind.UNKNOWN_OWN_IDENTITY);
 		SimpleFieldSet params = new SimpleFieldSet(true);
 		params.putOverwrite("Message", "AddContext");
 		params.putOverwrite("Identity", ownIdentityID);
 		params.putOverwrite("Context", CONTEXT);
-		return send(params, "ContextAdded", new ReplyParser<Void>() {
+		return send(params, "ContextAdded", null, ownIdentityID, new ReplyParser<Void>() {
 			@Override
 			public Void parse(SimpleFieldSet reply) {
 				return null;
@@ -239,18 +251,22 @@ public final class WoTClient {
 	 * of 0 or more. WoT leaves the own identities of the node out of this list.
 	 *
 	 * @return Every returned identity is {@link Identity#isAcceptedMember()}. Fails with
-	 *     {@link WoTException.Kind#UNKNOWN_IDENTITY} if the ID is not an own identity.
+	 *     {@link WoTException.Kind#UNKNOWN_OWN_IDENTITY} if the ID is not an own identity.
+	 * @throws NullPointerException If the ID is null: a programming error.
 	 */
 	public CompletableFuture<List<Identity>> getMembers(final String ownIdentityID) {
 		if(ownIdentityID == null)
 			throw new NullPointerException();
+		if(!isValidID(ownIdentityID))
+			return invalidID("GetIdentitiesByScore", WoTException.Kind.UNKNOWN_OWN_IDENTITY);
 		SimpleFieldSet params = new SimpleFieldSet(true);
 		params.putOverwrite("Message", "GetIdentitiesByScore");
 		params.putOverwrite("Truster", ownIdentityID);
 		params.putOverwrite("Selection", "+");
 		params.putOverwrite("Context", CONTEXT);
 		params.put("WantTrustValues", false);
-		return send(params, "Identities", new ReplyParser<List<Identity>>() {
+		return send(params, "Identities", null, ownIdentityID,
+				new ReplyParser<List<Identity>>() {
 			@Override
 			public List<Identity> parse(SimpleFieldSet reply) throws WoTException {
 				List<Identity> members = new ArrayList<Identity>();
@@ -274,17 +290,25 @@ public final class WoTClient {
 	 * "GetIdentity".
 	 *
 	 * @return Fails with {@link WoTException.Kind#UNKNOWN_IDENTITY} if WoT does not know the
-	 *     identity, or if the own identity does not exist.
+	 *     identity, or with {@link WoTException.Kind#UNKNOWN_OWN_IDENTITY} if the own identity
+	 *     is not an own identity in WoT. WoT tells both apart only by the ID in the text of
+	 *     its error: if the two IDs are equal, the failure is UNKNOWN_IDENTITY.
+	 * @throws NullPointerException If an ID is null: a programming error.
 	 */
 	public CompletableFuture<Identity> getIdentity(String identityID,
 			final String ownIdentityID) {
 		if(identityID == null || ownIdentityID == null)
 			throw new NullPointerException();
+		if(!isValidID(identityID))
+			return invalidID("GetIdentity", WoTException.Kind.UNKNOWN_IDENTITY);
+		if(!isValidID(ownIdentityID))
+			return invalidID("GetIdentity", WoTException.Kind.UNKNOWN_OWN_IDENTITY);
 		SimpleFieldSet params = new SimpleFieldSet(true);
 		params.putOverwrite("Message", "GetIdentity");
 		params.putOverwrite("Identity", identityID);
 		params.putOverwrite("Truster", ownIdentityID);
-		return send(params, "Identity", new ReplyParser<Identity>() {
+		return send(params, "Identity", identityID, ownIdentityID,
+				new ReplyParser<Identity>() {
 			@Override
 			public Identity parse(SimpleFieldSet reply) throws WoTException {
 				return WoTReplyParser.parseIdentity(reply, ownIdentityID);
@@ -319,13 +343,41 @@ public final class WoTClient {
 	}
 
 	/**
+	 * Whether an ID can be sent to WoT. It may still be unknown there: this only refuses what
+	 * would break the FCP message, since SimpleFieldSet throws on a line feed. An edition may
+	 * carry any text in its "Seen" entries.
+	 */
+	static boolean isValidID(String id) {
+		if(id.isEmpty())
+			return false;
+		for(int i = 0; i < id.length(); i++) {
+			char c = id.charAt(i);
+			if(c < 0x20 || c == 0x7F)
+				return false;
+		}
+		return true;
+	}
+
+	/** Fails without asking WoT: it cannot know an ID which {@link #isValidID(String)}
+	 *  refuses. */
+	private static <T> CompletableFuture<T> invalidID(String message, WoTException.Kind kind) {
+		CompletableFuture<T> result = new CompletableFuture<T>();
+		result.completeExceptionally(new WoTException(kind, "Not sending " + message
+			+ ": invalid identity ID"));
+		return result;
+	}
+
+	/**
 	 * Sends a request to WoT. Does not wait.
 	 *
 	 * @param expectedReply The "Message" of the reply of WoT on success.
+	 * @param identityID The identity which the request is about, null if none.
+	 * @param ownIdentityID The own identity of the request, null if none.
 	 */
 	private <T> CompletableFuture<T> send(SimpleFieldSet params, String expectedReply,
-			ReplyParser<T> parser) {
-		final Request<T> request = new Request<T>(params.get("Message"), expectedReply, parser);
+			String identityID, String ownIdentityID, ReplyParser<T> parser) {
+		final Request<T> request = new Request<T>(params.get("Message"), expectedReply, parser,
+			identityID, ownIdentityID);
 		if(terminated) {
 			request.fail(new WoTException(WoTException.Kind.TERMINATED,
 				"Not sending " + request.message + ": terminated"));

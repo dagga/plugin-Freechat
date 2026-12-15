@@ -252,6 +252,29 @@ public final class WoTClientTest {
 	}
 
 	@Test
+	public void testUnknownOwnIdentity() throws Exception {
+		CompletableFuture<List<Identity>> result = client.getMembers(WoTReplyParserTest.CAROL_ID);
+		FakeConnection c = wot.last();
+		c.reply(WoTReplies.errorMessageFCP(c.lastSent(),
+			"plugins.WebOfTrust.exceptions.UnknownIdentityException: "
+				+ WoTReplyParserTest.CAROL_ID));
+		assertFails(WoTException.Kind.UNKNOWN_OWN_IDENTITY, result);
+	}
+
+	/** A line feed would make SimpleFieldSet throw: the future fails instead, without asking
+	 *  WoT. */
+	@Test
+	public void testInvalidIDs() throws Exception {
+		assertFails(WoTException.Kind.UNKNOWN_IDENTITY,
+			client.getIdentity("a\nMessage=RemoveContext", WoTReplyParserTest.ALICE_ID));
+		assertFails(WoTException.Kind.UNKNOWN_OWN_IDENTITY,
+			client.getIdentity(WoTReplyParserTest.CAROL_ID, "a\nb"));
+		assertFails(WoTException.Kind.UNKNOWN_OWN_IDENTITY, client.getMembers(""));
+		assertFails(WoTException.Kind.UNKNOWN_OWN_IDENTITY, client.addFreechatContext("a\rb"));
+		assertTrue(wot.connections.isEmpty());
+	}
+
+	@Test
 	public void testErrorReply() throws Exception {
 		CompletableFuture<Void> result = client.addFreechatContext(WoTReplyParserTest.BOB_ID);
 		FakeConnection c = wot.last();

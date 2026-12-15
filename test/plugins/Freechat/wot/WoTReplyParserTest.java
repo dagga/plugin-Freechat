@@ -300,22 +300,50 @@ public final class WoTReplyParserTest {
 	public void testCheckReplyReturnsTheParams() throws Exception {
 		FCPPluginMessage request = request("AddContext");
 		SimpleFieldSet params = WoTReplies.handleAddContext();
-		assertSame(params, WoTReplyParser.checkReply("AddContext", "ContextAdded",
-			WoTReplies.reply(request, params)));
+		assertSame(params, WoTReplyParser.checkReply("AddContext", "ContextAdded", null,
+			ALICE_ID, WoTReplies.reply(request, params)));
 	}
 
 	@Test
 	public void testUnknownIdentityError() {
 		FCPPluginMessage request = request("GetIdentity");
 		assertCheckFails(WoTException.Kind.UNKNOWN_IDENTITY, "GetIdentity", "Identity",
-			WoTReplies.errorMessageFCP(request,
+			DAVE_ID, ALICE_ID, WoTReplies.errorMessageFCP(request,
 				"plugins.WebOfTrust.exceptions.UnknownIdentityException: " + DAVE_ID));
+	}
+
+	/** WoT throws the same exception when the truster is not an own identity: only the ID in
+	 *  its message tells them apart. */
+	@Test
+	public void testUnknownTrusterError() {
+		FCPPluginMessage request = request("GetIdentity");
+		assertCheckFails(WoTException.Kind.UNKNOWN_OWN_IDENTITY, "GetIdentity", "Identity",
+			DAVE_ID, CAROL_ID, WoTReplies.errorMessageFCP(request,
+				"plugins.WebOfTrust.exceptions.UnknownIdentityException: " + CAROL_ID));
+	}
+
+	/** GetIdentity looks the identity up first. */
+	@Test
+	public void testUnknownIdentityWhichIsAlsoTheTruster() {
+		FCPPluginMessage request = request("GetIdentity");
+		assertCheckFails(WoTException.Kind.UNKNOWN_IDENTITY, "GetIdentity", "Identity",
+			DAVE_ID, DAVE_ID, WoTReplies.errorMessageFCP(request,
+				"plugins.WebOfTrust.exceptions.UnknownIdentityException: " + DAVE_ID));
+	}
+
+	/** In a request with only an own identity, the unknown one can only be the own one. */
+	@Test
+	public void testUnknownOwnIdentityError() {
+		FCPPluginMessage request = request("GetIdentitiesByScore");
+		assertCheckFails(WoTException.Kind.UNKNOWN_OWN_IDENTITY, "GetIdentitiesByScore",
+			"Identities", null, BOB_ID, WoTReplies.errorMessageFCP(request,
+				"plugins.WebOfTrust.exceptions.UnknownIdentityException: " + BOB_ID));
 	}
 
 	@Test
 	public void testOtherError() {
 		FCPPluginMessage request = request("AddContext");
-		assertCheckFails(WoTException.Kind.ERROR, "AddContext", "ContextAdded",
+		assertCheckFails(WoTException.Kind.ERROR, "AddContext", "ContextAdded", null, BOB_ID,
 			WoTReplies.errorMessageFCP(request,
 				"plugins.WebOfTrust.exceptions.InvalidParameterException: Invalid context"));
 	}
@@ -324,22 +352,23 @@ public final class WoTReplyParserTest {
 	@Test
 	public void testErrorOfFred() {
 		FCPPluginMessage request = request("GetOwnIdentities");
-		assertCheckFails(WoTException.Kind.ERROR, "GetOwnIdentities", "OwnIdentities",
-			FCPPluginMessage.constructReplyMessage(request, null, null, false, "InternalError",
-				"FredPluginFCPMessageHandler threw."));
+		assertCheckFails(WoTException.Kind.ERROR, "GetOwnIdentities", "OwnIdentities", null,
+			null, FCPPluginMessage.constructReplyMessage(request, null, null, false,
+				"InternalError", "FredPluginFCPMessageHandler threw."));
 	}
 
 	@Test
 	public void testUnexpectedReply() {
 		FCPPluginMessage request = request("GetOwnIdentities");
 		assertCheckFails(WoTException.Kind.BAD_REPLY, "GetOwnIdentities", "OwnIdentities",
-			WoTReplies.reply(request, WoTReplies.handleAddContext()));
+			null, null, WoTReplies.reply(request, WoTReplies.handleAddContext()));
 	}
 
 	private static void assertCheckFails(WoTException.Kind kind, String request,
-			String expectedReply, FCPPluginMessage reply) {
+			String expectedReply, String identityID, String ownIdentityID,
+			FCPPluginMessage reply) {
 		try {
-			WoTReplyParser.checkReply(request, expectedReply, reply);
+			WoTReplyParser.checkReply(request, expectedReply, identityID, ownIdentityID, reply);
 			fail();
 		} catch(WoTException e) {
 			assertSame(kind, e.getKind());

@@ -22,8 +22,14 @@ public final class WoTException extends Exception {
 		DISCONNECTED,
 		/** WoT did not reply in time. It may be busy, for example computing scores. */
 		TIMEOUT,
-		/** WoT does not know the identity of the request, own or not. */
+		/** WoT does not know the identity which the request is about, or its ID is invalid. */
 		UNKNOWN_IDENTITY,
+		/**
+		 * The own identity of the request, the one whose point of view is asked, is not an own
+		 * identity in WoT: unknown, deleted, or the identity of somebody else. Or its ID is
+		 * invalid.
+		 */
+		UNKNOWN_OWN_IDENTITY,
 		/** WoT replied with an error. */
 		ERROR,
 		/** WoT replied with a message which Freechat does not understand. */

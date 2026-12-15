@@ -35,13 +35,17 @@ final class WoTReplyParser {
 	 *
 	 * @param request The "Message" of the request, for the error messages.
 	 * @param expectedReply The "Message" which WoT puts in the reply on success.
+	 * @param identityID The identity which the request is about, null if none.
+	 * @param ownIdentityID The own identity of the request, null if none.
 	 * @return The params of the reply.
-	 * @throws WoTException {@link WoTException.Kind#UNKNOWN_IDENTITY} if WoT does not know an
-	 *     identity of the request, {@link WoTException.Kind#ERROR} for another error,
-	 *     {@link WoTException.Kind#BAD_REPLY} for an unexpected message.
+	 * @throws WoTException {@link WoTException.Kind#UNKNOWN_IDENTITY} or
+	 *     {@link WoTException.Kind#UNKNOWN_OWN_IDENTITY} if WoT does not know an identity of the
+	 *     request, see {@link #unknownIdentityKind(String, String, String)};
+	 *     {@link WoTException.Kind#ERROR} for another error, {@link WoTException.Kind#BAD_REPLY}
+	 *     for an unexpected message.
 	 */
-	static SimpleFieldSet checkReply(String request, String expectedReply, FCPPluginMessage reply)
-			throws WoTException {
+	static SimpleFieldSet checkReply(String request, String expectedReply, String identityID,
+			String ownIdentityID, FCPPluginMessage reply) throws WoTException {
 		// fred replies without params when the message handler of WoT threw, and WoT replies
 		// with "Message=Error" when it caught the failure itself.
 		if(reply.params == null || reply.params.isEmpty()) {
@@ -58,7 +62,8 @@ final class WoTReplyParser {
 			if(description == null)
 				description = reply.errorMessage;
 			if(description != null && description.contains(UNKNOWN_IDENTITY_EXCEPTION)) {
-				throw new WoTException(WoTException.Kind.UNKNOWN_IDENTITY,
+				throw new WoTException(
+					unknownIdentityKind(description, identityID, ownIdentityID),
 					request + " failed: " + description);
 			}
 			throw new WoTException(WoTException.Kind.ERROR, request + " failed: " + description);
@@ -68,6 +73,27 @@ final class WoTReplyParser {
 				"Unexpected reply to " + request + ": " + message);
 		}
 		return reply.params;
+	}
+
+	/**
+	 * Tells which identity of a request WoT does not know. WoT throws the same
+	 * UnknownIdentityException for both, but with the ID as message, so its Description, the
+	 * Exception.toString(), ends with ": " and the ID. GetIdentity looks the identity up before
+	 * the truster, so when both IDs are equal the identity is the unknown one.
+	 *
+	 * @return {@link WoTException.Kind#UNKNOWN_OWN_IDENTITY} if the request has no other
+	 *     identity than the own one, or if the Description names the own identity and not the
+	 *     other one; else {@link WoTException.Kind#UNKNOWN_IDENTITY}.
+	 */
+	static WoTException.Kind unknownIdentityKind(String description, String identityID,
+			String ownIdentityID) {
+		if(ownIdentityID == null)
+			return WoTException.Kind.UNKNOWN_IDENTITY;
+		if(identityID == null)
+			return WoTException.Kind.UNKNOWN_OWN_IDENTITY;
+		if(!description.endsWith(": " + identityID) && description.endsWith(": " + ownIdentityID))
+			return WoTException.Kind.UNKNOWN_OWN_IDENTITY;
+		return WoTException.Kind.UNKNOWN_IDENTITY;
 	}
 
 	/**
