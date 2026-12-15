@@ -1,0 +1,5 @@
+build/
+build-test/
+dist/
+.gradle/
+.idea/
