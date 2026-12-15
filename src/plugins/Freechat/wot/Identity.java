@@ -13,7 +13,8 @@ import freenet.keys.FreenetURI;
  * An identity of the Web of Trust as seen from one own identity, the truster: its public data
  * and the Score which the truster gives it. Immutable: it is a snapshot of what WoT replied.
  *
- * It is never given an insert URI, even when WoT describes an own identity of the node.
+ * It may be an own identity of the node, see {@link #isOwnIdentity()}, but it is never given
+ * an insert URI.
  */
 public final class Identity {
 
@@ -21,6 +22,7 @@ public final class Identity {
 	private final String nickname;
 	private final FreenetURI requestURI;
 	private final List<String> contexts;
+	private final boolean ownIdentity;
 	private final String trusterID;
 	/** Null if the truster has no Score for the identity. */
 	private final Integer score;
@@ -28,18 +30,20 @@ public final class Identity {
 	/**
 	 * @param nickname Null if WoT did not fetch the identity yet.
 	 * @param contexts The contexts in the order of WoT; copied.
+	 * @param ownIdentity Whether it is an own identity of the node.
 	 * @param trusterID The own identity from whose point of view {@code score} is.
 	 * @param score Null if the truster has no Score for the identity: it is not in its trust
 	 *     tree.
 	 */
 	public Identity(String id, String nickname, FreenetURI requestURI, List<String> contexts,
-			String trusterID, Integer score) {
+			boolean ownIdentity, String trusterID, Integer score) {
 		if(id == null || requestURI == null || contexts == null || trusterID == null)
 			throw new NullPointerException();
 		this.id = id;
 		this.nickname = nickname;
 		this.requestURI = requestURI;
 		this.contexts = Collections.unmodifiableList(new ArrayList<String>(contexts));
+		this.ownIdentity = ownIdentity;
 		this.trusterID = trusterID;
 		this.score = score;
 	}
@@ -68,6 +72,14 @@ public final class Identity {
 		return contexts.contains(context);
 	}
 
+	/**
+	 * Whether it is an own identity of the node, the truster itself or another one. WoT gives
+	 * the truster a Score of its own, the highest possible.
+	 */
+	public boolean isOwnIdentity() {
+		return ownIdentity;
+	}
+
 	/** The ID of the own identity from whose point of view {@link #getScore()} is. */
 	public String getTrusterID() {
 		return trusterID;
@@ -91,10 +103,13 @@ public final class Identity {
 
 	/**
 	 * Whether Freechat may read and show this identity for the truster: it has the context
-	 * {@link WoTClient#CONTEXT} and a Score of 0 or more (protocol, sections 2 and 6.1).
+	 * {@link WoTClient#CONTEXT} and a Score of 0 or more (protocol, sections 2 and 6.1), and
+	 * it is not an own identity of the node. The node never follows its own editions, for
+	 * example when another node lists one of its identities in "Seen": the active identity
+	 * knows what it publishes, and only one own identity is in use at a time (section 7.2).
 	 */
 	public boolean isAcceptedMember() {
-		return hasContext(WoTClient.CONTEXT) && score != null && score >= 0;
+		return !ownIdentity && hasContext(WoTClient.CONTEXT) && score != null && score >= 0;
 	}
 
 	@Override
@@ -105,7 +120,7 @@ public final class Identity {
 		return id.equals(other.id)
 			&& (nickname == null ? other.nickname == null : nickname.equals(other.nickname))
 			&& requestURI.equals(other.requestURI) && contexts.equals(other.contexts)
-			&& trusterID.equals(other.trusterID)
+			&& ownIdentity == other.ownIdentity && trusterID.equals(other.trusterID)
 			&& (score == null ? other.score == null : score.equals(other.score));
 	}
 
@@ -116,7 +131,8 @@ public final class Identity {
 
 	@Override
 	public String toString() {
-		return "Identity[" + id + ", " + nickname + ", contexts " + contexts + ", score "
+		return (ownIdentity ? "OwnIdentity[" : "Identity[") + id + ", " + nickname
+			+ ", contexts " + contexts + ", score "
 			+ score + " from " + trusterID + "]";
 	}
 }

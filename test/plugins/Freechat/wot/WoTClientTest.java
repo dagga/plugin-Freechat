@@ -225,6 +225,21 @@ public final class WoTClientTest {
 		assertTrue(identity.isAcceptedMember());
 	}
 
+	/** The node must not follow its own identities, for example the active one listed in the
+	 *  "Seen" entries of another node. */
+	@Test
+	public void testGetOwnIdentityIsNoMember() throws Exception {
+		CompletableFuture<Identity> result = client.getIdentity(WoTReplyParserTest.ALICE_ID,
+			WoTReplyParserTest.ALICE_ID);
+		FakeIdentity alice = WoTReplyParserTest.alice();
+		wot.last().replyToLast(WoTReplies.handleGetIdentity(alice,
+			new FakeScore(alice, alice, Integer.MAX_VALUE, 0, 100)));
+		Identity identity = get(result);
+		assertTrue(identity.isOwnIdentity());
+		assertTrue(identity.hasContext("Freechat"));
+		assertFalse(identity.isAcceptedMember());
+	}
+
 	@Test
 	public void testUnknownIdentity() throws Exception {
 		CompletableFuture<Identity> result = client.getIdentity(WoTReplyParserTest.DAVE_ID,

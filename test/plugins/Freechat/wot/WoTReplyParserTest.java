@@ -202,17 +202,56 @@ public final class WoTReplyParserTest {
 		assertFalse(result.isAcceptedMember());
 	}
 
-	/** GetIdentity may describe an own identity of the node: its insert URI is ignored. */
+	/**
+	 * GetIdentity may describe an own identity of the node, unlike GetIdentitiesByScore: it is
+	 * never an accepted member, and its insert URI is ignored.
+	 */
 	@Test
 	public void testOwnIdentityAsIdentity() throws Exception {
 		FakeIdentity bob = bob();
+		bob.contexts.add("Freechat");
 		SimpleFieldSet reply =
 			WoTReplies.handleGetIdentity(bob, new FakeScore(alice(), bob, 100, 0, 100));
+		assertEquals("OwnIdentity", reply.get("Identities.0.Type"));
 		assertEquals(bob.insertURI, reply.get("Identities.0.InsertURI"));
 		Identity result = WoTReplyParser.parseIdentity(reply, ALICE_ID);
 		assertEquals(BOB_ID, result.getID());
+		assertTrue(result.isOwnIdentity());
 		assertEquals(100, result.getScore());
+		assertTrue(result.hasContext("Freechat"));
+		assertFalse(result.isAcceptedMember());
 		assertFalse(result.toString().contains("AQECAAE"));
+	}
+
+	/** The truster itself, as when another node lists the active identity in "Seen": WoT
+	 *  gives it the highest Score. */
+	@Test
+	public void testTrusterAsIdentity() throws Exception {
+		FakeIdentity alice = alice();
+		Identity result = WoTReplyParser.parseIdentity(WoTReplies.handleGetIdentity(alice,
+			new FakeScore(alice, alice, Integer.MAX_VALUE, 0, 100)), ALICE_ID);
+		assertTrue(result.isOwnIdentity());
+		assertEquals(Integer.MAX_VALUE, result.getScore());
+		assertFalse(result.isAcceptedMember());
+	}
+
+	@Test
+	public void testOtherIdentityIsNotOwn() throws Exception {
+		FakeIdentity carol = carol();
+		Identity result = WoTReplyParser.parseIdentity(
+			WoTReplies.handleGetIdentity(carol, new FakeScore(alice(), carol, 1, 1, 40)),
+			ALICE_ID);
+		assertFalse(result.isOwnIdentity());
+		assertTrue(result.isAcceptedMember());
+	}
+
+	@Test
+	public void testUnknownTypeIsBadReply() {
+		SimpleFieldSet reply = WoTReplies.handleGetIdentity(dave(), null);
+		reply.putOverwrite("Identities.0.Type", "Nonexistent");
+		assertBadReply(reply);
+		reply.removeValue("Identities.0.Type");
+		assertBadReply(reply);
 	}
 
 	@Test

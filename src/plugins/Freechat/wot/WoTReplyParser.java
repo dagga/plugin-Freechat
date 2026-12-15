@@ -123,10 +123,11 @@ final class WoTReplyParser {
 	private static Identity parseIdentity(SimpleFieldSet sfs, int index, String trusterID)
 			throws WoTException {
 		String prefix = "Identities." + index + ".";
-		String type = sfs.get(prefix + "Type");
-		if("Nonexistent".equals(type)) {
+		// "OwnIdentity" for an own identity of the node, which GetIdentity may describe.
+		String type = getMandatory(sfs, prefix + "Type");
+		if(!type.equals("Identity") && !type.equals("OwnIdentity")) {
 			throw new WoTException(WoTException.Kind.BAD_REPLY,
-				"WoT describes a nonexistent identity at " + prefix);
+				"Unexpected type of identity at " + prefix + ": " + type);
 		}
 
 		int contextAmount = getAmount(sfs, prefix + "Contexts.Amount");
@@ -135,7 +136,7 @@ final class WoTReplyParser {
 			contexts.add(getMandatory(sfs, prefix + "Contexts." + j + ".Name"));
 
 		return new Identity(getMandatory(sfs, prefix + "ID"), sfs.get(prefix + "Nickname"),
-			getURI(sfs, prefix + "RequestURI"), contexts, trusterID,
+			getURI(sfs, prefix + "RequestURI"), contexts, type.equals("OwnIdentity"), trusterID,
 			parseScore(sfs, index, trusterID));
 	}
 
