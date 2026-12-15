@@ -3,7 +3,7 @@
 **Status: draft 1.** Nothing implements it yet.
 
 - **Anonymity (#4):** the rules of section 7 are those proposed in #4, and are still under discussion.
-- **Open question:** how a node learns that a member joined a room (#3) may still change the protocol.
+- **Discovery (#3):** the rules of section 6.1 are those chosen in #3, options 1 and 3.
 
 The figures marked *initial* come from the first latency measurement (epic #1, section 2). The next measurements (#5, #6) will confirm or change them.
 
@@ -51,6 +51,8 @@ An edition is a text in UTF-8 made of lines `key=value`, separated by a line fee
 - **Values:** everything after the first `=`. A value never contains a line feed or a carriage return.
 - **Unknown keys:** a reader ignores them. A later minor change can therefore add keys.
 
+**Filling order.** When everything does not fit, an edition keeps, in this order: the fields which are always there, the topic, the new messages, the repeated messages, then the `Seen` entries.
+
 **Size.** An edition is at most **1024 bytes before compression**. It then always fits in one SSK block (`SSKBlock.DATA_LENGTH`), whatever the compression. It is inserted as a single SSK: never through a redirect to a CHK.
 
 ### 4.2 Fields
@@ -63,6 +65,7 @@ An edition is a text in UTF-8 made of lines `key=value`, separated by a line fee
 | `Presence` | always | `here`, or `leaving` when the member leaves the room. |
 | `Topic` | optional | The topic which the member sets, at most 200 bytes. |
 | `TopicTime` | with `Topic` | When the member set it, in seconds UTC, rounded down to the minute. |
+| `Seen.<j>` | optional, at most 8 | The ID of a member which the author's node sees present in the room (section 6.1). |
 | `Message.<i>.Number` | per message | The number of the message: see 4.3. |
 | `Message.<i>.Time` | per message | When the member sent it, in seconds UTC, rounded down to the minute. |
 | `Message.<i>.Text` | per message | The text: see 4.4. |
@@ -138,8 +141,6 @@ Only the active own identity publishes (section 7.2).
 
 A request for an edition that does not exist yet fails at once. It leaves ULPR entries on its path, and these offer the edition as soon as it is inserted. Requesting again within about 14 min keeps them alive.
 
-**Members who are not present.** How a node learns that such a member joins is the open question #3.
-
 **Topic.** The topic of a room is the one with the latest `TopicTime` among the editions received, and the one received last if several have the same `TopicTime`. It carries no authority.
 
 **Order.** Messages are shown by their `Time`, then in the order of reception within the same minute.
@@ -153,9 +154,38 @@ A request for an edition that does not exist yet fails at once. It leaves ULPR e
 - its `Version` is not `1`;
 - its `Room` does not match its key;
 - a text breaks 4.4;
+- a `Seen` entry is not a valid identity ID: only that entry is ignored, not the edition;
 - its message numbers are not increasing.
 
 A `Time` more than 10 min in the future is treated as the time of reception. A time which is not a multiple of 60 is rounded down.
+
+### 6.1 Discovering the members who join
+
+A node must notice that a member joined, without following everybody at the rate of present members. It combines two means (#3, options 1 and 3).
+
+**Polling the members who may join.** For each room the user is in, the node also requests the next edition of members who are not present:
+
+| Members | Interval |
+|---|---|
+| **Known in the room:** an edition of them in this room was received in the last 30 days | 10 min ± 1 min (*initial*) |
+| **Others:** every identity with the context `Freechat` and a Score of 0 or more, according to the active identity | 60 min ± 6 min (*initial*) |
+
+- **Known members:** polling every 10 min keeps the ULPR entries alive (about 14 min). The first edition of a known member who joins therefore reaches the node within about 20 s, as for a present member.
+- **Others:** they are polled less often, so that the cost stays bounded. Each node polls at a random phase, so with *k* nodes in the room, one of them notices a newcomer after about 60/(*k* + 1) min on average.
+- **First request:** for a member the node has never read in this room, it first looks up the latest edition, with a USK lookup. Later it requests the edition after the last one it knows.
+
+**Members seen by the others.** An edition may list, in `Seen.<j>`, the IDs of the members which the author's node sees present in the room. It lists the most recent arrivals first, then the others in turn from one edition to the next, within the space left (section 4.1).
+
+When a node reads an ID it does not follow yet:
+
+- it asks WoT for the identity;
+- if that identity has the context `Freechat` and a Score of 0 or more, the node requests its next edition at once;
+- the identity becomes present when one of its own editions says so, never because of the list alone.
+
+One node noticing a newcomer is therefore enough: its next edition makes the other nodes request the newcomer's editions within about 20 s.
+
+**Data of the node's view.** The `Seen` list reflects what the node sees, which section 7.2 allows: two own identities of a node are never in use at the same time.
+
 
 ## 7. Anonymity
 
@@ -196,6 +226,7 @@ With *p* members present, each publishing *m* editions per minute:
 
 - **Inserts:** about *p*·*m* SSK inserts per minute, plus their follow-ups.
 - **Requests:** about *p*·(*p* − 1) requests every 20 s to 2 min.
+- **Discovery:** for each node, one request per 10 min for each member known in the room, and one per 60 min for each other identity with the context `Freechat`.
 - **Presence:** one edition per 10 min and per room, for the active identity, for as long as the node runs (section 7.1). Members who stay present all day also stay in the requests of the others.
 
 The load measurement (#6) will give the limit of members present per room, expected between a few dozen and about a hundred.
