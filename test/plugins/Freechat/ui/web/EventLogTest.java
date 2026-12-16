@@ -13,6 +13,7 @@ import org.junit.Test;
 
 import plugins.Freechat.chat.ChatListener;
 import plugins.Freechat.chat.ChatMember;
+import plugins.Freechat.chat.ChatMessage;
 import plugins.Freechat.chat.ChatTopic;
 import plugins.Freechat.chat.RoomView;
 
@@ -129,5 +130,48 @@ public final class EventLogTest {
 		web.now += 2 * EventLog.STATUS_NOTICE_MILLIS;
 		assertEquals("kept", web.log.getNotices(web.lobby).get(
 			web.log.getNotices(web.lobby).size() - 1).getText());
+	}
+
+	@Test
+	public void testStoppingReloadsEveryPage() {
+		EventLog log = new EventLog(clock());
+		log.serviceStopping(10);
+		assertTrue(log.getUpdates(web.lobby, 9, 10).reload);
+		assertFalse(log.getUpdates(web.lobby, 10, 10).reload);
+	}
+
+	@Test
+	public void testEventsBeforeTheFirstHeardWereMissed() {
+		EventLog log = new EventLog(clock());
+		// Nothing heard yet: the page is up to date only if the service had nothing after it.
+		assertFalse(log.getUpdates(web.lobby, 5, 5).reload);
+		assertTrue(log.getUpdates(web.lobby, 5, 7).reload);
+		log.memberJoined(8, web.lobby, new ChatMember(WebFixture.BOB, "bob", "bob|BOB1"));
+		assertTrue(log.getUpdates(web.lobby, 6, 8).reload);
+		EventLog.Updates updates = log.getUpdates(web.lobby, 7, 8);
+		assertFalse(updates.reload);
+		assertEquals(1, updates.entries.size());
+		assertEquals(8, updates.seq);
+	}
+
+	@Test
+	public void testRoomLeftAloneGetsNoMoreEntries() {
+		ChatMessage message = web.service.simulateMessage(web.lobby, WebFixture.BOB, "x", false);
+		EventLog log = new EventLog(clock());
+		log.roomLeft(100, web.lobby);
+		assertTrue(log.getUpdates(web.lobby, 99, 100).reload);
+		log.messageUpdated(101, message);
+		EventLog.Updates updates = log.getUpdates(web.lobby, 100, 101);
+		assertFalse(updates.reload);
+		assertTrue(updates.entries.isEmpty());
+		assertTrue(log.getNotices(web.lobby).isEmpty());
+	}
+
+	private EventLog.Clock clock() {
+		return new EventLog.Clock() {
+			@Override public long now() {
+				return web.now;
+			}
+		};
 	}
 }

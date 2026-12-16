@@ -33,9 +33,12 @@ public final class WebInterface {
 	static final String IDENTITY_PATH = PATH + "Identity";
 	/** The page of the ignored members. */
 	static final String IGNORED_PATH = PATH + "Ignored";
+	/** The live updates of the room page, see {@link LiveUpdates}. */
+	static final String EVENTS_PATH = PATH + "Events";
 	/** The prefix of the static files. */
 	static final String STATIC_PATH = PATH + "static/";
 	static final String CSS_PATH = STATIC_PATH + "freechat.css";
+	static final String SCRIPT_PATH = STATIC_PATH + "freechat.js";
 	/** The parameter and field of a room name. */
 	static final String ROOM = "room";
 	/** The field of fred's form password. */
@@ -45,7 +48,8 @@ public final class WebInterface {
 
 	private final PluginRespirator pluginRespirator;
 	private final ChatService service;
-	private final EventLog log;
+	/** The log of the pages registered, new at each {@link #register()}: see there. */
+	private EventLog log;
 	private Toadlet[] toadlets;
 
 	private static final EventLog.Clock CLOCK = new EventLog.Clock() {
@@ -70,7 +74,6 @@ public final class WebInterface {
 			throw new NullPointerException();
 		this.pluginRespirator = pluginRespirator;
 		this.service = service;
-		this.log = new EventLog(CLOCK);
 	}
 
 	/** Adds the pages and the menu to the node's web interface. */
@@ -78,6 +81,9 @@ public final class WebInterface {
 		if(toadlets != null)
 			return;
 		String formPassword = pluginRespirator.getNode().getClientCore().getFormPassword();
+		// A new log: the old one missed the events while the pages were not registered, which
+		// it would not know of. The new one knows that it heard nothing before.
+		log = new EventLog(CLOCK);
 		Actions actions = new Actions(service, log, formPassword);
 
 		PageToadlet rooms = new PageToadlet(PATH,
@@ -90,7 +96,9 @@ public final class WebInterface {
 			new IgnoredPage(service, log, actions, formPassword), null);
 		Map<String, String> files = new LinkedHashMap<String, String>();
 		files.put("freechat.css", "text/css; charset=utf-8");
+		files.put("freechat.js", "text/javascript; charset=utf-8");
 		StaticToadlet statics = new StaticToadlet(STATIC_PATH, files);
+		EventsToadlet events = new EventsToadlet(new LiveUpdates(service, log));
 
 		PageMaker pageMaker = pluginRespirator.getPageMaker();
 		pageMaker.addNavigationCategory(PATH, MENU, "Freechat.Menu.Title", MENU_TEXTS);
@@ -105,7 +113,8 @@ public final class WebInterface {
 			"Freechat.Menu.Ignored.Title", true, null, MENU_TEXTS);
 		container.register(room, null, ROOM_PATH, true, true);
 		container.register(statics, null, STATIC_PATH, true, true);
-		toadlets = new Toadlet[] { rooms, identity, ignored, room, statics };
+		container.register(events, null, EVENTS_PATH, true, true);
+		toadlets = new Toadlet[] { rooms, identity, ignored, room, statics, events };
 		service.addListener(log);
 	}
 
@@ -118,6 +127,7 @@ public final class WebInterface {
 			container.unregister(toadlet);
 		pluginRespirator.getPageMaker().removeNavigationCategory(MENU);
 		service.removeListener(log);
+		log = null;
 		toadlets = null;
 	}
 }
