@@ -1042,13 +1042,13 @@ public final class RoomReader {
 		private void found(long latestEdition) {
 			member.lastLookupTime = now();
 			member.lookupFrom = -1;
-			long from = Math.max(0, member.nextEdition);
-			if(latestEdition < from) {
+			long next = Math.max(0, member.nextEdition);
+			if(latestEdition < next) {
 				requestNext(room, member, false);
 				return;
 			}
-			if(latestEdition > from) {
-				member.gapLow = from;
+			if(latestEdition > next) {
+				member.gapLow = next;
 				member.gapHigh = latestEdition - 1;
 				member.gapFills = 0;
 			}

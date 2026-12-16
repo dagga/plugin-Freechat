@@ -662,7 +662,7 @@ public final class RoomReaderTest {
 		stop();
 		executor.advance(12 * TimeUnit.HOURS.toMillis(1));
 		startAgain(BOB);
-		// Edition 0 at once, without a lookup.
+		// At the first poll, within OTHER_INTERVAL: edition 0, without a lookup.
 		executor.advance(RoomReader.OTHER_INTERVAL);
 		assertEquals(0, onlyFetch(BOB).edition);
 		assertTrue(lookups.pending(BOB, ROOM).isEmpty());
