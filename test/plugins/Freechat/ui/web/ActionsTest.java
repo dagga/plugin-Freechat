@@ -7,6 +7,9 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import java.util.Collections;
+import java.util.List;
+
 import org.junit.Test;
 
 import plugins.Freechat.protocol.RoomName;
@@ -50,7 +53,15 @@ public final class ActionsTest {
 		web.say("/topic News");
 		assertTrue(web.service.calls.contains("setTopic(lobby, News)"));
 		web.say("/topic");
+		String text = RoomPageTest.text(web.lobbyPage());
+		assertTrue(text, text.contains("The topic of #lobby is: News (set by me|OWN1, 20"));
+		assertFalse(web.service.calls.contains("setTopic(lobby, )"));
+		web.say("/topic -delete");
 		assertTrue(web.service.calls.contains("setTopic(lobby, )"));
+		web.say("/topic");
+		assertTrue(RoomPageTest.text(web.lobbyPage()).contains("#lobby has no topic."));
+		web.say("/cleartopic");
+		assertEquals(2, Collections.frequency(web.service.calls, "setTopic(lobby, )"));
 		web.service.calls.clear();
 		web.say("   ");
 		assertTrue(web.service.calls.toString(), web.service.calls.isEmpty());
@@ -73,11 +84,59 @@ public final class ActionsTest {
 		assertEquals("/Freechat/Room?room=lobby", reply.getLocation());
 		assertTrue(web.service.calls.contains("part(hyphanet)"));
 		assertTrue(RoomPageTest.text(web.lobbyPage()).contains("-!- You left #hyphanet."));
+		assertFalse(RoomPageTest.text(web.roomListPage()).contains("You left #hyphanet."));
 
 		reply = web.say("/part");
 		assertEquals("/Freechat/", reply.getLocation());
 		assertTrue(web.service.calls.contains("part(lobby)"));
 		assertTrue(RoomPageTest.text(web.roomListPage()).contains("You left #lobby."));
+	}
+
+	@Test
+	public void testPartIsToldOnlyIfItHappened() {
+		web.service.calls.clear();
+		Reply reply = web.say("/part #news");
+		assertEquals("/Freechat/Room?room=lobby", reply.getLocation());
+		assertFalse(web.service.calls.toString(), web.service.calls.contains("part(news)"));
+		String text = RoomPageTest.text(web.lobbyPage());
+		assertTrue(text, text.contains("You are not in #news."));
+		assertFalse(text, text.contains("You left"));
+
+		web.say("/part bye");
+		assertTrue(RoomPageTest.text(web.lobbyPage()).contains(
+			"Freechat publishes no leaving message; use /part or /part #room."));
+		assertFalse(web.service.calls.toString(), web.service.calls.contains("part(bye)"));
+
+		// The Leave button of a room not joined: told on the room list, where the user lands.
+		reply = web.actions.post(WebFixture.form(WebInterface.FORM_PASSWORD,
+			WebFixture.PASSWORD, Actions.ACTION, Actions.PART, WebInterface.ROOM, "news"));
+		assertEquals("/Freechat/", reply.getLocation());
+		assertTrue(RoomPageTest.text(web.roomListPage()).contains("You are not in #news."));
+		assertFalse(web.service.calls.toString(), web.service.calls.contains("part(news)"));
+	}
+
+	@Test
+	public void testFailedPartIsToldWhereTheUserLands() {
+		web.service.simulateStop();
+		Reply reply = web.say("/part");
+		assertEquals("/Freechat/Room?room=lobby", reply.getLocation());
+		List<Notice> notices = web.log.getNotices(web.lobby);
+		assertEquals("Could not leave #lobby: Freechat is stopping.",
+			notices.get(notices.size() - 1).getText());
+		for(Notice notice : web.log.getNotices(null))
+			assertFalse(notice.getText(), notice.getText().contains("You left"));
+	}
+
+	@Test
+	public void testLineOfARoomLeftGoesToTheStatusWindow() {
+		web.service.part(web.lobby);
+		web.service.calls.clear();
+		Reply reply = web.say("hello");
+		assertEquals("/Freechat/", reply.getLocation());
+		assertFalse(web.service.calls.toString(),
+			web.service.calls.contains("sendMessage(lobby, hello, false)"));
+		assertTrue(RoomPageTest.text(web.roomListPage()).contains(
+			"You are not in #lobby any more: the line was not sent."));
 	}
 
 	@Test
@@ -143,12 +202,21 @@ public final class ActionsTest {
 		web.say("/ignore nobody");
 		assertTrue(RoomPageTest.text(web.lobbyPage()).contains("No member matches \"nobody\""));
 		web.say("/ignore me|OWN1");
-		web.say("/ignore bob|EVE1");
+		assertTrue(RoomPageTest.text(web.lobbyPage()).contains("No member matches \"me|OWN1\""));
+		// A name copied from the page brings its isolates along.
+		web.say("/ignore \u2068bob|EVE1\u2069");
 		assertTrue(RoomPageTest.text(web.lobbyPage()),
 			web.service.calls.contains("ignore(" + WebFixture.EVE + ")"));
 		assertEquals(1, web.service.getStatus().join().getIgnored().size());
 		web.say("/ignore " + WebFixture.OWN);
-		assertTrue(RoomPageTest.text(web.lobbyPage()).contains("You cannot ignore yourself."));
+		assertTrue(RoomPageTest.text(web.lobbyPage()).contains("You cannot ignore yourself"));
+		// Nor another of one's own identities, which would hide one's own other self.
+		web.service.calls.clear();
+		web.say("/ignore " + WebFixture.OTHER_OWN);
+		assertEquals(2, RoomPageTest.text(web.lobbyPage()).split("You cannot ignore yourself")
+			.length - 1);
+		assertFalse(web.service.calls.toString(),
+			web.service.calls.contains("ignore(" + WebFixture.OTHER_OWN + ")"));
 		assertEquals(1, web.service.getStatus().join().getIgnored().size());
 
 		web.say("/unignore EVE");

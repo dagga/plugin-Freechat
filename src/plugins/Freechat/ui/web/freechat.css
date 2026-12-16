@@ -75,6 +75,10 @@
 .freechat-line {
 	overflow-wrap: anywhere;
 	word-wrap: break-word;
+}
+
+/* The spaces of a text as written, but not those which the page puts between its tags. */
+.freechat-text, .freechat-topic-text {
 	white-space: pre-wrap;
 }
 

@@ -18,9 +18,10 @@ import freenet.support.api.HTTPRequest;
 
 /**
  * Serves the files of the web interface which never change while the plugin runs, such as its
- * style sheet, from the resources next to this class.
+ * style sheet, from the resources next to this class. Public, as every toadlet: fred calls
+ * the methods of the toadlets by reflection.
  */
-final class StaticToadlet extends Toadlet {
+public final class StaticToadlet extends Toadlet {
 
 	private final String path;
 	private final Map<String, byte[]> files;

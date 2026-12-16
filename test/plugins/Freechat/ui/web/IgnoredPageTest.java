@@ -48,6 +48,6 @@ public final class IgnoredPageTest {
 	public void testCannotIgnoreSelf() {
 		web.post(Actions.ACTION, Actions.IGNORE, Actions.TARGET, WebFixture.OWN);
 		assertTrue(web.service.getStatus().join().getIgnored().isEmpty());
-		assertTrue(RoomPageTest.text(web.ignoredPage()).contains("You cannot ignore yourself."));
+		assertTrue(RoomPageTest.text(web.ignoredPage()).contains("You cannot ignore yourself"));
 	}
 }

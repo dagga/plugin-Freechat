@@ -21,6 +21,12 @@ final class Notice {
 		LEFT,
 		/** {@link #getMember()} set the topic to {@link #getText()}, empty if cleared. */
 		TOPIC,
+		/**
+		 * The topic shown is now {@link #getText()}, set by {@link #getMember()}, or none if the
+		 * member is null: not a change by a member, but an earlier topic shown again, because
+		 * the user ignored or unignored a member, or one is no longer accepted.
+		 */
+		TOPIC_NOW,
 		/** The user's own presence became {@link #getPresence()}. */
 		PRESENCE,
 		/** Information for the user: {@link #getText()}, for example the help. */
@@ -75,7 +81,7 @@ final class Notice {
 		return type;
 	}
 
-	/** @return The member of JOINED, LEFT and TOPIC, or null. */
+	/** @return The member of JOINED, LEFT, TOPIC and TOPIC_NOW, or null. */
 	ChatMember getMember() {
 		return member;
 	}

@@ -43,12 +43,22 @@ final class Calls {
 
 	/** @return The value of the future, once it completed. */
 	static <T> T await(CompletableFuture<T> future) throws Failure {
+		return await(future, TimeUnit.SECONDS.toMillis(TIMEOUT_SECONDS));
+	}
+
+	/**
+	 * @param timeout In ms: after it, the call fails with a text which says that what it asked
+	 *     may still happen, since the service does not cancel it.
+	 * @return The value of the future, once it completed.
+	 */
+	static <T> T await(CompletableFuture<T> future, long timeout) throws Failure {
 		try {
-			return future.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+			return future.get(timeout, TimeUnit.MILLISECONDS);
 		} catch(ExecutionException e) {
 			throw failure(e.getCause());
 		} catch(TimeoutException e) {
-			throw new Failure(Text.get("Error.Timeout"), null, e);
+			throw new Failure(Text.get("Error.Timeout",
+				"seconds", Long.toString(TimeUnit.MILLISECONDS.toSeconds(timeout))), null, e);
 		} catch(InterruptedException e) {
 			Thread.currentThread().interrupt();
 			throw new Failure(Text.get("Error.Interrupted"), null, e);
