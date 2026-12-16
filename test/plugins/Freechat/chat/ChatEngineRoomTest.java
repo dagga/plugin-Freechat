@@ -102,7 +102,7 @@ public final class ChatEngineRoomTest extends ChatEngineTestBase {
 		recorder.take();
 		get(engine.part(ROOM));
 		assertEquals(Arrays.asList("roomLeft hyphanet"), recorder.take());
-		assertEquals(Collections.emptyList(), get(engine.getJoinedRooms()));
+		assertEquals(Collections.emptyList(), get(engine.getStatus()).getJoinedRooms());
 		assertEquals(ChatException.Kind.NOT_JOINED, failure(engine.getRoomView(ROOM)));
 		// The leaving edition holds the queued message.
 		Insert insert = onlyInsert();
@@ -110,6 +110,28 @@ public final class ChatEngineRoomTest extends ChatEngineTestBase {
 		succeed(insert);
 		assertEquals(Arrays.asList("updated bye PUBLISHED", "presence hyphanet ABSENT"),
 			recorder.take());
+	}
+
+	@Test public void aRoomJoinedAgainWhileItIsLeftIsANewMembership() {
+		startInRoom();
+		get(engine.sendMessage(ROOM, "bye", false));
+		recorder.take();
+		get(engine.part(ROOM));
+		Insert leaving = onlyInsert();
+		get(engine.join(ROOM));
+		assertEquals(Arrays.asList("roomLeft hyphanet", "roomJoined hyphanet"),
+			recorder.take());
+		assertEquals(Arrays.asList(ROOM), get(engine.getStatus()).getJoinedRooms());
+		// Nothing is sent until the leaving edition is out.
+		assertEquals(ChatException.Kind.NOT_JOINED,
+			failure(engine.sendMessage(ROOM, "again", false)));
+		assertEquals(ChatException.Kind.NOT_JOINED, failure(engine.setTopic(ROOM, "t")));
+		assertTrue(get(engine.getRoomView(ROOM)).getMessages().isEmpty());
+
+		succeed(leaving);
+		assertEquals(Arrays.asList("updated bye PUBLISHED", "presence hyphanet ABSENT",
+			"presence hyphanet WAITING"), recorder.take());
+		get(engine.sendMessage(ROOM, "again", false));
 	}
 
 	@Test public void partingDuringTheStartupDelayFailsTheQueuedMessages() {
@@ -178,14 +200,15 @@ public final class ChatEngineRoomTest extends ChatEngineTestBase {
 		assertEquals("mine", onlyInsert().decode().getTopic().getText());
 	}
 
-	@Test public void ignoringHidesTheMessagesAndTheTopic() {
+	@Test public void ignoringHidesTheMessagesAndTheTopicUntilUnignored() {
 		startInRoom();
 		receive(CAROL, here(new Topic("theirs", nowSeconds() / 60 * 60),
 			message(1, "noise")));
 		recorder.take();
+		long noise = get(engine.getRoomView(ROOM)).getMessages().get(0).getID();
 		get(engine.ignore(CAROL.id));
 		assertEquals(Arrays.asList("ignored [carol]", "topic hyphanet none"), recorder.take());
-		Set<ChatMember> ignored = get(engine.getIgnored());
+		Set<ChatMember> ignored = get(engine.getStatus()).getIgnored();
 		assertEquals("carol", ignored.iterator().next().getNickname());
 		assertTrue(store.isIgnored(CAROL.id));
 		RoomView view = get(engine.getRoomView(ROOM));
@@ -200,6 +223,11 @@ public final class ChatEngineRoomTest extends ChatEngineTestBase {
 		get(engine.unignore(CAROL.id));
 		assertEquals(Arrays.asList("ignored []", "topic hyphanet theirs by carol"),
 			recorder.take());
+		// The message from before the ignore shows again, with its ID; the one received
+		// meanwhile was dropped.
+		RoomView again = get(engine.getRoomView(ROOM));
+		assertEquals(Arrays.asList("carol: noise RECEIVED"), texts(again));
+		assertEquals(noise, again.getMessages().get(0).getID());
 	}
 
 	@Test public void membersAreRenamedWhenWoTTellsTheirNicknames() {

@@ -132,6 +132,7 @@ public abstract class ChatEngineTestBase {
 		}
 
 		@Override public void statusChanged(long seq, ChatStatus status) {
+			assertEquals("The status is complete at its event", seq, status.getEventSeq());
 			add(seq, "status " + describe(status));
 		}
 

@@ -94,6 +94,24 @@ public final class ChatEngineIdentityTest extends ChatEngineTestBase {
 		assertEquals(Arrays.asList("presence hyphanet PRESENT"), recorder.take());
 	}
 
+	@Test public void aSwitchFailsTheQueuedMessagesThenWaitsThenTellsTheStatus() {
+		startWithAlice();
+		joinPresent(ALICE);
+		get(engine.sendMessage(ROOM, "queued", false));
+		recorder.take();
+
+		ChatStatus status = get(engine.setActiveIdentity(BOB.id));
+		assertEquals(Arrays.asList("updated queued FAILED IDENTITY_SWITCHED",
+			"presence hyphanet WAITING",
+			"status view bob, publishing -, previous alice, problems []"), recorder.take());
+		// The reply is the status of the event, which a snapshot taken later repeats.
+		assertEquals(recorder.lastSeq, status.getEventSeq());
+		ChatStatus snapshot = get(engine.getStatus());
+		assertEquals(status, snapshot);
+		assertEquals(Arrays.asList(ROOM), snapshot.getJoinedRooms());
+		assertTrue(snapshot.getIgnored().isEmpty());
+	}
+
 	@Test public void choosingThePreviousIdentityCancelsTheSwitch() {
 		startWithAlice();
 		joinPresent(ALICE);
@@ -118,7 +136,7 @@ public final class ChatEngineIdentityTest extends ChatEngineTestBase {
 		directory.ownFails = true;
 		engine.start();
 		settle();
-		assertEquals(Arrays.asList(ROOM), get(engine.getJoinedRooms()));
+		assertEquals(Arrays.asList(ROOM), get(engine.getStatus()).getJoinedRooms());
 		assertEquals(RoomView.OwnPresence.WAITING, get(engine.getRoomView(ROOM))
 			.getOwnPresence());
 		assertEquals(ChatException.Kind.NOT_READY, failure(engine.part(ROOM)));
@@ -134,9 +152,8 @@ public final class ChatEngineIdentityTest extends ChatEngineTestBase {
 
 		directory.ownFails = false;
 		advance(ChatEngine.VIEW_RETRY);
-		assertEquals(Arrays.asList("renamed ? alice",
-			"status view alice, publishing alice, previous -, problems []",
-			"presence hyphanet WAITING"), recorder.take());
+		assertEquals(Arrays.asList("renamed ? alice", "presence hyphanet WAITING",
+			"status view alice, publishing alice, previous -, problems []"), recorder.take());
 		answerCounterCheck(ALICE);
 		assertEquals(ALICE.insertURI, onlyInsert().uri);
 	}
