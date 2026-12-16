@@ -77,25 +77,47 @@ public final class CommandLineTest {
 	}
 
 	@Test
-	public void testPart() {
+	public void testPartNeedsTheHashOfARoom() {
 		CommandLine current = CommandLine.parse("/part");
 		assertEquals(Kind.PART, current.getKind());
 		assertNull(current.getRoom());
 		assertEquals(RoomName.parse("lobby"), CommandLine.parse("/part #lobby").getRoom());
-		assertEquals(RoomName.parse("lobby"), CommandLine.parse("/part lobby").getRoom());
-		// Freechat publishes no leaving message.
-		assertError(Error.TOO_MANY_ARGUMENTS, CommandLine.parse("/part #lobby bye all"));
+		assertEquals(RoomName.parse("lobby"), CommandLine.parse("/part  #Lobby ").getRoom());
+		// Freechat publishes no leaving message: a word without # is not taken for a room.
+		CommandLine bye = CommandLine.parse("/part bye");
+		assertError(Error.NO_LEAVING_MESSAGE, bye);
+		assertEquals("bye", bye.getText());
+		assertError(Error.NO_LEAVING_MESSAGE, CommandLine.parse("/part #lobby bye all"));
 		assertError(Error.INVALID_ROOM, CommandLine.parse("/part #l.o"));
 	}
 
 	@Test
-	public void testTopicEmptyClears() {
+	public void testTopicAloneShowsIt() {
 		CommandLine line = CommandLine.parse("/topic Release  0.2 is out");
 		assertEquals(Kind.TOPIC, line.getKind());
 		assertEquals("Release  0.2 is out", line.getText());
-		assertEquals(Kind.TOPIC, CommandLine.parse("/topic").getKind());
-		assertEquals("", CommandLine.parse("/topic").getText());
-		assertEquals("", CommandLine.parse("/topic   ").getText());
+		assertEquals(Kind.SHOW_TOPIC, CommandLine.parse("/topic").getKind());
+		assertEquals(Kind.SHOW_TOPIC, CommandLine.parse("/topic   ").getKind());
+		CommandLine delete = CommandLine.parse("/topic -delete");
+		assertEquals(Kind.TOPIC, delete.getKind());
+		assertEquals("", delete.getText());
+		assertEquals("", CommandLine.parse("/topic  -delete ").getText());
+		assertEquals("-delete it", CommandLine.parse("/topic -delete it").getText());
+		CommandLine clear = CommandLine.parse("/cleartopic");
+		assertEquals(Kind.TOPIC, clear.getKind());
+		assertEquals("", clear.getText());
+		assertError(Error.TOO_MANY_ARGUMENTS, CommandLine.parse("/cleartopic now"));
+	}
+
+	@Test
+	public void testNoBreakSpaceSeparates() {
+		CommandLine join = CommandLine.parse("/join\u00a0#lobby\u00a0");
+		assertEquals(Kind.JOIN, join.getKind());
+		assertEquals(RoomName.parse("lobby"), join.getRoom());
+		assertEquals("waves", CommandLine.parse("/me\u00a0waves").getText());
+		assertEquals(Kind.NONE, CommandLine.parse("\u00a0\u2003").getKind());
+		assertEquals("bob|LXR1", CommandLine.parse("/ignore\u00a0bob|LXR1\u00a0").getText());
+		assertError(Error.TOO_MANY_ARGUMENTS, CommandLine.parse("/join #a\u00a0#b"));
 	}
 
 	@Test
@@ -116,6 +138,7 @@ public final class CommandLineTest {
 	@Test
 	public void testHelp() {
 		assertEquals(Kind.HELP, CommandLine.parse("/help").getKind());
+		// What follows /help is ignored: the list is short.
 		assertEquals(Kind.HELP, CommandLine.parse("/HELP join").getKind());
 	}
 
