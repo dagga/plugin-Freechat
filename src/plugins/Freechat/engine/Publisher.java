@@ -1,0 +1,1208 @@
+/* This code is part of Freenet. It is distributed under the GNU General
+ * Public License, version 2 (or at your option any later version). See
+ * http://www.gnu.org/ for further details of the GPL. */
+package plugins.Freechat.engine;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Random;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
+
+import freenet.support.Logger;
+import plugins.Freechat.engine.PublisherListener.FailureReason;
+import plugins.Freechat.engine.PublisherListener.OwnPresence;
+import plugins.Freechat.protocol.Edition;
+import plugins.Freechat.protocol.EditionCandidate;
+import plugins.Freechat.protocol.EditionDecoder;
+import plugins.Freechat.protocol.EditionEncoder;
+import plugins.Freechat.protocol.EncodedEdition;
+import plugins.Freechat.protocol.IdentityIds;
+import plugins.Freechat.protocol.InvalidEditionException;
+import plugins.Freechat.protocol.Message;
+import plugins.Freechat.protocol.Presence;
+import plugins.Freechat.protocol.RoomName;
+import plugins.Freechat.protocol.TextRules;
+import plugins.Freechat.protocol.Topic;
+import plugins.Freechat.store.PendingSwitch;
+import plugins.Freechat.store.PublishedMessage;
+import plugins.Freechat.store.StateStore;
+import plugins.Freechat.transport.Cancellable;
+import plugins.Freechat.transport.EditionFetcher;
+import plugins.Freechat.transport.EditionInserter;
+import plugins.Freechat.transport.LatestEditionLookup;
+import plugins.Freechat.transport.TransportFailure;
+import plugins.Freechat.wot.OwnIdentity;
+
+/**
+ * Publishes the editions of the active own identity in the rooms which the user joined,
+ * doc/protocol.md sections 4, 5 and 7. It does not read: fetching the editions of the other
+ * members is the reading side's work.
+ *
+ * <h2>Threads</h2>
+ * Every public method must be called on the engine's thread, from a job of the
+ * {@link EngineExecutor}, and throws {@link IllegalStateException} otherwise. The state of the
+ * publisher is touched only there, without locks; the callbacks of the transport only hand a
+ * job to the executor. The {@link PublisherListener} and the {@link SeenSource} are called on
+ * the same thread.
+ *
+ * <h2>When an edition is inserted (section 5)</h2>
+ * <ul>
+ * <li><b>Messages and topic:</b> {@link #MIN_INSERT_DELAY} to {@link #MAX_INSERT_DELAY}, at
+ *     random, after the first message or topic change which is not in an edition yet. The
+ *     edition holds every message sent until then. Messages which do not fit go into the next
+ *     edition, which is inserted as soon as this one succeeded.</li>
+ * <li><b>Follow-up:</b> {@link #MIN_FOLLOW_UP_DELAY} to {@link #MAX_FOLLOW_UP_DELAY} after the
+ *     insert of an edition with new messages succeeded, if no other edition followed: it
+ *     repeats the last messages.</li>
+ * <li><b>Presence:</b> when nothing was inserted in the room for {@link #MIN_PRESENCE_INTERVAL}
+ *     to {@link #MAX_PRESENCE_INTERVAL}, counted from the success of the last insert, for as
+ *     long as the room is joined and the node runs.</li>
+ * <li><b>Join:</b> at once, with the messages and topic queued meanwhile.</li>
+ * <li><b>Start:</b> {@link #start(OwnIdentity)} draws one delay of 0 to
+ *     {@link #MAX_STARTUP_DELAY} for all the rooms (section 7.1). Until it ends, nothing is
+ *     inserted: the rooms of the store, the rooms joined meanwhile, the messages and the topic
+ *     wait for its end, then each room gets its join edition with what was queued.</li>
+ * <li><b>Part:</b> one edition with {@code Presence=leaving}, after the insert in flight and
+ *     with the messages still queued. If nothing with {@code Presence=here} was inserted in the
+ *     room since the start or the switch, for example during the delay at startup, nothing is
+ *     published, since a {@code leaving} would end the delay, and the queued messages fail.
+ *     Nothing is published at {@link #terminate()} nor at a switch of identity.</li>
+ * </ul>
+ * Every edition repeats the topic which the identity set in the room, the last 2 messages of
+ * the previous editions (section 4.3) and as many {@code Seen} entries as fit (section 6.1),
+ * and carries times rounded down to the minute. The edition, the topic and the message times
+ * are those of the moment of the insert, of the topic change and of the message sent.
+ *
+ * <h2>Inserts and failures</h2>
+ * There is at most one insert in flight per identity and room, recorded with
+ * {@link StateStore#beginInsert(String, String, long)}. When it fails:
+ * <ul>
+ * <li>{@link TransportFailure.Kind#TRANSIENT}: the same bytes are inserted again at the same
+ *     edition number after {@link #FIRST_RETRY_DELAY}, doubled after each failure in a row up
+ *     to {@link #MAX_RETRY_DELAY}, until it succeeds. Inserting the same bytes again matters:
+ *     if the failed insert reached the network after all, fred accepts the same data under the
+ *     same key, where other data would collide. What was queued meanwhile waits for the next
+ *     edition.</li>
+ * <li>{@link TransportFailure.Kind#COLLISION}: the edition number is used already, for example
+ *     by an insert which the node made before a crash and did not record, or by the same
+ *     identity on another node. The next edition is raised past it, then the counters are
+ *     checked as at the first insert in a room (below), from that edition. The messages of the
+ *     edition go back to the queue and get new numbers, since their numbers may be used too;
+ *     the abandoned numbers leave a gap, which readers tolerate. The next edition is composed
+ *     as soon as the check ends.</li>
+ * <li>{@link TransportFailure.Kind#FATAL}: logged; the edition is dropped, its new messages are
+ *     reported failed to the listener, and the next insert in the room waits as after a
+ *     transient failure, so that a broken key does not loop. A dropped {@code leaving} edition
+ *     still ends the room.</li>
+ * </ul>
+ * A failure to write the state store is logged and handled as a transient failure.
+ *
+ * <h2>Counters at the first insert in a room</h2>
+ * If {@link StateStore#hasPublicationRecord(String, String)} is false, the directory of
+ * Freechat may have been wiped after the identity published in the room. Before its first
+ * insert there, the publisher looks up the identity's own latest edition with
+ * {@link LatestEditionLookup}, fetches it with {@link EditionFetcher} to read its highest
+ * message number, and passes both to
+ * {@link StateStore#raiseCounters(String, String, long, long)}. A failed lookup or fetch is
+ * retried with the same delays as an insert; the room publishes nothing meanwhile. If the
+ * edition found cannot be decoded, only the edition counter is raised. Messages get their
+ * numbers when they first go into an edition, so a message sent before the check ends never
+ * gets a number which the check would show to be used.
+ *
+ * <h2>Switch of identity (section 7.2)</h2>
+ * {@link #switchIdentity(OwnIdentity)} asks the store, which decides when the new identity may
+ * publish. The previous identity stops at once: its timers, checks and retries end and its
+ * queued messages fail; an insert in flight finishes, and its outcome is recorded, never
+ * retried. The publisher calls {@link StateStore#completeSwitchIfDue(long)} at the time of the
+ * switch, then every {@link #SWITCH_CHECK_INTERVAL} while an insert of the previous identity is
+ * in flight, and when it ends. Then the new identity joins each room at once, still after the
+ * delay at startup. Messages cannot be sent meanwhile. Reading goes on: it is not done here.
+ *
+ * <h2>Termination</h2>
+ * {@link #terminate()} cancels every timer, lookup, fetch and insert, and records the inserts in
+ * flight as failed, since whether they reached the network is unknown. It must run on the
+ * engine's thread, so the plugin runs it in a job and waits for it, then terminates the
+ * transport, then shuts the executor down, then closes the store. Without it, the transport's
+ * termination cancels the requests anyway, and the store records the inserts which were in
+ * flight as failed when it is loaded again.
+ *
+ * <h2>Kept in memory only</h2>
+ * The messages not published yet and the topic which the identity set are not written to the
+ * store: after a restart, the queued messages are lost and the editions no longer repeat the
+ * topic. The messages published, the counters and the joined rooms are in the store.
+ */
+public final class Publisher {
+
+	/** The delay before the edition of a new message or topic is drawn from this... */
+	public static final long MIN_INSERT_DELAY = TimeUnit.SECONDS.toMillis(2);
+	/** ...to this, inclusive (section 5). */
+	public static final long MAX_INSERT_DELAY = TimeUnit.SECONDS.toMillis(8);
+
+	/** The delay of the follow-up after an edition with new messages is drawn from this... */
+	public static final long MIN_FOLLOW_UP_DELAY = TimeUnit.SECONDS.toMillis(20);
+	/** ...to this, inclusive (section 5). */
+	public static final long MAX_FOLLOW_UP_DELAY = TimeUnit.SECONDS.toMillis(30);
+
+	/** A presence edition follows the last insert after a time drawn from this... */
+	public static final long MIN_PRESENCE_INTERVAL = TimeUnit.MINUTES.toMillis(9);
+	/** ...to this, inclusive: 10 min ± 1 min (section 5). */
+	public static final long MAX_PRESENCE_INTERVAL = TimeUnit.MINUTES.toMillis(11);
+
+	/** The delay at startup is drawn from 0 to this, inclusive (section 7.1). */
+	public static final long MAX_STARTUP_DELAY = TimeUnit.MINUTES.toMillis(5);
+
+	/** The delay before the first retry of a failed insert or counter check. It doubles after
+	 *  each failure in a row... */
+	public static final long FIRST_RETRY_DELAY = TimeUnit.SECONDS.toMillis(15);
+	/** ...up to this. */
+	public static final long MAX_RETRY_DELAY = TimeUnit.MINUTES.toMillis(5);
+
+	/** The timeout of the lookup of the identity's own latest edition in a room. */
+	public static final long LOOKUP_TIMEOUT = TimeUnit.MINUTES.toMillis(2);
+
+	/** How often a due switch of identity is checked again while an insert of the previous
+	 *  identity is in flight. */
+	public static final long SWITCH_CHECK_INTERVAL = TimeUnit.SECONDS.toMillis(5);
+
+	/** A time which never comes. */
+	private static final long NEVER = Long.MAX_VALUE;
+
+	private final EngineExecutor executor;
+	private final StateStore store;
+	private final EditionInserter inserter;
+	private final LatestEditionLookup lookup;
+	private final EditionFetcher fetcher;
+	private final SeenSource seenSource;
+	private final PublisherListener listener;
+	private final Random random;
+
+	private boolean started = false;
+	private boolean terminated = false;
+	private boolean startupOver = false;
+	private Cancellable startupTimer;
+	private Cancellable switchTimer;
+
+	/** The keys of the identity in use, the view identity of the store. */
+	private OwnIdentity identity;
+
+	/** The ID of the identity whose rooms are in {@link #rooms}, or null if none publishes. */
+	private String publishing;
+
+	/** The rooms in which {@link #publishing} publishes: the rooms joined, and those left whose
+	 *  {@code leaving} edition is not inserted yet. */
+	private final Map<RoomName, RoomState> rooms = new TreeMap<RoomName, RoomState>();
+
+	/** The inserts in flight of identities which no longer publish. */
+	private final Set<InsertAttempt> orphans = new HashSet<InsertAttempt>();
+
+	/**
+	 * @param random The source of every random delay. A secure one in production, since the
+	 *     delays hide when the user types and when the node starts.
+	 */
+	public Publisher(EngineExecutor executor, StateStore store, EditionInserter inserter,
+			LatestEditionLookup lookup, EditionFetcher fetcher, SeenSource seenSource,
+			PublisherListener listener, Random random) {
+		if(executor == null || store == null || inserter == null || lookup == null
+				|| fetcher == null || seenSource == null || listener == null || random == null)
+			throw new NullPointerException();
+		this.executor = executor;
+		this.store = store;
+		this.inserter = inserter;
+		this.lookup = lookup;
+		this.fetcher = fetcher;
+		this.seenSource = seenSource;
+		this.listener = listener;
+		this.random = random;
+	}
+
+	// Entry points ----------------------------------------------------------------------------
+
+	/**
+	 * Starts publishing, once the node started: draws the delay at startup, then publishes in
+	 * the rooms of the store with the identity which may publish, and goes on with a pending
+	 * switch of identity.
+	 *
+	 * @param viewIdentity The own identity which {@link StateStore#getViewIdentity()} names, as
+	 *     WoT gives it, or null if the store names none: then nothing is published until
+	 *     {@link #switchIdentity(OwnIdentity)}.
+	 * @throws IllegalArgumentException If the identity is not the one of the store.
+	 * @throws IllegalStateException If already started, or not on the engine's thread.
+	 */
+	public void start(OwnIdentity viewIdentity) {
+		checkThread();
+		if(started)
+			throw new IllegalStateException("Already started");
+		String view = store.getViewIdentity();
+		String given = viewIdentity == null ? null : viewIdentity.getID();
+		if(!Objects.equals(view, given))
+			throw new IllegalArgumentException("The identity in use is " + view + ", not "
+				+ given);
+		started = true;
+		if(terminated)
+			return;
+		identity = viewIdentity;
+		long delay = randomBetween(0, MAX_STARTUP_DELAY);
+		startupTimer = executor.schedule(job(new Runnable() {
+			@Override public void run() {
+				endStartupDelay();
+			}
+		}), delay);
+		if(store.getPendingSwitch() != null)
+			checkSwitch();
+		else
+			activate();
+	}
+
+	/**
+	 * Joins a room: the store records it, and the identity which publishes, if any, inserts an
+	 * edition with {@code Presence=here} at once, or at the end of the delay at startup. If the
+	 * {@code leaving} edition of an earlier part is not inserted yet, it is dropped, or, if its
+	 * insert started, followed by a new join.
+	 *
+	 * @return False if the room was joined already, or after {@link #terminate()}.
+	 * @throws IOException If the store cannot be written: nothing changed.
+	 */
+	public boolean join(RoomName room) throws IOException {
+		checkStarted();
+		if(terminated || !store.joinRoom(room.toString()))
+			return false;
+		RoomState state = rooms.get(room);
+		if(state != null) {
+			if(state.isLeavingInsertStarted())
+				state.rejoin = true;
+			else
+				state.leaving = false;
+			reschedule(state);
+		} else if(publishing != null)
+			addRoom(room);
+		else
+			notifyPresence(room, OwnPresence.WAITING);
+		return true;
+	}
+
+	/**
+	 * Leaves a room explicitly: the store forgets it, and an edition with
+	 * {@code Presence=leaving} is inserted, see the class description.
+	 *
+	 * @return False if the room was not joined, or after {@link #terminate()}.
+	 * @throws IOException If the store cannot be written: nothing changed.
+	 */
+	public boolean part(RoomName room) throws IOException {
+		checkStarted();
+		if(terminated || !store.leaveRoom(room.toString()))
+			return false;
+		RoomState state = rooms.get(room);
+		if(state == null) {
+			notifyPresence(room, OwnPresence.ABSENT);
+			return true;
+		}
+		state.rejoin = false;
+		if(!state.announced) {
+			dropRoom(state, FailureReason.ROOM_LEFT);
+			notifyPresence(room, OwnPresence.ABSENT);
+			return true;
+		}
+		state.leaving = true;
+		reschedule(state);
+		return true;
+	}
+
+	/**
+	 * Queues a line which the user sent in a room. It is sanitized and split into messages of at
+	 * most {@link TextRules#MAX_MESSAGE_BYTES} (section 4.4), each reported to
+	 * {@link PublisherListener#messageQueued(OutgoingMessage)}.
+	 *
+	 * @param text The text, without the CTCP delimiters of an action.
+	 * @param action True for an IRC {@code /me}: an empty action gives one empty message.
+	 * @return The messages queued, in order: empty if nothing is left of the text. Null if no
+	 *     message can be sent in the room: it is not joined, no identity may publish (a switch
+	 *     is pending), or the publisher was terminated.
+	 */
+	public List<OutgoingMessage> sendMessage(RoomName room, String text, boolean action) {
+		checkStarted();
+		RoomState state = getSendableRoom(room);
+		if(state == null)
+			return null;
+		List<String> texts = TextRules.split(TextRules.sanitize(text),
+			TextRules.MAX_MESSAGE_BYTES);
+		if(action && texts.isEmpty())
+			texts = Collections.singletonList("");
+		long now = now();
+		List<OutgoingMessage> messages = new ArrayList<OutgoingMessage>(texts.size());
+		for(String part : texts) {
+			OutgoingMessage message = new OutgoingMessage(publishing, room, now, part, action);
+			state.queue.add(new Queued(message));
+			messages.add(message);
+		}
+		if(messages.isEmpty())
+			return messages;
+		if(state.messagesDue == NEVER)
+			state.messagesDue = now + randomBetween(MIN_INSERT_DELAY, MAX_INSERT_DELAY);
+		for(OutgoingMessage message : messages)
+			notifyQueued(message);
+		reschedule(state);
+		return Collections.unmodifiableList(messages);
+	}
+
+	/**
+	 * Sets the topic of the identity in a room: it is inserted as a message would be, and every
+	 * later edition of the identity in the room repeats it, until the room is left or Freechat
+	 * restarts. It is sanitized and shortened to {@link TextRules#MAX_TOPIC_BYTES}. An empty
+	 * topic clears the room's topic (section 4.2).
+	 *
+	 * @return False if the topic cannot be set, for the reasons of
+	 *     {@link #sendMessage(RoomName, String, boolean)}.
+	 */
+	public boolean setTopic(RoomName room, String text) {
+		checkStarted();
+		RoomState state = getSendableRoom(room);
+		if(state == null)
+			return false;
+		long now = now();
+		String topic = TextRules.truncate(TextRules.sanitize(text), TextRules.MAX_TOPIC_BYTES);
+		state.topic = new Topic(topic, seconds(now));
+		state.topicChanged = true;
+		if(state.messagesDue == NEVER)
+			state.messagesDue = now + randomBetween(MIN_INSERT_DELAY, MAX_INSERT_DELAY);
+		reschedule(state);
+		return true;
+	}
+
+	/**
+	 * Makes another own identity the one in use, see the class description and
+	 * {@link StateStore#switchIdentity(String, Random)}. Switching to the identity in use only
+	 * updates its keys.
+	 *
+	 * @param target The identity, as WoT gives it. The caller checks that it has the context
+	 *     {@code Freechat}.
+	 * @return The pending switch, or null if the identity may publish.
+	 * @throws IOException If the store cannot be written: nothing changed.
+	 * @throws IllegalStateException After {@link #terminate()}.
+	 */
+	public PendingSwitch switchIdentity(OwnIdentity target) throws IOException {
+		checkStarted();
+		if(target == null)
+			throw new NullPointerException();
+		if(terminated)
+			throw new IllegalStateException("Terminated");
+		store.switchIdentity(target.getID(), random);
+		identity = target;
+		String allowed = store.getPublishingIdentity();
+		if(publishing != null && !publishing.equals(allowed))
+			stopPublishing();
+		if(store.getPendingSwitch() != null)
+			checkSwitch();
+		else if(publishing == null)
+			activate();
+		return store.getPendingSwitch();
+	}
+
+	/** The presence of the identity in use in a room, as last reported to the listener. */
+	public OwnPresence getOwnPresence(RoomName room) {
+		checkThread();
+		RoomState state = rooms.get(room);
+		if(state != null)
+			return state.present ? OwnPresence.PRESENT : OwnPresence.WAITING;
+		return store.getRooms().contains(room.toString()) ? OwnPresence.WAITING
+			: OwnPresence.ABSENT;
+	}
+
+	/**
+	 * Stops for good, see the class description: publishes nothing, cancels everything, and
+	 * drops the queued messages without reporting them. Later calls of the other methods do
+	 * nothing, except {@link #switchIdentity(OwnIdentity)}, which throws.
+	 */
+	public void terminate() {
+		checkThread();
+		if(terminated)
+			return;
+		terminated = true;
+		cancel(startupTimer);
+		cancel(switchTimer);
+		startupTimer = null;
+		switchTimer = null;
+		for(RoomState state : rooms.values()) {
+			cancelTimers(state);
+			if(state.inFlight != null)
+				cancelInsert(state.inFlight);
+		}
+		for(InsertAttempt attempt : orphans)
+			cancelInsert(attempt);
+		rooms.clear();
+		orphans.clear();
+		publishing = null;
+	}
+
+	// Identity and rooms ----------------------------------------------------------------------
+
+	private void endStartupDelay() {
+		startupTimer = null;
+		startupOver = true;
+		for(RoomState state : new ArrayList<RoomState>(rooms.values()))
+			reschedule(state);
+	}
+
+	/** Starts publishing in every room of the store, if an identity may publish. */
+	private void activate() {
+		String allowed = store.getPublishingIdentity();
+		if(allowed == null || publishing != null)
+			return;
+		if(identity == null || !identity.getID().equals(allowed)) {
+			Logger.error(this, "No keys for the identity which may publish: " + allowed);
+			return;
+		}
+		publishing = allowed;
+		for(String name : store.getRooms()) {
+			RoomName room;
+			try {
+				room = RoomName.parse(name);
+			} catch(IllegalArgumentException e) {
+				Logger.error(this, "Invalid room in the store: " + name, e);
+				continue;
+			}
+			if(!rooms.containsKey(room))
+				addRoom(room);
+		}
+	}
+
+	private void addRoom(RoomName room) {
+		RoomState state = new RoomState(room);
+		rooms.put(room, state);
+		notifyPresence(room, OwnPresence.WAITING);
+		if(!store.hasPublicationRecord(publishing, room.toString()))
+			startCounterCheck(state, 0);
+		else
+			reschedule(state);
+	}
+
+	/** The previous identity stops publishing at once, without {@code leaving}. */
+	private void stopPublishing() {
+		Set<String> joined = store.getRooms();
+		for(RoomState state : new ArrayList<RoomState>(rooms.values())) {
+			cancelTimers(state);
+			if(state.inFlight != null)
+				orphans.add(state.inFlight);
+			failQueued(state, FailureReason.IDENTITY_SWITCHED);
+			notifyPresence(state.room, joined.contains(state.room.toString())
+				? OwnPresence.WAITING : OwnPresence.ABSENT);
+		}
+		rooms.clear();
+		publishing = null;
+	}
+
+	/** Completes the pending switch if it is due, or checks again later. */
+	private void checkSwitch() {
+		cancel(switchTimer);
+		switchTimer = null;
+		try {
+			if(store.completeSwitchIfDue(now()))
+				Logger.normal(this, "The switch of identity is complete");
+		} catch(IOException e) {
+			Logger.error(this, "Cannot complete the switch of identity", e);
+		}
+		PendingSwitch pending = store.getPendingSwitch();
+		if(pending == null) {
+			activate();
+			return;
+		}
+		long wait = pending.getEarliestPublishTime() - now();
+		switchTimer = executor.schedule(job(new Runnable() {
+			@Override public void run() {
+				switchTimer = null;
+				checkSwitch();
+			}
+		}), wait > 0 ? wait : SWITCH_CHECK_INTERVAL);
+	}
+
+	private void dropRoom(RoomState state, FailureReason reason) {
+		cancelTimers(state);
+		if(state.inFlight != null)
+			orphans.add(state.inFlight);
+		failQueued(state, reason);
+		rooms.remove(state.room);
+	}
+
+	/** After the {@code leaving} edition: the room is done, or joined again. */
+	private void finishLeaving(RoomState state) {
+		dropRoom(state, FailureReason.ROOM_LEFT);
+		notifyPresence(state.room, OwnPresence.ABSENT);
+		if(state.rejoin && store.getRooms().contains(state.room.toString()))
+			addRoom(state.room);
+	}
+
+	private RoomState getSendableRoom(RoomName room) {
+		if(terminated || publishing == null)
+			return null;
+		RoomState state = rooms.get(room);
+		return state == null || state.leaving ? null : state;
+	}
+
+	// Inserts ---------------------------------------------------------------------------------
+
+	private boolean canInsert(RoomState state) {
+		return !terminated && startupOver && publishing != null && rooms.get(state.room) == state
+			&& state.check == null && state.inFlight == null;
+	}
+
+	/** Sets the timer of the next edition of the room, if it may insert. */
+	private void reschedule(final RoomState state) {
+		cancel(state.timer);
+		state.timer = null;
+		if(!canInsert(state))
+			return;
+		long due = state.dueTime(now());
+		if(due == NEVER)
+			return;
+		state.timer = executor.schedule(job(new Runnable() {
+			@Override public void run() {
+				state.timer = null;
+				if(!canInsert(state))
+					return;
+				if(state.dueTime(now()) > now())
+					reschedule(state);
+				else
+					insert(state);
+			}
+		}), Math.max(0, due - now()));
+	}
+
+	private void insert(RoomState state) {
+		InsertAttempt attempt = state.retry;
+		state.retry = null;
+		if(attempt == null) {
+			try {
+				attempt = compose(state);
+			} catch(IOException e) {
+				Logger.error(this, "Cannot number the messages in " + state.room, e);
+				backOff(state);
+				return;
+			}
+		}
+		String room = state.room.toString();
+		try {
+			attempt.edition = store.beginInsert(attempt.identity, room, now());
+		} catch(IOException | IllegalStateException e) {
+			// IllegalStateException: the store records another insert in flight, which only a
+			// bug can cause; retrying keeps the messages rather than losing them.
+			Logger.error(this, "Cannot record the insert in " + room, e);
+			state.retry = attempt;
+			backOff(state);
+			return;
+		}
+		state.inFlight = attempt;
+		if(attempt.presence == Presence.HERE)
+			state.announced = true;
+		final InsertAttempt inserting = attempt;
+		try {
+			attempt.handle = inserter.insert(identity.getInsertURI(), room, attempt.edition,
+				attempt.bytes, attempt.presenceEdition, new EditionInserter.Callback() {
+					@Override public void onInserted(final long timeMillis) {
+						executor.execute(job(new Runnable() {
+							@Override public void run() {
+								insertSucceeded(inserting, timeMillis);
+							}
+						}));
+					}
+
+					@Override public void onFailed(final TransportFailure failure) {
+						executor.execute(job(new Runnable() {
+							@Override public void run() {
+								insertFailed(inserting, failure);
+							}
+						}));
+					}
+				});
+		} catch(RuntimeException e) {
+			insertFailed(attempt, new TransportFailure(TransportFailure.Kind.FATAL,
+				"Refused by the transport: " + e));
+		}
+	}
+
+	/** Fills the next edition of the room and takes what it holds out of the queue. */
+	private InsertAttempt compose(RoomState state) throws IOException {
+		String room = state.room.toString();
+		long now = now();
+		boolean hasNew = !state.queue.isEmpty() || state.topicChanged;
+		boolean followUp = !hasNew && !state.leaving && !state.joinPending
+			&& state.followUpDue <= now;
+		boolean presenceEdition = !hasNew && !state.leaving && !followUp;
+
+		List<Message> newMessages = new ArrayList<Message>(state.queue.size());
+		for(Queued queued : state.queue) {
+			if(queued.number < 0)
+				queued.number = store.takeMessageNumber(publishing, room);
+			OutgoingMessage message = queued.message;
+			newMessages.add(new Message(queued.number, seconds(message.getTime()),
+				message.getText(), message.isAction()));
+		}
+		long firstNew = newMessages.isEmpty() ? Long.MAX_VALUE : newMessages.get(0).getNumber();
+		List<Message> repeated = new ArrayList<Message>();
+		for(PublishedMessage published : store.getLastMessages(publishing, room)) {
+			if(published.getNumber() < firstNew)
+				repeated.add(new Message(published.getNumber(), seconds(published.getTime()),
+					published.getText(), published.isAction()));
+		}
+		List<String> seen = orderSeen(state);
+
+		Presence presence = state.leaving ? Presence.LEAVING : Presence.HERE;
+		EncodedEdition encoded = encode(state, now, presence, newMessages, repeated, seen);
+		if(presence == Presence.LEAVING
+				&& encoded.getNewMessages().size() < newMessages.size()) {
+			// The rest of the messages must be published before the member leaves.
+			presence = Presence.HERE;
+			encoded = encode(state, now, presence, newMessages, repeated, seen);
+		}
+
+		List<Queued> included =
+			new ArrayList<Queued>(state.queue.subList(0, encoded.getNewMessages().size()));
+		state.queue.subList(0, included.size()).clear();
+		boolean topicChanged = state.topicChanged;
+		state.topicChanged = false;
+		state.messagesDue = state.queue.isEmpty() ? NEVER : now;
+		state.seenRound++;
+		for(String id : encoded.getSeen())
+			state.seenListed.put(id, state.seenRound);
+		return new InsertAttempt(state, publishing, encoded.getBytes(), included, presence,
+			presenceEdition, followUp, topicChanged);
+	}
+
+	private static EncodedEdition encode(RoomState state, long now, Presence presence,
+			List<Message> newMessages, List<Message> repeated, List<String> seen) {
+		return EditionEncoder.encode(new EditionCandidate(state.room, seconds(now), presence)
+			.setTopic(state.topic)
+			.setNewMessages(newMessages)
+			.setRepeatedMessages(repeated)
+			.setSeen(seen));
+	}
+
+	/**
+	 * The {@code Seen} entries in order of preference (section 6.1): the members never listed
+	 * in this room first, which are the recent arrivals, in the order of the source; then the
+	 * others, the least recently listed first.
+	 */
+	private List<String> orderSeen(final RoomState state) {
+		List<String> present = seenSource.getPresentMembers(state.room);
+		Set<String> ids = new LinkedHashSet<String>();
+		if(present != null) {
+			for(String id : present) {
+				if(id != null && IdentityIds.isValid(id) && !id.equals(publishing))
+					ids.add(id);
+			}
+		}
+		state.seenListed.keySet().retainAll(ids);
+		List<String> order = new ArrayList<String>(ids);
+		// A stable sort: the order of the source is kept among equals.
+		Collections.sort(order, new Comparator<String>() {
+			@Override public int compare(String a, String b) {
+				return Long.compare(lastListed(a), lastListed(b));
+			}
+
+			private long lastListed(String id) {
+				Long round = state.seenListed.get(id);
+				return round == null ? -1 : round;
+			}
+		});
+		return order;
+	}
+
+	private void insertSucceeded(InsertAttempt attempt, long timeMillis) {
+		if(attempt.finished)
+			return;
+		attempt.finished = true;
+		String room = attempt.room.room.toString();
+		List<PublishedMessage> published = new ArrayList<PublishedMessage>();
+		for(Queued queued : attempt.messages) {
+			OutgoingMessage message = queued.message;
+			published.add(new PublishedMessage(queued.number, message.getTime(),
+				message.getText(), message.isAction()));
+		}
+		try {
+			store.recordEditionInserted(attempt.identity, room, attempt.edition, timeMillis,
+				published);
+		} catch(IOException e) {
+			Logger.error(this, "Cannot record edition " + attempt.edition + " in " + room, e);
+		}
+		for(Queued queued : attempt.messages)
+			notifyPublished(queued.message, queued.number, timeMillis);
+		if(orphans.remove(attempt)) {
+			if(store.getPendingSwitch() != null)
+				checkSwitch();
+			return;
+		}
+		RoomState state = attempt.room;
+		if(state.inFlight != attempt || rooms.get(state.room) != state)
+			return;
+		state.inFlight = null;
+		state.failures = 0;
+		state.notBefore = 0;
+		long now = now();
+		state.presenceDue = now + randomBetween(MIN_PRESENCE_INTERVAL, MAX_PRESENCE_INTERVAL);
+		state.followUpDue = attempt.messages.isEmpty() ? NEVER
+			: now + randomBetween(MIN_FOLLOW_UP_DELAY, MAX_FOLLOW_UP_DELAY);
+		if(attempt.presence == Presence.LEAVING) {
+			finishLeaving(state);
+			return;
+		}
+		state.joinPending = false;
+		if(!state.present) {
+			state.present = true;
+			notifyPresence(state.room, OwnPresence.PRESENT);
+		}
+		reschedule(state);
+	}
+
+	private void insertFailed(InsertAttempt attempt, TransportFailure failure) {
+		if(attempt.finished)
+			return;
+		attempt.finished = true;
+		String room = attempt.room.room.toString();
+		try {
+			store.recordInsertFailed(attempt.identity, room, now());
+		} catch(IOException e) {
+			Logger.error(this, "Cannot record the failed insert in " + room, e);
+		}
+		if(orphans.remove(attempt)) {
+			Logger.normal(this, "Insert in " + room + " of an identity which no longer"
+				+ " publishes failed: " + failure);
+			failMessages(attempt.messages, FailureReason.IDENTITY_SWITCHED);
+			if(store.getPendingSwitch() != null)
+				checkSwitch();
+			return;
+		}
+		RoomState state = attempt.room;
+		if(state.inFlight != attempt || rooms.get(state.room) != state)
+			return;
+		state.inFlight = null;
+		state.failures++;
+		switch(failure.getKind()) {
+		case TRANSIENT:
+			Logger.normal(this, "Insert of edition " + attempt.edition + " in " + room
+				+ " failed, it will be retried: " + failure);
+			state.retry = attempt.copyForRetry();
+			backOff(state);
+			break;
+		case COLLISION:
+			Logger.warning(this, "Edition " + attempt.edition + " in " + room
+				+ " is used already: checking the counters");
+			state.queue.addAll(0, attempt.messages);
+			for(Queued queued : state.queue)
+				queued.number = -1;
+			if(attempt.topicChanged)
+				state.topicChanged = true;
+			if(!state.queue.isEmpty() || state.topicChanged)
+				state.messagesDue = now();
+			try {
+				store.raiseCounters(attempt.identity, room, attempt.edition + 1, 0);
+			} catch(IOException e) {
+				Logger.error(this, "Cannot raise the counters in " + room, e);
+			}
+			startCounterCheck(state, attempt.edition + 1);
+			break;
+		default:
+			Logger.error(this, "Insert of edition " + attempt.edition + " in " + room
+				+ " failed, it is dropped: " + failure);
+			failMessages(attempt.messages, FailureReason.INSERT_FAILED);
+			if(attempt.presence == Presence.LEAVING) {
+				finishLeaving(state);
+				return;
+			}
+			if(attempt.followUp)
+				state.followUpDue = NEVER;
+			backOff(state);
+		}
+	}
+
+	/** Delays the next insert in the room after a failure. */
+	private void backOff(RoomState state) {
+		state.notBefore = now() + retryDelay(Math.max(1, state.failures));
+		reschedule(state);
+	}
+
+	private void cancelInsert(InsertAttempt attempt) {
+		cancel(attempt.handle);
+		attempt.finished = true;
+		String room = attempt.room.room.toString();
+		try {
+			store.recordInsertFailed(attempt.identity, room, now());
+		} catch(IOException e) {
+			Logger.error(this, "Cannot record the cancelled insert in " + room, e);
+		}
+	}
+
+	// Counter check ---------------------------------------------------------------------------
+
+	/** Looks up the identity's own latest edition in the room from the given edition, and
+	 *  raises the counters past it. The room inserts nothing until it ends. */
+	private void startCounterCheck(RoomState state, long fromEdition) {
+		cancelTimers(state);
+		CounterCheck check = new CounterCheck(fromEdition);
+		state.check = check;
+		lookUp(state, check);
+	}
+
+	private boolean isCurrent(RoomState state, CounterCheck check) {
+		return !terminated && rooms.get(state.room) == state && state.check == check;
+	}
+
+	private void lookUp(final RoomState state, final CounterCheck check) {
+		check.handle = null;
+		LatestEditionLookup.Callback callback = new LatestEditionLookup.Callback() {
+			@Override public void onFound(final long latestEdition) {
+				later(state, check, new Runnable() {
+					@Override public void run() {
+						fetchLatest(state, check, latestEdition);
+					}
+				});
+			}
+
+			@Override public void onNoneFound() {
+				later(state, check, new Runnable() {
+					@Override public void run() {
+						endCounterCheck(state, check, -1, -1);
+					}
+				});
+			}
+
+			@Override public void onFailed(final TransportFailure failure) {
+				later(state, check, new Runnable() {
+					@Override public void run() {
+						counterCheckFailed(state, check, "lookup failed: " + failure);
+					}
+				});
+			}
+
+			@Override public void onTimedOut(long latestFoundEdition) {
+				later(state, check, new Runnable() {
+					@Override public void run() {
+						counterCheckFailed(state, check, "lookup timed out");
+					}
+				});
+			}
+		};
+		try {
+			check.handle = lookup.lookUp(identity.getRequestURI(), state.room.toString(),
+				check.fromEdition, LOOKUP_TIMEOUT, callback);
+		} catch(RuntimeException e) {
+			counterCheckFailed(state, check, "lookup refused: " + e);
+		}
+	}
+
+	private void fetchLatest(final RoomState state, final CounterCheck check,
+			final long latestEdition) {
+		check.handle = null;
+		EditionFetcher.Callback callback = new EditionFetcher.Callback() {
+			@Override public void onFetched(long edition, final byte[] data) {
+				later(state, check, new Runnable() {
+					@Override public void run() {
+						endCounterCheck(state, check, latestEdition,
+							highestMessageNumber(state.room, latestEdition, data));
+					}
+				});
+			}
+
+			@Override public void onNotFound(long edition) {
+				later(state, check, new Runnable() {
+					@Override public void run() {
+						counterCheckFailed(state, check, "edition " + latestEdition
+							+ " not found");
+					}
+				});
+			}
+
+			@Override public void onFailed(long edition, final TransportFailure failure) {
+				later(state, check, new Runnable() {
+					@Override public void run() {
+						if(failure.getKind() == TransportFailure.Kind.FATAL) {
+							Logger.warning(Publisher.this, "Own edition " + latestEdition
+								+ " in " + state.room + " is invalid: " + failure);
+							endCounterCheck(state, check, latestEdition, -1);
+						} else {
+							counterCheckFailed(state, check, "fetch failed: " + failure);
+						}
+					}
+				});
+			}
+		};
+		try {
+			check.handle = fetcher.fetch(identity.getRequestURI(), state.room.toString(),
+				latestEdition, callback);
+		} catch(RuntimeException e) {
+			counterCheckFailed(state, check, "fetch refused: " + e);
+		}
+	}
+
+	/** @return The highest message number of the edition, or -1 if it has none or is
+	 *  invalid. */
+	private long highestMessageNumber(RoomName room, long edition, byte[] data) {
+		try {
+			List<Message> messages =
+				EditionDecoder.decode(data, room, seconds(now())).getMessages();
+			return messages.isEmpty() ? -1 : messages.get(messages.size() - 1).getNumber();
+		} catch(InvalidEditionException e) {
+			Logger.warning(this, "Own edition " + edition + " in " + room + " is invalid: "
+				+ e.getMessage());
+			return -1;
+		}
+	}
+
+	/** Hands a callback of the counter check to the engine's thread, unless it is stale. */
+	private void later(final RoomState state, final CounterCheck check, final Runnable job) {
+		executor.execute(job(new Runnable() {
+			@Override public void run() {
+				if(isCurrent(state, check))
+					job.run();
+			}
+		}));
+	}
+
+	private void endCounterCheck(RoomState state, CounterCheck check, long latestEdition,
+			long highestMessageNumber) {
+		try {
+			store.raiseCounters(publishing, state.room.toString(),
+				Math.max(check.fromEdition, latestEdition + 1), highestMessageNumber + 1);
+		} catch(IOException e) {
+			Logger.error(this, "Cannot raise the counters in " + state.room, e);
+			counterCheckFailed(state, check, e.toString());
+			return;
+		}
+		state.check = null;
+		reschedule(state);
+	}
+
+	private void counterCheckFailed(final RoomState state, final CounterCheck check,
+			String reason) {
+		check.failures++;
+		Logger.normal(this, "The check of the counters in " + state.room + " failed, it will"
+			+ " be retried: " + reason);
+		check.handle = executor.schedule(job(new Runnable() {
+			@Override public void run() {
+				if(isCurrent(state, check))
+					lookUp(state, check);
+			}
+		}), retryDelay(check.failures));
+	}
+
+	// Helpers ---------------------------------------------------------------------------------
+
+	private void cancelTimers(RoomState state) {
+		cancel(state.timer);
+		state.timer = null;
+		if(state.check != null) {
+			cancel(state.check.handle);
+			state.check = null;
+		}
+	}
+
+	/** Fails the messages of the room which are not in an insert in flight. */
+	private void failQueued(RoomState state, FailureReason reason) {
+		List<Queued> failed = new ArrayList<Queued>();
+		if(state.retry != null)
+			failed.addAll(state.retry.messages);
+		failed.addAll(state.queue);
+		state.retry = null;
+		state.queue.clear();
+		failMessages(failed, reason);
+	}
+
+	private void failMessages(List<Queued> messages, FailureReason reason) {
+		for(Queued queued : messages) {
+			try {
+				listener.messageFailed(queued.message, reason);
+			} catch(RuntimeException e) {
+				Logger.error(this, "The listener failed", e);
+			}
+		}
+	}
+
+	private void notifyQueued(OutgoingMessage message) {
+		try {
+			listener.messageQueued(message);
+		} catch(RuntimeException e) {
+			Logger.error(this, "The listener failed", e);
+		}
+	}
+
+	private void notifyPublished(OutgoingMessage message, long number, long timeMillis) {
+		try {
+			listener.messagePublished(message, number, timeMillis);
+		} catch(RuntimeException e) {
+			Logger.error(this, "The listener failed", e);
+		}
+	}
+
+	private void notifyPresence(RoomName room, OwnPresence presence) {
+		try {
+			listener.ownPresenceChanged(room, presence);
+		} catch(RuntimeException e) {
+			Logger.error(this, "The listener failed", e);
+		}
+	}
+
+	/** A job which does nothing once the publisher is terminated. */
+	private Runnable job(final Runnable job) {
+		return new Runnable() {
+			@Override public void run() {
+				if(!terminated)
+					job.run();
+			}
+		};
+	}
+
+	private void checkThread() {
+		if(!executor.isEngineThread())
+			throw new IllegalStateException("Not called on the engine's thread");
+	}
+
+	private void checkStarted() {
+		checkThread();
+		if(!started)
+			throw new IllegalStateException("Not started");
+	}
+
+	private long now() {
+		return executor.currentTimeMillis();
+	}
+
+	/** Uniformly from min to max, inclusive. */
+	private long randomBetween(long min, long max) {
+		return min + random.nextInt((int) (max - min) + 1);
+	}
+
+	/** {@link #FIRST_RETRY_DELAY} after the first failure, doubled after each other. */
+	static long retryDelay(int failures) {
+		int doublings = Math.min(failures - 1, 20);
+		return Math.min(MAX_RETRY_DELAY, FIRST_RETRY_DELAY << doublings);
+	}
+
+	private static long seconds(long millis) {
+		return Math.floorDiv(millis, 1000L);
+	}
+
+	private static void cancel(Cancellable cancellable) {
+		if(cancellable != null)
+			cancellable.cancel();
+	}
+
+	// State -----------------------------------------------------------------------------------
+
+	/** A message waiting for an edition, and its number once it has one. */
+	private static final class Queued {
+		final OutgoingMessage message;
+		long number = -1;
+
+		Queued(OutgoingMessage message) {
+			this.message = message;
+		}
+	}
+
+	/** An edition to insert, and its insert. */
+	private static final class InsertAttempt {
+		final RoomState room;
+		final String identity;
+		final byte[] bytes;
+		/** The new messages which it holds. */
+		final List<Queued> messages;
+		final Presence presence;
+		/** Whether it is a presence edition, which date hints may follow. */
+		final boolean presenceEdition;
+		final boolean followUp;
+		final boolean topicChanged;
+		long edition = -1;
+		Cancellable handle;
+		boolean finished = false;
+
+		InsertAttempt(RoomState room, String identity, byte[] bytes, List<Queued> messages,
+				Presence presence, boolean presenceEdition, boolean followUp,
+				boolean topicChanged) {
+			this.room = room;
+			this.identity = identity;
+			this.bytes = bytes;
+			this.messages = messages;
+			this.presence = presence;
+			this.presenceEdition = presenceEdition;
+			this.followUp = followUp;
+			this.topicChanged = topicChanged;
+		}
+
+		InsertAttempt copyForRetry() {
+			return new InsertAttempt(room, identity, bytes, messages, presence,
+				presenceEdition, followUp, topicChanged);
+		}
+	}
+
+	/** The check of the counters of a room, see the class description. */
+	private static final class CounterCheck {
+		final long fromEdition;
+		/** The lookup, the fetch or the timer of the retry. */
+		Cancellable handle;
+		int failures = 0;
+
+		CounterCheck(long fromEdition) {
+			this.fromEdition = fromEdition;
+		}
+	}
+
+	/** What the publisher keeps for the identity which publishes in one room. */
+	private static final class RoomState {
+		final RoomName room;
+		final List<Queued> queue = new ArrayList<Queued>();
+		/** The topic which the identity set in the room, or null. */
+		Topic topic;
+		/** Whether the topic changed since the last edition. */
+		boolean topicChanged = false;
+		/** Whether the edition which joins the room is still to insert. */
+		boolean joinPending = true;
+		/** Whether the user left the room and the {@code leaving} edition is still to insert. */
+		boolean leaving = false;
+		/** Whether the user joined again after the insert of the {@code leaving} started. */
+		boolean rejoin = false;
+		/** Whether an insert with {@code Presence=here} started in the room. */
+		boolean announced = false;
+		/** Whether an insert with {@code Presence=here} succeeded in the room. */
+		boolean present = false;
+		long messagesDue = NEVER;
+		long followUpDue = NEVER;
+		long presenceDue = NEVER;
+		/** No insert before this time, after a failure. */
+		long notBefore = 0;
+		/** The failures of inserts in a row. */
+		int failures = 0;
+		InsertAttempt inFlight;
+		/** The edition whose insert failed for a transient reason, to insert again. */
+		InsertAttempt retry;
+		CounterCheck check;
+		Cancellable timer;
+		/** The members listed in {@code Seen}, with the round of their last listing. */
+		final Map<String, Long> seenListed = new HashMap<String, Long>();
+		long seenRound = 0;
+
+		RoomState(RoomName room) {
+			this.room = room;
+		}
+
+		boolean isLeavingInsertStarted() {
+			return (inFlight != null && inFlight.presence == Presence.LEAVING)
+				|| (retry != null && retry.presence == Presence.LEAVING);
+		}
+
+		/** When the next edition is due, given what is pending, or {@link #NEVER}. */
+		long dueTime(long now) {
+			long due;
+			if(leaving || joinPending || retry != null)
+				due = now;
+			else
+				due = Math.min(messagesDue, Math.min(followUpDue, presenceDue));
+			return due == NEVER ? NEVER : Math.max(due, notBefore);
+		}
+	}
+}
