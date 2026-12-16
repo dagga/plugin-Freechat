@@ -68,7 +68,8 @@ public final class Freechat implements FredPlugin, FredPluginThreadless, FredPlu
 	 * includes state files which cannot be read, see {@link StateStore#StateStore(File)}:
 	 * starting from an empty state would number the messages from 0 again.
 	 *
-	 * @throws RuntimeException If Freechat could not start.
+	 * @throws RuntimeException If Freechat could not start. An Error is thrown again too, once
+	 *     what started is stopped: fred never calls terminate() for a plugin which did not start.
 	 */
 	@Override
 	public void runPlugin(PluginRespirator pr) {
@@ -104,7 +105,7 @@ public final class Freechat implements FredPlugin, FredPluginThreadless, FredPlu
 			pages.register();
 			startIrc(chat);
 			Logger.normal(this, "Freechat " + getVersion() + " started.");
-		} catch(RuntimeException e) {
+		} catch(RuntimeException | Error e) {
 			Logger.error(this, "Freechat failed to start", e);
 			terminate();
 			throw e;

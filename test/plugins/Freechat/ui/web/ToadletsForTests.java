@@ -17,6 +17,7 @@ public final class ToadletsForTests {
 	/** @return One toadlet of each class, without a node: their methods fail on a null context. */
 	public static List<Toadlet> all() {
 		return Arrays.<Toadlet>asList(new PageToadlet(WebInterface.PATH, null, null),
-			new StaticToadlet(WebInterface.STATIC_PATH, Collections.<String, String>emptyMap()));
+			new StaticToadlet(WebInterface.STATIC_PATH, Collections.<String, String>emptyMap()),
+			new EventsToadlet(null));
 	}
 }

@@ -78,11 +78,19 @@ public final class PageToadlet extends Toadlet {
 		HTMLNode head = node.getHeadNode();
 		head.addChild("link", new String[] { "rel", "href", "type" },
 			new String[] { "stylesheet", WebInterface.CSS_PATH, "text/css" });
-		if(page.getRefreshSeconds() > 0) {
+		// Fred's Content-Security-Policy allows the node's own scripts only if JavaScript is
+		// enabled in the settings of fproxy: otherwise the script is not even included. With
+		// the script, the page needs no reload: a reload would lose the line being typed.
+		boolean script = page.hasScript() && ctx.getContainer().isFProxyJavascriptEnabled();
+		if(page.getRefreshSeconds() > 0 && !script) {
 			head.addChild("meta", new String[] { "http-equiv", "content" },
 				new String[] { "refresh", Integer.toString(page.getRefreshSeconds()) });
 		}
 		node.getContentNode().addChild(page.getContent());
+		if(script) {
+			node.getContentNode().addChild("script", new String[] { "type", "src" },
+				new String[] { "text/javascript", WebInterface.SCRIPT_PATH });
+		}
 		writeHTMLReply(ctx, 200, "OK", node.getOuterNode().generate());
 	}
 

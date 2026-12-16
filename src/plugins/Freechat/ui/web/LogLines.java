@@ -110,6 +110,9 @@ final class LogLines {
 		if(notice.getType() == Notice.Type.ERROR)
 			classes += " freechat-error";
 		HTMLNode line = parent.addChild("div", "class", classes);
+		// The script replaces a line by its ID rather than show it twice.
+		if(!notice.isLocal())
+			line.addAttribute("id", "freechat-n" + notice.getSeq());
 		Html.time(line, notice.getTime());
 		line.addChild("#", " -!- ");
 		String key = key(notice);
