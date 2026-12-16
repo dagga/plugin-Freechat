@@ -37,6 +37,8 @@ import freenet.support.SimpleFieldSet;
  * <li>for each room, the members whose editions the node received (section 6.1), with the
  *     highest message number shown of each, so that the messages which their next editions
  *     repeat are not shown again (section 4.3);</li>
+ * <li>for each room, the members whose USK lookup found no edition there, so that a restart
+ *     does not look them up again (section 6.1, "First request");</li>
  * <li>the local ignore list, never published (section 2).</li>
  * </ul>
  *
@@ -60,6 +62,11 @@ import freenet.support.SimpleFieldSet;
  * <li>Each edition received from a member is passed to
  *     {@link #recordMemberEdition(String, String, long, long)}, then the highest message number
  *     shown of it to {@link #recordShownMessage(String, String, long)}.</li>
+ * <li>A member which the node never read in a room is first looked up with a USK lookup
+ *     (protocol, section 6.1), unless {@link #getNoEditionFoundTime(String, String)} says that
+ *     an earlier lookup found nothing: the member never published in the room, and the engine
+ *     requests its edition 0 instead. A lookup which finds nothing is passed to
+ *     {@link #recordNoEditionFound(String, String, long)}.</li>
  * <li>Periodically: {@link #completeSwitchIfDue(long)} (every few seconds, during a switch),
  *     {@link #flushMembers()} (every {@link #MEMBERS_FLUSH_INTERVAL}) and
  *     {@link #pruneKnownMembers(long)} (at startup and daily). {@link #close()} at shutdown.</li>
@@ -111,6 +118,8 @@ import freenet.support.SimpleFieldSet;
  * Room.&lt;r&gt;.Member.&lt;i&gt;.Edition=&lt;n&gt;
  * Room.&lt;r&gt;.Member.&lt;i&gt;.Received=&lt;ms&gt;
  * Room.&lt;r&gt;.Member.&lt;i&gt;.HighestShownMessage=&lt;n&gt;
+ * Room.&lt;r&gt;.NoEditionFound.&lt;i&gt;.Identity=&lt;ID&gt;
+ * Room.&lt;r&gt;.NoEditionFound.&lt;i&gt;.Time=&lt;ms&gt;
  * End
  * CRC32=&lt;checksum&gt;
  * </pre></li>
@@ -120,6 +129,15 @@ import freenet.support.SimpleFieldSet;
  * belongs to the caller. Optional keys are absent when unset. All the times are in milliseconds
  * since 1970-01-01 UTC, unrounded, by the clock of the node; a time which looks like seconds is
  * refused.
+ *
+ * <h2>Format version</h2>
+ * {@code Version} changes only when an earlier version of Freechat would misread a file, since
+ * it then refuses to start: see {@link UnsupportedFormatException}. Keys which an earlier
+ * version can ignore are added as optional keys within the same version. The {@code Topic}
+ * entries, {@code HighestShownMessage} and the {@code NoEditionFound} entries were added so:
+ * the files written without them still load, and an earlier version which reads them ignores
+ * them. What it loses then only costs a topic no longer repeated, repeated messages shown
+ * again and USK lookups, never a counter.
  *
  * <h2>Writes and failures</h2>
  * Every method which changes {@value #STATE_FILE_NAME} writes it before it returns, so that a
@@ -185,8 +203,14 @@ public final class StateStore implements Closeable {
 	private final TreeMap<String, TreeMap<String, KnownMember>> members =
 		new TreeMap<String, TreeMap<String, KnownMember>>();
 
-	/** Whether {@link #members} changed since it was last written. Guarded by
-	 *  {@link #membersLock}. */
+	/** Room name to identity ID to the time of the last USK lookup which found no edition of
+	 *  the identity in the room. Never an identity of {@link #members} in the same room. Guarded
+	 *  by {@link #membersLock}. */
+	private final TreeMap<String, TreeMap<String, Long>> noEditionFound =
+		new TreeMap<String, TreeMap<String, Long>>();
+
+	/** Whether {@link #members} or {@link #noEditionFound} changed since they were last
+	 *  written. Guarded by {@link #membersLock}. */
 	private boolean membersDirty;
 
 	/** Serializes the writes of {@link #membersFile}, which it guards. */
@@ -218,10 +242,11 @@ public final class StateStore implements Closeable {
 		stateFile = new StateFile(directory, STATE_FILE_NAME, true);
 		membersFile = new StateFile(directory, MEMBERS_FILE_NAME, false);
 
-		Map<String, TreeMap<String, KnownMember>> loadedMembers =
-			membersFile.read(StateStore::decodeMembers);
-		if(loadedMembers != null)
-			members.putAll(loadedMembers);
+		Members loadedMembers = membersFile.read(StateStore::decodeMembers);
+		if(loadedMembers != null) {
+			members.putAll(loadedMembers.members);
+			noEditionFound.putAll(loadedMembers.noEditionFound);
+		}
 
 		State loadedState = stateFile.read(StateStore::decodeState);
 		synchronized(this) {
@@ -628,7 +653,8 @@ public final class StateStore implements Closeable {
 	 * Records that an edition of a member was received in a room. Both the edition and the time
 	 * only grow: receiving an older edition, for example to fill a gap (protocol, section 4.3),
 	 * does not make the node request it again. It is written by the next
-	 * {@link #flushMembers()}.
+	 * {@link #flushMembers()}. It forgets that a lookup found no edition of the member in the
+	 * room, see {@link #recordNoEditionFound(String, String, long)}.
 	 *
 	 * @param receivedTime In milliseconds since 1970-01-01 UTC, by the clock of the node.
 	 */
@@ -651,6 +677,12 @@ public final class StateStore implements Closeable {
 					old.getHighestShownMessage());
 			if(!updated.equals(old)) {
 				roomMembers.put(identity, updated);
+				membersDirty = true;
+			}
+			TreeMap<String, Long> lookups = noEditionFound.get(room);
+			if(lookups != null && lookups.remove(identity) != null) {
+				if(lookups.isEmpty())
+					noEditionFound.remove(room);
 				membersDirty = true;
 			}
 		}
@@ -687,18 +719,82 @@ public final class StateStore implements Closeable {
 	}
 
 	/**
+	 * Records that a USK lookup of a member in a room found no edition: the member never
+	 * published there, as far as the network knows. After a restart, the engine then requests
+	 * the member's edition 0 rather than doing the whole lookup again, see
+	 * {@link #getNoEditionFoundTime(String, String)}. It is written by the next
+	 * {@link #flushMembers()}.
+	 *
+	 * The time only grows. It is ignored if the member is known in the room (an edition of it
+	 * was received there), and forgotten when an edition is, see
+	 * {@link #recordMemberEdition(String, String, long, long)}.
+	 *
+	 * @param time When the lookup ended, in milliseconds since 1970-01-01 UTC, by the clock of
+	 *     the node. {@link #pruneKnownMembers(long)} forgets it {@link #KNOWN_MEMBER_RETENTION}
+	 *     later, unless a later lookup finds nothing again.
+	 */
+	public void recordNoEditionFound(String room, String identity, long time) {
+		checkValue("room", room, false);
+		checkValue("identity", identity, false);
+		checkTime("time", time);
+		synchronized(membersLock) {
+			Map<String, KnownMember> roomMembers = members.get(room);
+			if(roomMembers != null && roomMembers.containsKey(identity))
+				return;
+			TreeMap<String, Long> lookups = noEditionFound.get(room);
+			if(lookups == null) {
+				lookups = new TreeMap<String, Long>();
+				noEditionFound.put(room, lookups);
+			}
+			Long old = lookups.get(identity);
+			if(old == null || old < time) {
+				lookups.put(identity, time);
+				membersDirty = true;
+			}
+		}
+	}
+
+	/** When the last USK lookup of a member in a room found no edition, or {@link #NO_TIME}:
+	 *  none did, or an edition of the member was received there since, see
+	 *  {@link #recordNoEditionFound(String, String, long)}. */
+	public long getNoEditionFoundTime(String room, String identity) {
+		synchronized(membersLock) {
+			Map<String, Long> lookups = noEditionFound.get(room);
+			Long time = lookups == null ? null : lookups.get(identity);
+			return time == null ? NO_TIME : time;
+		}
+	}
+
+	/**
 	 * Forgets the members from whom no edition was received in a room for more than
 	 * {@link #KNOWN_MEMBER_RETENTION}: they are no longer "known in the room" (protocol,
-	 * section 6.1). It is written by the next {@link #flushMembers()}.
+	 * section 6.1). Their highest message number shown goes with them. It forgets as well the
+	 * lookups which found no edition, see {@link #recordNoEditionFound(String, String, long)},
+	 * whose time is older than {@link #KNOWN_MEMBER_RETENTION}: the time of the last lookup
+	 * which found nothing is the one which counts. It is written by the next
+	 * {@link #flushMembers()}.
 	 *
 	 * @param now In milliseconds since 1970-01-01 UTC.
-	 * @return The number of entries removed.
+	 * @return The number of entries removed, of both kinds.
 	 */
 	public int pruneKnownMembers(long now) {
 		checkTime("now", now);
 		long limit = now - KNOWN_MEMBER_RETENTION;
 		int removed = 0;
 		synchronized(membersLock) {
+			Iterator<TreeMap<String, Long>> lookupRooms = noEditionFound.values().iterator();
+			while(lookupRooms.hasNext()) {
+				TreeMap<String, Long> lookups = lookupRooms.next();
+				Iterator<Long> times = lookups.values().iterator();
+				while(times.hasNext()) {
+					if(times.next() < limit) {
+						times.remove();
+						removed++;
+					}
+				}
+				if(lookups.isEmpty())
+					lookupRooms.remove();
+			}
 			Iterator<TreeMap<String, KnownMember>> rooms = members.values().iterator();
 			while(rooms.hasNext()) {
 				TreeMap<String, KnownMember> roomMembers = rooms.next();
@@ -732,7 +828,7 @@ public final class StateStore implements Closeable {
 			synchronized(membersLock) {
 				if(!membersDirty)
 					return false;
-				snapshot = encodeMembers(members);
+				snapshot = encodeMembers(members, noEditionFound);
 				membersDirty = false;
 			}
 			try {
@@ -1106,16 +1202,30 @@ public final class StateStore implements Closeable {
 		return state;
 	}
 
+	/** What {@value #MEMBERS_FILE_NAME} holds. */
+	private static final class Members {
+		final Map<String, TreeMap<String, KnownMember>> members =
+			new TreeMap<String, TreeMap<String, KnownMember>>();
+		final Map<String, TreeMap<String, Long>> noEditionFound =
+			new TreeMap<String, TreeMap<String, Long>>();
+	}
+
 	private static SimpleFieldSet encodeMembers(
-			Map<String, TreeMap<String, KnownMember>> members) {
+			Map<String, TreeMap<String, KnownMember>> members,
+			Map<String, TreeMap<String, Long>> noEditionFound) {
 		SimpleFieldSet fs = new SimpleFieldSet(true);
 		fs.put("Version", FORMAT_VERSION);
+		TreeSet<String> rooms = new TreeSet<String>(members.keySet());
+		rooms.addAll(noEditionFound.keySet());
 		int r = 0;
-		for(Map.Entry<String, TreeMap<String, KnownMember>> room : members.entrySet()) {
+		for(String room : rooms) {
 			String roomPrefix = "Room." + r++ + ".";
-			fs.putSingle(roomPrefix + "Name", room.getKey());
+			fs.putSingle(roomPrefix + "Name", room);
+			Map<String, KnownMember> roomMembers = members.get(room);
+			if(roomMembers == null)
+				roomMembers = Collections.emptyMap();
 			int i = 0;
-			for(Map.Entry<String, KnownMember> member : room.getValue().entrySet()) {
+			for(Map.Entry<String, KnownMember> member : roomMembers.entrySet()) {
 				String prefix = roomPrefix + "Member." + i++ + ".";
 				fs.putSingle(prefix + "Identity", member.getKey());
 				fs.put(prefix + "Edition", member.getValue().getLastEdition());
@@ -1124,16 +1234,27 @@ public final class StateStore implements Closeable {
 					fs.put(prefix + "HighestShownMessage",
 						member.getValue().getHighestShownMessage());
 			}
+			Map<String, Long> lookups = noEditionFound.get(room);
+			if(lookups == null)
+				continue;
+			i = 0;
+			for(Map.Entry<String, Long> lookup : lookups.entrySet()) {
+				String prefix = roomPrefix + "NoEditionFound." + i++ + ".";
+				fs.putSingle(prefix + "Identity", lookup.getKey());
+				fs.put(prefix + "Time", lookup.getValue());
+			}
 		}
 		return fs;
 	}
 
-	private static Map<String, TreeMap<String, KnownMember>> decodeMembers(SimpleFieldSet fs)
-			throws IOException {
+	private static Members decodeMembers(SimpleFieldSet fs) throws IOException {
 		checkVersion(fs);
-		Map<String, TreeMap<String, KnownMember>> members =
-			new TreeMap<String, TreeMap<String, KnownMember>>();
+		Members decoded = new Members();
+		Set<String> rooms = new TreeSet<String>();
 		for(SimpleFieldSet room : getSubsets(fs, "Room")) {
+			String name = getValue(room, "Name");
+			if(!rooms.add(name))
+				throw new IOException("Twice the same room: " + name);
 			TreeMap<String, KnownMember> roomMembers = new TreeMap<String, KnownMember>();
 			for(SimpleFieldSet member : getSubsets(room, "Member")) {
 				String identity = getValue(member, "Identity");
@@ -1144,10 +1265,19 @@ public final class StateStore implements Closeable {
 				if(roomMembers.put(identity, known) != null)
 					throw new IOException("Twice the same member: " + identity);
 			}
-			if(members.put(getValue(room, "Name"), roomMembers) != null)
-				throw new IOException("Twice the same room: " + getValue(room, "Name"));
+			TreeMap<String, Long> lookups = new TreeMap<String, Long>();
+			for(SimpleFieldSet lookup : getSubsets(room, "NoEditionFound")) {
+				String identity = getValue(lookup, "Identity");
+				if(roomMembers.containsKey(identity)
+						|| lookups.put(identity, getTime(lookup, "Time")) != null)
+					throw new IOException("Twice the same member: " + identity);
+			}
+			if(!roomMembers.isEmpty())
+				decoded.members.put(name, roomMembers);
+			if(!lookups.isEmpty())
+				decoded.noEditionFound.put(name, lookups);
 		}
-		return members;
+		return decoded;
 	}
 
 	/** A file of a later, unknown format is refused rather than overwritten: a downgrade of

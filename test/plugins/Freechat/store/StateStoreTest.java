@@ -1067,6 +1067,194 @@ public final class StateStoreTest {
 	}
 
 	@Test
+	public void testLookupsWhichFoundNothingAreKept() throws IOException {
+		StateStore store = open();
+		assertEquals(StateStore.NO_TIME, store.getNoEditionFoundTime(ROOM, BOB));
+		store.recordNoEditionFound(ROOM, BOB, T0 + MINUTE);
+		assertEquals(T0 + MINUTE, store.getNoEditionFoundTime(ROOM, BOB));
+		// The time never goes back.
+		store.recordNoEditionFound(ROOM, BOB, T0);
+		assertEquals(T0 + MINUTE, store.getNoEditionFoundTime(ROOM, BOB));
+		store.recordNoEditionFound(OTHER_ROOM, CAROL, T0);
+		assertEquals(StateStore.NO_TIME, store.getNoEditionFoundTime(OTHER_ROOM, BOB));
+		// It is not a known member: it is not polled as one (protocol, section 6.1).
+		assertNull(store.getKnownMember(ROOM, BOB));
+		assertTrue(store.getKnownMembers(ROOM).isEmpty());
+		assertTrue(store.flushMembers());
+		assertFalse(store.flushMembers());
+
+		StateStore reloaded = open();
+		assertEquals(T0 + MINUTE, reloaded.getNoEditionFoundTime(ROOM, BOB));
+		assertEquals(T0, reloaded.getNoEditionFoundTime(OTHER_ROOM, CAROL));
+		reloaded.recordNoEditionFound(ROOM, BOB, T0 + 2 * MINUTE);
+		assertTrue(reloaded.flushMembers());
+		assertEquals(T0 + 2 * MINUTE, open().getNoEditionFoundTime(ROOM, BOB));
+		try {
+			reloaded.recordNoEditionFound(ROOM, BOB, T0 / 1000);
+			fail();
+		} catch(IllegalArgumentException e) {
+			// Expected.
+		}
+	}
+
+	@Test
+	public void testAnEditionReceivedEndsTheLookupsWhichFoundNothing() throws IOException {
+		StateStore store = open();
+		store.recordNoEditionFound(ROOM, BOB, T0);
+		store.recordNoEditionFound(OTHER_ROOM, BOB, T0);
+		store.recordMemberEdition(ROOM, BOB, 0, T0 + MINUTE);
+		assertEquals(StateStore.NO_TIME, store.getNoEditionFoundTime(ROOM, BOB));
+		assertEquals(T0, store.getNoEditionFoundTime(OTHER_ROOM, BOB));
+		// A member known in the room did publish there.
+		store.recordNoEditionFound(ROOM, BOB, T0 + 2 * MINUTE);
+		assertEquals(StateStore.NO_TIME, store.getNoEditionFoundTime(ROOM, BOB));
+		store.close();
+		StateStore reloaded = open();
+		assertEquals(StateStore.NO_TIME, reloaded.getNoEditionFoundTime(ROOM, BOB));
+		assertEquals(new KnownMember(0, T0 + MINUTE), reloaded.getKnownMember(ROOM, BOB));
+		assertEquals(T0, reloaded.getNoEditionFoundTime(OTHER_ROOM, BOB));
+		assertTrue(reloaded.getKnownMembers(OTHER_ROOM).isEmpty());
+	}
+
+	/** The time of the last lookup which found nothing counts, with the same retention as the
+	 *  known members. */
+	@Test
+	public void testPruningForgetsTheLookupsWhichFoundNothingAfter30Days() throws IOException {
+		StateStore store = open();
+		long now = T0 + 40 * DAY;
+		store.recordNoEditionFound(ROOM, BOB, now - 31 * DAY);
+		store.recordNoEditionFound(ROOM, CAROL, now - 30 * DAY);
+		store.recordNoEditionFound("old-room", BOB, now - 35 * DAY);
+		store.recordMemberEdition(ROOM, ALICE, 1, now - 32 * DAY);
+		// A later lookup which finds nothing again renews it.
+		store.recordNoEditionFound(OTHER_ROOM, BOB, now - 35 * DAY);
+		store.recordNoEditionFound(OTHER_ROOM, BOB, now - DAY);
+		store.close();
+
+		assertEquals(3, store.pruneKnownMembers(now));
+		assertEquals(0, store.pruneKnownMembers(now));
+		assertTrue(store.flushMembers());
+		StateStore reloaded = open();
+		assertEquals(StateStore.NO_TIME, reloaded.getNoEditionFoundTime(ROOM, BOB));
+		assertEquals(now - 30 * DAY, reloaded.getNoEditionFoundTime(ROOM, CAROL));
+		assertEquals(now - DAY, reloaded.getNoEditionFoundTime(OTHER_ROOM, BOB));
+		assertEquals(StateStore.NO_TIME, reloaded.getNoEditionFoundTime("old-room", BOB));
+		assertNull(reloaded.getKnownMember(ROOM, ALICE));
+		String content = new String(Files.readAllBytes(membersFile().toPath()),
+			StandardCharsets.UTF_8);
+		assertFalse(content, content.contains("old-room"));
+	}
+
+	@Test
+	public void testInvalidLookupsWhichFoundNothingAreRefusedOnLoad() throws IOException {
+		StateStore store = open();
+		store.recordMemberEdition(ROOM, BOB, 1, T0);
+		store.recordNoEditionFound(ROOM, CAROL, T0);
+		store.close();
+		StateFile file = new StateFile(directory, StateStore.MEMBERS_FILE_NAME, false);
+		byte[] valid = Files.readAllBytes(membersFile().toPath());
+		int corrupt = 0;
+		for(String[] change : new String[][] {
+				{ "Room.0.NoEditionFound.0.Time", "-1" },
+				{ "Room.0.NoEditionFound.0.Time", String.valueOf(T0 / 1000) },
+				{ "Room.0.NoEditionFound.0.Time", "4102444800000" },
+				{ "Room.0.NoEditionFound.0.Time", "" },
+				{ "Room.0.NoEditionFound.0.Identity", "" },
+				{ "Room.0.NoEditionFound.0.Identity", BOB },
+				{ "Room.0.NoEditionFound.1.Identity", CAROL } }) {
+			Files.write(membersFile().toPath(), valid);
+			assertEquals(T0, open().getNoEditionFoundTime(ROOM, CAROL));
+			SimpleFieldSet invalid = StateFile.parse(membersFile());
+			invalid.putOverwrite(change[0], change[1]);
+			if(change[0].startsWith("Room.0.NoEditionFound.1."))
+				invalid.putOverwrite("Room.0.NoEditionFound.1.Time", String.valueOf(T0));
+			file.write(invalid);
+			StateStore reloaded = open();
+			assertEquals(change[0] + "=" + change[1], StateStore.NO_TIME,
+				reloaded.getNoEditionFoundTime(ROOM, CAROL));
+			assertNull(reloaded.getKnownMember(ROOM, BOB));
+			assertEquals(++corrupt, countCorruptFiles(StateStore.MEMBERS_FILE_NAME));
+		}
+	}
+
+	/** The files written before the topics, the messages shown and the lookups which found
+	 *  nothing were kept still load: these keys are optional. */
+	@Test
+	public void testFilesWithoutTheOptionalKeysLoad() throws IOException {
+		assertTrue(directory.mkdirs());
+		SimpleFieldSet state = new SimpleFieldSet(true);
+		state.put("Version", 1);
+		state.putSingle("Identity", ALICE);
+		state.putSingle("JoinedRoom.0", ROOM);
+		state.putSingle("Publication.0.Identity", ALICE);
+		state.putSingle("Publication.0.Room", ROOM);
+		state.put("Publication.0.NextMessageNumber", 3);
+		state.put("Publication.0.NextEdition", 2);
+		state.put("Publication.0.InsertsStarted", 2);
+		state.put("Publication.0.LastEditionTime", T0);
+		new StateFile(directory, StateStore.STATE_FILE_NAME, true).write(state);
+		SimpleFieldSet members = new SimpleFieldSet(true);
+		members.put("Version", 1);
+		members.putSingle("Room.0.Name", ROOM);
+		members.putSingle("Room.0.Member.0.Identity", BOB);
+		members.put("Room.0.Member.0.Edition", 7);
+		members.put("Room.0.Member.0.Received", T0);
+		new StateFile(directory, StateStore.MEMBERS_FILE_NAME, false).write(members);
+
+		StateStore store = open();
+		assertEquals(ALICE, store.getPublishingIdentity());
+		assertEquals(3, store.getNextMessageNumber(ALICE, ROOM));
+		assertNull(store.getOwnTopic(ALICE, ROOM));
+		assertEquals(new KnownMember(7, T0), store.getKnownMember(ROOM, BOB));
+		assertEquals(KnownMember.NO_MESSAGE,
+			store.getKnownMember(ROOM, BOB).getHighestShownMessage());
+		assertEquals(StateStore.NO_TIME, store.getNoEditionFoundTime(ROOM, BOB));
+		assertEquals(0, countCorruptFiles(StateStore.STATE_FILE_NAME));
+		assertEquals(0, countCorruptFiles(StateStore.MEMBERS_FILE_NAME));
+
+		// The new values are added to them.
+		store.setOwnTopic(ALICE, ROOM, "topic", T0);
+		store.recordShownMessage(ROOM, BOB, 12);
+		store.recordNoEditionFound(ROOM, CAROL, T0);
+		store.close();
+		StateStore reloaded = open();
+		assertEquals(new OwnTopic("topic", T0), reloaded.getOwnTopic(ALICE, ROOM));
+		assertEquals(new KnownMember(7, T0, 12), reloaded.getKnownMember(ROOM, BOB));
+		assertEquals(T0, reloaded.getNoEditionFoundTime(ROOM, CAROL));
+	}
+
+	/** The optional keys are absent when unset, and an older version which ignores them still
+	 *  finds the keys it knows. */
+	@Test
+	public void testMembersFileFormatIsReadable() throws IOException {
+		StateStore store = open();
+		store.recordMemberEdition(ROOM, BOB, 7, T0);
+		store.recordShownMessage(ROOM, BOB, 12);
+		store.recordMemberEdition(ROOM, CAROL, 2, T0);
+		store.recordNoEditionFound(ROOM, ALICE, T0 + MINUTE);
+		store.recordNoEditionFound(OTHER_ROOM, BOB, T0);
+		store.close();
+		String content = new String(Files.readAllBytes(membersFile().toPath()),
+			StandardCharsets.UTF_8);
+		String expected = "Version=1\n"
+			+ "Room.0.Name=" + OTHER_ROOM + "\n"
+			+ "Room.0.NoEditionFound.0.Identity=" + BOB + "\n"
+			+ "Room.0.NoEditionFound.0.Time=" + T0 + "\n"
+			+ "Room.1.Name=" + ROOM + "\n"
+			+ "Room.1.Member.0.Edition=7\n"
+			+ "Room.1.Member.0.HighestShownMessage=12\n"
+			+ "Room.1.Member.0.Identity=" + BOB + "\n"
+			+ "Room.1.Member.0.Received=" + T0 + "\n"
+			+ "Room.1.Member.1.Edition=2\n"
+			+ "Room.1.Member.1.Identity=" + CAROL + "\n"
+			+ "Room.1.Member.1.Received=" + T0 + "\n"
+			+ "Room.1.NoEditionFound.0.Identity=" + ALICE + "\n"
+			+ "Room.1.NoEditionFound.0.Time=" + (T0 + MINUTE) + "\n"
+			+ "End\n";
+		assertTrue(content, content.startsWith(expected));
+	}
+
+	@Test
 	public void testIgnoreList() throws IOException {
 		StateStore store = open();
 		assertTrue(store.ignore(BOB));
@@ -1086,6 +1274,7 @@ public final class StateStoreTest {
 		store.beginInsert(ALICE, ROOM, T0);
 		store.recordEditionInserted(ALICE, ROOM, 0, T0,
 			Collections.singletonList(new PublishedMessage(0, T0, "hi", true)));
+		store.setOwnTopic(ALICE, ROOM, "", T0);
 		String content = new String(Files.readAllBytes(stateFile().toPath()),
 			StandardCharsets.UTF_8);
 		String expected = "Identity=" + ALICE + "\n"
@@ -1101,6 +1290,10 @@ public final class StateStoreTest {
 			+ "Publication.0.Message.0.Number=0\n"
 			+ "Publication.0.Message.0.Text=hi\n"
 			+ "Publication.0.Message.0.Time=" + T0 + "\n"
+			+ "Topic.0.Identity=" + ALICE + "\n"
+			+ "Topic.0.Room=" + ROOM + "\n"
+			+ "Topic.0.Text=\n"
+			+ "Topic.0.Time=" + T0 + "\n"
 			+ "End\n";
 		assertTrue(content, content.startsWith(expected));
 		assertTrue(content, content.substring(expected.length()).matches("CRC32=[0-9a-f]{8}\n"));
