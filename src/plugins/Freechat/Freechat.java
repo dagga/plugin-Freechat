@@ -39,11 +39,15 @@ public final class Freechat implements FredPlugin, FredPluginThreadless, FredPlu
 	 *  the Web of Trust keep theirs. */
 	public static final String DIRECTORY_NAME = "Freechat";
 
-	private volatile PluginRespirator pluginRespirator;
 	private volatile FredTransport transport;
 	private volatile WoTClient wot;
 	private volatile ExecutorService events;
 	private volatile ChatEngine engine;
+
+	/** The store and the engine's thread until the engine owns them: {@link #terminate()}
+	 *  closes them if the start failed before. */
+	private volatile StateStore unownedStore;
+	private volatile SingleThreadExecutor unownedExecutor;
 
 	/** How long {@link #terminate()} lets the event thread give the last events, such as
 	 *  serviceStopping, to the user interfaces. */
@@ -53,74 +57,121 @@ public final class Freechat implements FredPlugin, FredPluginThreadless, FredPlu
 	 * Called by fred when the plugin is loaded. As a {@link FredPluginThreadless} it must return
 	 * quickly: the work happens in callbacks and in threads of the plugin's own.
 	 *
-	 * If the state files cannot be read, Freechat does not start, see
-	 * {@link StateStore#StateStore(File)}: starting from an empty state would number the
-	 * messages from 0 again. {@link #getChatService()} then returns null.
+	 * If the start fails, what started is stopped, since fred does not call
+	 * {@link #terminate()} then, and the exception is thrown again for fred to show. That
+	 * includes state files which cannot be read, see {@link StateStore#StateStore(File)}:
+	 * starting from an empty state would number the messages from 0 again.
+	 *
+	 * @throws RuntimeException If Freechat could not start.
 	 */
 	@Override
 	public void runPlugin(PluginRespirator pr) {
-		pluginRespirator = pr;
-		File directory = new File(pr.getNode().getUserDir(), DIRECTORY_NAME);
-		StateStore store;
 		try {
-			store = new StateStore(directory);
-		} catch(IOException e) {
-			Logger.error(this, "Freechat cannot read its state in " + directory
-				+ ", so it does not start", e);
-			return;
-		}
-		transport = new FredTransport(pr);
-		wot = new WoTClient(pr);
-		events = Executors.newSingleThreadExecutor(new ThreadFactory() {
-			@Override public Thread newThread(Runnable runnable) {
-				Thread thread = new Thread(runnable, "Freechat events");
-				thread.setDaemon(true);
-				return thread;
+			File directory = new File(pr.getNode().getUserDir(), DIRECTORY_NAME);
+			StateStore store;
+			try {
+				store = new StateStore(directory);
+			} catch(IOException e) {
+				throw new RuntimeException("Freechat cannot read its state in " + directory, e);
 			}
-		});
-		ChatEngine chat = new ChatEngine(new SingleThreadExecutor(), events, store,
-			transport.getInserter(), transport.getFetcher(), transport.getLookup(),
-			ChatDirectory.of(wot), new SecureRandom());
-		chat.start();
-		engine = chat;
-		Logger.normal(this, "Freechat " + getVersion() + " started.");
+			unownedStore = store;
+			transport = new FredTransport(pr);
+			wot = new WoTClient(pr);
+			events = Executors.newSingleThreadExecutor(new ThreadFactory() {
+				@Override public Thread newThread(Runnable runnable) {
+					Thread thread = new Thread(runnable, "Freechat events");
+					thread.setDaemon(true);
+					return thread;
+				}
+			});
+			SingleThreadExecutor executor = new SingleThreadExecutor();
+			unownedExecutor = executor;
+			ChatEngine chat = new ChatEngine(executor, events, store, transport.getInserter(),
+				transport.getFetcher(), transport.getLookup(), ChatDirectory.of(wot),
+				new SecureRandom());
+			engine = chat;
+			unownedStore = null;
+			unownedExecutor = null;
+			chat.start();
+			Logger.normal(this, "Freechat " + getVersion() + " started.");
+		} catch(RuntimeException e) {
+			Logger.error(this, "Freechat failed to start", e);
+			terminate();
+			throw e;
+		}
 	}
 
 	/**
-	 * Called by fred when the plugin is unloaded, including when the node shuts down. Stops the
-	 * engine, then the transport and the client of WoT, then the engine's thread, then writes
-	 * the state: see {@link ChatEngine#terminate(Runnable)}. Then the event thread gives the
-	 * last events and stops.
+	 * Called by fred when the plugin is unloaded, including when the node shuts down, and by
+	 * {@link #runPlugin(PluginRespirator)} if the start failed. Stops the engine, then the
+	 * transport and the client of WoT, then the engine's thread, then writes the state: see
+	 * {@link ChatEngine#terminate(Runnable)}. Then the event thread gives the last events and
+	 * stops. What failed to start is skipped, and each step runs even if one before failed.
 	 */
 	@Override
 	public void terminate() {
-		ChatEngine chat = engine;
-		engine = null;
+		final ChatEngine chat = engine;
 		final FredTransport fred = transport;
 		final WoTClient client = wot;
-		if(chat != null) {
-			chat.terminate(new Runnable() {
-				@Override public void run() {
-					fred.terminate();
-					client.terminate();
-				}
-			});
-		}
-		ExecutorService eventThread = events;
-		if(eventThread != null) {
-			eventThread.shutdown();
-			try {
-				if(!eventThread.awaitTermination(EVENTS_SHUTDOWN_WAIT, TimeUnit.MILLISECONDS))
-					Logger.error(this, "The user interfaces did not take the last events");
-			} catch(InterruptedException e) {
-				Thread.currentThread().interrupt();
-			}
-		}
-		events = null;
+		final StateStore store = unownedStore;
+		final SingleThreadExecutor executor = unownedExecutor;
+		final ExecutorService eventThread = events;
+		engine = null;
 		transport = null;
 		wot = null;
-		pluginRespirator = null;
+		unownedStore = null;
+		unownedExecutor = null;
+		events = null;
+		final Runnable stopTransport = new Runnable() {
+			@Override public void run() {
+				if(fred != null)
+					terminate("the transport", fred::terminate);
+				if(client != null)
+					terminate("the client of WoT", client::terminate);
+			}
+		};
+		if(chat != null) {
+			terminate("the chat engine", () -> chat.terminate(stopTransport));
+		} else {
+			stopTransport.run();
+			if(executor != null)
+				terminate("the engine's thread", executor::shutdown);
+			if(store != null) {
+				terminate("the state store", () -> {
+					try {
+						store.close();
+					} catch(IOException e) {
+						throw new RuntimeException(e);
+					}
+				});
+			}
+		}
+		if(eventThread != null)
+			terminate("the event thread", () -> stopEvents(eventThread));
 		Logger.normal(this, "Freechat terminated.");
+	}
+
+	/** Lets the event thread give the last events for a while, then stops it. */
+	private void stopEvents(ExecutorService eventThread) {
+		eventThread.shutdown();
+		try {
+			if(eventThread.awaitTermination(EVENTS_SHUTDOWN_WAIT, TimeUnit.MILLISECONDS))
+				return;
+			Logger.error(this, "The user interfaces did not take the last events within "
+				+ EVENTS_SHUTDOWN_WAIT + " ms");
+		} catch(InterruptedException e) {
+			Thread.currentThread().interrupt();
+		}
+		eventThread.shutdownNow();
+	}
+
+	/** Runs a step of {@link #terminate()}, and logs what it throws, so that the next runs. */
+	private void terminate(String part, Runnable step) {
+		try {
+			step.run();
+		} catch(RuntimeException | Error e) {
+			Logger.error(this, "Cannot terminate " + part, e);
+		}
 	}
 
 	/**
