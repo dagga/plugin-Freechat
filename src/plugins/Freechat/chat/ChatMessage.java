@@ -26,7 +26,8 @@ public final class ChatMessage {
 		FAILED,
 		/**
 		 * Written by the user; its insert may or may not have reached the network, and it will
-		 * not be tried again: see {@link ChatMessage#getFailure()}.
+		 * not be tried again, because the user switched identity while it ran: always with the
+		 * failure IDENTITY_SWITCHED.
 		 */
 		UNCERTAIN
 	}
@@ -35,7 +36,11 @@ public final class ChatMessage {
 	public enum Failure {
 		/** The insert failed for good, e.g. the data was refused. */
 		INSERT_FAILED,
-		/** The user switched to another identity before the message was published. */
+		/**
+		 * The user switched to another identity before the message was published: FAILED if
+		 * it was still queued, UNCERTAIN if an insert of it was running. The only failure of
+		 * UNCERTAIN.
+		 */
 		IDENTITY_SWITCHED,
 		/** The user left the room before the message was published. */
 		ROOM_LEFT
@@ -66,8 +71,10 @@ public final class ChatMessage {
 	/**
 	 * @param id Unique among the messages of the service since it started; given in the order
 	 *     the service learnt of the messages.
-	 * @param time In ms since 1970: the time of the message; for the user's messages the time
-	 *     at which they were written until they are published, then the time of the edition.
+	 * @param time In ms since 1970. For a received message, the time which its edition gives,
+	 *     rounded down to the minute. For one of the user's, the time at which it was sent until
+	 *     it is published; once published, that time rounded down to the minute, or the time of
+	 *     its edition, rounded down too, if it waited more than 20 min for it.
 	 * @param failure Non-null exactly when the state is FAILED or UNCERTAIN.
 	 */
 	public ChatMessage(long id, RoomName room, ChatMember author, long time, String text,
@@ -98,7 +105,7 @@ public final class ChatMessage {
 		return author;
 	}
 
-	/** @return In ms since 1970. */
+	/** @return In ms since 1970, see the constructor. */
 	public long getTime() {
 		return time;
 	}
