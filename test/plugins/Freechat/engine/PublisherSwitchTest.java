@@ -10,6 +10,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Collections;
 
 import org.junit.Test;
@@ -150,6 +151,53 @@ public final class PublisherSwitchTest extends PublisherTestBase {
 		} catch(RuntimeException e) {
 			throw e.getCause() != null ? e.getCause() : e;
 		}
+	}
+
+	@Test
+	public void switchingBackTakesOverTheInsertInFlight() throws IOException {
+		startPresent();
+		send(ROOM, "hello");
+		executor.advance(2 * SECOND);
+		Insert inFlight = inserter.last();
+		assertNotNull(switchTo(BOB));
+		assertNull(switchTo(ALICE));
+		executor.advance(Publisher.MAX_RETRY_DELAY);
+		assertEquals(2, insertCount());
+		assertEquals(0, executor.pendingCount());
+		succeed(inFlight);
+		assertTrue(events.contains("published hello #0"));
+		executor.advance(20 * SECOND);
+		assertEquals(3, insertCount());
+		assertEquals(Arrays.asList("0:hello"), messages(inserter.last()));
+		assertEquals(2, inserter.last().edition);
+	}
+
+	@Test
+	public void previousIdentityIsNeverInSeen() throws IOException {
+		String other = identity(100).getID();
+		startPresent();
+		switchTo(BOB);
+		store.raiseCounters(BOB.getID(), ROOM.toString(), 0, 0);
+		present.put(ROOM, Arrays.asList(ALICE.getID(), other));
+		executor.advance(StateStore.MEMBER_EXPIRY);
+		assertNull(store.getPendingSwitch());
+		Insert join = inserter.last();
+		assertEquals(BOB.getInsertURI(), join.insertURI);
+		assertEquals(Arrays.asList(other), join.decode().getSeen());
+		// Even once the store forgot the switch.
+		succeed(join);
+		executor.advance(Publisher.MAX_PRESENCE_INTERVAL);
+		assertEquals(Arrays.asList(other), inserter.last().decode().getSeen());
+	}
+
+	@Test
+	public void waitingIsReportedOnce() throws IOException {
+		startPresent();
+		switchTo(BOB);
+		store.raiseCounters(BOB.getID(), ROOM.toString(), 0, 0);
+		executor.advance(StateStore.MEMBER_EXPIRY);
+		succeed(inserter.last());
+		assertEquals(Arrays.asList("hyphanet WAITING", "hyphanet PRESENT"), events);
 	}
 
 	private PendingSwitch switchTo(final OwnIdentity identity) {

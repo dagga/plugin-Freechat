@@ -216,4 +216,66 @@ public final class PublisherRoomsTest extends PublisherTestBase {
 	public void refusesCallsFromOutsideTheEngineThread() {
 		publisher.start(null);
 	}
+
+	@Test
+	public void fatalFailureOfTheLeavingEditionStillEndsTheRoom() throws IOException {
+		startPresent();
+		part(ROOM);
+		fail(inserter.last(), plugins.Freechat.transport.TransportFailure.Kind.FATAL);
+		assertEquals(Arrays.asList("hyphanet ABSENT"), events);
+		executor.advance(60 * MINUTE);
+		assertEquals(2, insertCount());
+	}
+
+	@Test
+	public void messagesWhichDoNotFitInTheLeavingEditionArePublishedBeforeIt()
+			throws IOException {
+		startPresent();
+		char[] text = new char[1000];
+		Arrays.fill(text, 'a');
+		send(ROOM, new String(text));
+		part(ROOM);
+		Insert first = inserter.last();
+		assertEquals(Presence.HERE, first.decode().getPresence());
+		assertEquals(2, first.decode().getMessages().size());
+		succeed(first);
+		Insert leaving = inserter.last();
+		assertEquals(Presence.LEAVING, leaving.decode().getPresence());
+		List<String> texts = messages(leaving);
+		assertTrue(texts.get(texts.size() - 1).startsWith("2:aaaa"));
+	}
+
+	@Test
+	public void seenRotationAdvancesOnlyWhenTheInsertSucceeds() throws IOException {
+		List<String> ids = new ArrayList<String>();
+		for(int i = 0; i < 10; i++)
+			ids.add(identity(100 + i).getID());
+		present.put(ROOM, ids);
+		useIdentity(ALICE);
+		knownRoom(ALICE, ROOM);
+		start(ALICE);
+		assertEquals(ids.subList(0, 8), inserter.last().decode().getSeen());
+		fail(inserter.last(), plugins.Freechat.transport.TransportFailure.Kind.FATAL);
+		executor.advance(Publisher.MAX_RETRY_DELAY);
+		assertEquals(2, insertCount());
+		assertEquals(ids.subList(0, 8), inserter.last().decode().getSeen());
+	}
+
+	@Test
+	public void seenNeverListsAnOwnIdentity() throws IOException {
+		String carol = identity(3).getID();
+		String other = identity(100).getID();
+		present.put(ROOM, Arrays.asList(carol, ALICE.getID(), BOB.getID(), other));
+		useIdentity(ALICE);
+		knownRoom(ALICE, ROOM);
+		start(ALICE);
+		call(() -> {
+			publisher.addOwnIdentities(Arrays.asList(carol, BOB.getID()));
+			return null;
+		});
+		executor.advance(Publisher.MAX_STARTUP_DELAY);
+		succeed(inserter.last());
+		executor.advance(Publisher.MAX_PRESENCE_INTERVAL);
+		assertEquals(Arrays.asList(other), inserter.last().decode().getSeen());
+	}
 }
