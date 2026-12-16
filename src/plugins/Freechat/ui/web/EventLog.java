@@ -38,6 +38,11 @@ final class EventLog implements ChatListener {
 
 	/** The most notices kept per room. */
 	static final int MAX_NOTICES = 200;
+	/**
+	 * How long the status window shows a notice, in ms: it answers a form, and an old answer
+	 * would be taken for the answer of a new one.
+	 */
+	static final long STATUS_NOTICE_MILLIS = 60 * 60 * 1000;
 
 	/** The most entries kept per room for the live updates. */
 	static final int MAX_ENTRIES = 300;
@@ -92,6 +97,13 @@ final class EventLog implements ChatListener {
 	private long startSeq = -1;
 	/** The seq of the last event after which every page must reload, e.g. the ignore list. */
 	private long reloadSeq = 0;
+	/** The time of the latest topic shown per room, to tell an earlier topic shown again. */
+	private final Map<RoomName, Long> topicTimes = new HashMap<RoomName, Long>();
+	/**
+	 * The seq of the last ignoreListChanged, or of the topicChanged which followed it without
+	 * another event between: the topics which an ignore brings back.
+	 */
+	private long ignoreSeq = -1;
 
 	EventLog(Clock clock) {
 		this.clock = clock;
@@ -99,6 +111,11 @@ final class EventLog implements ChatListener {
 
 	/** @return The notices of a room, or of the status window for null, oldest first. */
 	synchronized List<Notice> getNotices(RoomName room) {
+		if(room == null) {
+			long oldest = clock.now() - STATUS_NOTICE_MILLIS;
+			while(!statusWindow.isEmpty() && statusWindow.peekFirst().getTime() < oldest)
+				statusWindow.removeFirst();
+		}
 		Deque<Notice> notices = room != null ? rooms.get(room) : statusWindow;
 		return notices != null ? new ArrayList<Notice>(notices) : new ArrayList<Notice>();
 	}
@@ -204,11 +221,26 @@ final class EventLog implements ChatListener {
 		addEntry(message.getRoom(), new Entry(seq, message, true, null));
 	}
 
+	/**
+	 * A topic set by a member says so. A topic shown again, because the user ignored or
+	 * unignored a member, or one is no longer accepted, only says what the topic is now: its
+	 * member did not change it now. It is told by an event which follows ignoreListChanged, or
+	 * by a topic older than the one shown.
+	 */
 	@Override public synchronized void topicChanged(long seq, RoomName room, ChatTopic topic) {
-		if(topic != null)
-			add(seq, room, Notice.Type.TOPIC, topic.getSetBy(), null, null, topic.getText());
-		else
-			seen(seq);
+		boolean afterIgnore = ignoreSeq >= 0 && seq == ignoreSeq + 1;
+		if(afterIgnore)
+			ignoreSeq = seq;
+		Long shown = topicTimes.get(room);
+		if(topic == null) {
+			topicTimes.remove(room);
+			add(seq, room, Notice.Type.TOPIC_NOW, null, null, null, null);
+			return;
+		}
+		topicTimes.put(room, topic.getTime());
+		boolean older = shown != null && topic.getTime() < shown;
+		add(seq, room, afterIgnore || older ? Notice.Type.TOPIC_NOW : Notice.Type.TOPIC,
+			topic.getSetBy(), null, null, topic.getText());
 	}
 
 	/** A room joined again starts with an empty log, as its messages do. */
@@ -217,6 +249,7 @@ final class EventLog implements ChatListener {
 		rooms.put(room, new ArrayDeque<Notice>());
 		entries.remove(room);
 		reset(room, seq);
+		topicTimes.remove(room);
 	}
 
 	@Override public synchronized void roomLeft(long seq, RoomName room) {
@@ -224,6 +257,7 @@ final class EventLog implements ChatListener {
 		rooms.remove(room);
 		entries.remove(room);
 		reset(room, seq);
+		topicTimes.remove(room);
 	}
 
 	@Override public synchronized void ownPresenceChanged(long seq, RoomName room,
@@ -243,6 +277,7 @@ final class EventLog implements ChatListener {
 	@Override public synchronized void ignoreListChanged(long seq, Set<ChatMember> ignored) {
 		seen(seq);
 		reloadSeq = seq;
+		ignoreSeq = seq;
 	}
 
 	@Override public synchronized void serviceStopping(long seq) {

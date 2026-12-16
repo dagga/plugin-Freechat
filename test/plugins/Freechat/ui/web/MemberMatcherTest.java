@@ -66,4 +66,19 @@ public final class MemberMatcherTest {
 		assertEquals(unknown, found.get(0).getID());
 		assertNull(found.get(0).getNickname());
 	}
+
+	@Test
+	public void testBidiControlsOfACopiedNameAreIgnored() {
+		assertEquals(Arrays.asList(bob2), MemberMatcher.find("\u2068bob|LXR2\u2069", members));
+		assertEquals(Arrays.asList(bob2), MemberMatcher.find("\u200ebob|LXR2\u202e ", members));
+		assertEquals("ab", MemberMatcher.withoutBidiControls("\u2066a\u200f\u202ab\u2069"));
+	}
+
+	@Test
+	public void testNicknameAsShownByItsSafeForm() {
+		// "Carol Doe" shows as Carol_Doe|CAR1: either form names the member.
+		assertEquals(Arrays.asList(carol), MemberMatcher.find("Carol_Doe|CAR", members));
+		assertEquals(Arrays.asList(carol), MemberMatcher.find("Carol_Doe", members));
+		assertEquals(Collections.emptyList(), MemberMatcher.find("Carol Doe|CAR", members));
+	}
 }

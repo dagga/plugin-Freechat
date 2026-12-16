@@ -7,7 +7,10 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.junit.Test;
 
@@ -192,5 +195,41 @@ public final class RoomPageTest {
 		return html.replaceAll("<[^>]*>", "").replaceAll("\\s*\n\\s*", "").replace("&lt;", "<")
 			.replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'")
 			.replace("&amp;", "&").replace("\u2068", "").replace("\u2069", "");
+	}
+
+	@Test
+	public void testNamesInNoticesAreIsolatedWithTheirID() {
+		web.service.simulateMemberJoined(web.lobby, WebFixture.BOB, "\u202ebob");
+		String html = web.lobbyPage();
+		int notice = html.indexOf("freechat-notice\"", html.indexOf("freechat-lines"));
+		int joined = html.indexOf(" joined #lobby", notice);
+		String line = html.substring(notice, joined);
+		assertTrue(line, hasTag(line, "bdi", "class=\"freechat-nick\"",
+			"title=\"" + WebFixture.BOB + "\""));
+		assertFalse(line, line.contains("\u202e"));
+	}
+
+	@Test
+	public void testOnlyTheTextsKeepTheirSpaces() throws Exception {
+		web.service.simulateMessage(web.lobby, WebFixture.BOB, "a  b", false);
+		String html = web.lobbyPage();
+		// The page puts new lines and tabs between the tags of a line: they must not show.
+		assertTrue(html, html.contains(">a  b</span>"));
+		assertTrue(html, hasTag(html, "span", "class=\"freechat-text\"", "dir=\"auto\""));
+		String css = new String(StaticToadlet.read("freechat.css"), StandardCharsets.UTF_8);
+		Matcher rule = Pattern.compile("([^{}]*)\\{([^}]*)\\}").matcher(css);
+		while(rule.find()) {
+			if(rule.group(2).contains("pre-wrap")) {
+				String selectors = rule.group(1).replaceAll("(?s)/\\*.*?\\*/", "").trim();
+				assertEquals(".freechat-text, .freechat-topic-text", selectors);
+			}
+		}
+	}
+
+	@Test
+	public void testInputLineIsLimited() {
+		assertTrue(hasTag(web.lobbyPage(), "input", "name=\"line\"",
+			"maxlength=\"" + Actions.MAX_LINE_CHARS + "\""));
+		assertTrue(Actions.MAX_LINE_CHARS * 4 <= Form.MAX_LENGTH);
 	}
 }

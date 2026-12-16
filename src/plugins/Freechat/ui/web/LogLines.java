@@ -49,7 +49,8 @@ final class LogLines {
 	static HTMLNode message(HTMLNode parent, ChatMessage message) {
 		String classes = "freechat-line freechat-message";
 		if(message.isOwn())
-			classes += " freechat-own freechat-" + message.getState().name().toLowerCase();
+			classes += " freechat-own freechat-"
+				+ message.getState().name().toLowerCase(Locale.ROOT);
 		HTMLNode line = parent.addChild("div", new String[] { "class", "id" },
 			new String[] { classes, id(message) });
 		Html.time(line, message.getTime());
@@ -64,7 +65,8 @@ final class LogLines {
 		}
 		if(!message.getText().isEmpty()) {
 			line.addChild("#", " ");
-			line.addChild("span", "class", "freechat-text", message.getText());
+			line.addChild("span", new String[] { "class", "dir" },
+				new String[] { "freechat-text", "auto" }, message.getText());
 		}
 		state(line, message);
 		return line;
@@ -109,28 +111,63 @@ final class LogLines {
 			classes += " freechat-error";
 		HTMLNode line = parent.addChild("div", "class", classes);
 		Html.time(line, notice.getTime());
-		line.addChild("#", " -!- " + text(notice, room));
+		line.addChild("#", " -!- ");
+		String key = key(notice);
+		if(key == null) {
+			line.addChild("#", notice.getText());
+			return line;
+		}
+		// The name of the member in a <bdi>, with its ID as tooltip, and the topic isolated as
+		// well, as in the other lines.
+		List<String> parts = Text.parts(key);
+		String[] parameters = parameters(notice, room, "");
+		for(int i = 0; i < parts.size(); i++) {
+			String part = parts.get(i);
+			if(i % 2 == 0) {
+				if(!part.isEmpty())
+					line.addChild("#", part);
+			} else if(part.equals("member") && notice.getMember() != null) {
+				Html.member(line, notice.getMember());
+			} else if(part.equals("topic")) {
+				line.addChild("span", new String[] { "class", "dir" },
+					new String[] { "freechat-topic-text", "auto" }, notice.getText());
+			} else {
+				String value = Text.parameter(part, parameters);
+				line.addChild("#", value != null ? value : "${" + part + "}");
+			}
+		}
 		return line;
 	}
 
 	/** @return What a notice says, in plain text. */
 	static String text(Notice notice, RoomName room) {
-		String channel = room != null ? Html.channel(room) : "";
+		String key = key(notice);
+		if(key == null)
+			return notice.getText();
 		String member = notice.getMember() != null ? Html.name(notice.getMember()) : "";
+		return Text.get(key, parameters(notice, room, member));
+	}
+
+	/** @return The key of the text of a notice, or null if the notice has its own text. */
+	private static String key(Notice notice) {
 		switch(notice.getType()) {
 			case JOINED:
-				return Text.get("Notice.Joined", "member", member, "room", channel);
+				return "Notice.Joined";
 			case LEFT:
-				return Text.get("Notice.Left." + notice.getDeparture().name(), "member", member,
-					"room", channel);
+				return "Notice.Left." + notice.getDeparture().name();
 			case TOPIC:
-				if(notice.getText().isEmpty())
-					return Text.get("Notice.TopicCleared", "member", member);
-				return Text.get("Notice.Topic", "member", member, "topic", notice.getText());
+				return notice.getText().isEmpty() ? "Notice.TopicCleared" : "Notice.Topic";
+			case TOPIC_NOW:
+				return notice.getMember() == null ? "Notice.TopicNone" : "Notice.TopicNow";
 			case PRESENCE:
-				return Text.get("Notice.Presence." + notice.getPresence().name(), "room", channel);
+				return "Notice.Presence." + notice.getPresence().name();
 			default:
-				return notice.getText();
+				return null;
 		}
+	}
+
+	private static String[] parameters(Notice notice, RoomName room, String member) {
+		return new String[] { "member", member, "room", room != null ? Html.channel(room) : "",
+			"topic", notice.getText() };
 	}
 }

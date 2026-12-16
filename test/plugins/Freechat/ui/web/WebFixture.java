@@ -95,6 +95,11 @@ class WebFixture {
 		return ignoredPage.get(form()).getContent().generate();
 	}
 
+	/** @return The page of the ignored members, with the members which the target matches. */
+	String ignoredPage(String target) {
+		return ignoredPage.get(form(Actions.TARGET, target)).getContent().generate();
+	}
+
 	String roomListPage() {
 		return roomListPage.get(form()).getContent().generate();
 	}

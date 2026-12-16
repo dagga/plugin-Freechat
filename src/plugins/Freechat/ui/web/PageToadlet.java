@@ -21,8 +21,11 @@ import freenet.support.api.HTTPRequest;
  * request into a {@link Form}, and puts the {@link Page} into the node's page, with its menu
  * and theme. What the page shows and does is in its {@link Handler}, which the tests use
  * without a node.
+ *
+ * Public, as is its POST method: fred calls handleMethodPOST by reflection, which fails on a
+ * class of another package which is not public.
  */
-final class PageToadlet extends Toadlet {
+public final class PageToadlet extends Toadlet {
 
 	/** What a page shows and does. */
 	interface Handler {
@@ -94,6 +97,10 @@ final class PageToadlet extends Toadlet {
 			throws ToadletContextClosedException, IOException {
 		if(!ctx.checkFullAccess(this))
 			return;
+		if(!path.equals(uri.getPath())) {
+			writeHTMLReply(ctx, 404, "Not Found", Text.get("Error.NotFound"));
+			return;
+		}
 		Reply reply = handler.post(new Form() {
 			@Override public String get(String name) {
 				return request.getPartAsStringFailsafe(name, MAX_LENGTH);

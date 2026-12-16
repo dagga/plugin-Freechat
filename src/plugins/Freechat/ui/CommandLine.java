@@ -3,6 +3,8 @@
  * http://www.gnu.org/ for further details of the GPL. */
 package plugins.Freechat.ui;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 
 import plugins.Freechat.protocol.RoomName;
@@ -16,16 +18,19 @@ import plugins.Freechat.protocol.RoomName;
  * <ul>
  * <li>{@code /join #room} or {@code /join room}: join a room, see {@link RoomName#parse(String)};
  *     </li>
- * <li>{@code /part} or {@code /part #room}: leave the current room, or the given one;</li>
+ * <li>{@code /part} or {@code /part #room}: leave the current room, or the given one, whose
+ *     {@code #} is required: Freechat publishes no leaving message, so {@code /part bye} is an
+ *     error rather than a part of the room "bye";</li>
  * <li>{@code /me text}: an action, which may be empty, as in IRC;</li>
- * <li>{@code /topic text}: set the topic of the current room, {@code /topic} alone clears it;
- *     </li>
+ * <li>{@code /topic text}: set the topic of the current room; {@code /topic} alone shows it, as
+ *     in IRC, and {@code /topic -delete} or {@code /cleartopic} clears it;</li>
  * <li>{@code /ignore nick|LXR1} or {@code /ignore LXR1}: ignore a member, given by its name as
  *     shown or a prefix of its ID, and {@code /unignore} to stop;</li>
- * <li>{@code /help}: the list of the commands.</li>
+ * <li>{@code /help}: the list of the commands; what follows it is ignored.</li>
  * </ul>
  * A line which does not start with {@code /} is a message, and {@code //} escapes a leading
- * slash: {@code //etc/fstab} sends {@code /etc/fstab}. Any other command is an error.
+ * slash: {@code //etc/fstab} sends {@code /etc/fstab}. Any other command is an error. Words are
+ * separated by any white space, the no-break space included.
  */
 public final class CommandLine {
 
@@ -43,6 +48,8 @@ public final class CommandLine {
 		PART,
 		/** Set the topic of the current room to {@link #getText()}, which may be empty. */
 		TOPIC,
+		/** Show the topic of the current room. */
+		SHOW_TOPIC,
 		/** Ignore the member which {@link #getText()} names. */
 		IGNORE,
 		/** Stop ignoring the member which {@link #getText()} names. */
@@ -64,8 +71,16 @@ public final class CommandLine {
 		/** The command has more arguments than it takes. */
 		TOO_MANY_ARGUMENTS,
 		/** The room name is not valid; {@link #getText()} says why, in English. */
-		INVALID_ROOM
+		INVALID_ROOM,
+		/**
+		 * {@code /part} with a word which is not a room, such as {@code /part bye}: Freechat
+		 * publishes no leaving message. {@link #getText()} is the argument.
+		 */
+		NO_LEAVING_MESSAGE
 	}
+
+	/** The argument of {@code /topic} which clears the topic, as in irssi. */
+	public static final String DELETE_TOPIC = "-delete";
 
 	/** The commands of IRC which Freechat may have one day, but not yet. */
 	private static final String[] NOT_SUPPORTED_COMMANDS = { "msg", "query", "nick" };
@@ -90,32 +105,41 @@ public final class CommandLine {
 	 * @param line The line, or null, which gives {@link Kind#NONE}.
 	 */
 	public static CommandLine parse(String line) {
-		if(line == null || line.trim().isEmpty())
+		if(line == null || strip(line).isEmpty())
 			return new CommandLine(Kind.NONE, null, "", null, null);
 		if(!line.startsWith("/"))
 			return new CommandLine(Kind.MESSAGE, null, line, null, null);
 		if(line.startsWith("//"))
 			return new CommandLine(Kind.MESSAGE, null, line.substring(1), null, null);
 
-		int space = indexOfWhitespace(line);
+		int space = indexOfSeparator(line);
 		String typed = space < 0 ? line : line.substring(0, space);
 		String command = typed.substring(1).toLowerCase(Locale.ROOT);
-		String argument = space < 0 ? "" : stripLeadingWhitespace(line.substring(space));
+		String argument = space < 0 ? "" : stripLeading(line.substring(space));
 
 		switch(command) {
 			case "me":
 				return new CommandLine(Kind.ACTION, command, argument, null, null);
 			case "topic":
+				if(strip(argument).isEmpty())
+					return new CommandLine(Kind.SHOW_TOPIC, command, "", null, null);
+				if(strip(argument).equals(DELETE_TOPIC))
+					return new CommandLine(Kind.TOPIC, command, "", null, null);
 				return new CommandLine(Kind.TOPIC, command, argument, null, null);
+			case "cleartopic":
+				if(!strip(argument).isEmpty())
+					return error(command, Error.TOO_MANY_ARGUMENTS, "");
+				return new CommandLine(Kind.TOPIC, command, "", null, null);
 			case "join":
-				return parseRoomCommand(Kind.JOIN, command, argument, true);
+				return parseRoomCommand(Kind.JOIN, command, argument);
 			case "part":
-				return parseRoomCommand(Kind.PART, command, argument, false);
+				return parsePart(command, argument);
 			case "ignore":
 				return parseMemberCommand(Kind.IGNORE, command, argument);
 			case "unignore":
 				return parseMemberCommand(Kind.UNIGNORE, command, argument);
 			case "help":
+				// "/help join" shows the whole list too: it is short.
 				return new CommandLine(Kind.HELP, command, "", null, null);
 			default:
 				for(String notSupported : NOT_SUPPORTED_COMMANDS) {
@@ -126,17 +150,28 @@ public final class CommandLine {
 		}
 	}
 
-	private static CommandLine parseRoomCommand(Kind kind, String command, String argument,
-			boolean required) {
-		String[] words = argument.trim().isEmpty() ? new String[0] : argument.trim().split("\\s+");
-		if(words.length == 0) {
-			return required ? error(command, Error.MISSING_ARGUMENT, "")
-				: new CommandLine(kind, command, "", null, null);
-		}
+	private static CommandLine parseRoomCommand(Kind kind, String command, String argument) {
+		String[] words = words(argument);
+		if(words.length == 0)
+			return error(command, Error.MISSING_ARGUMENT, "");
 		if(words.length > 1)
 			return error(command, Error.TOO_MANY_ARGUMENTS, "");
+		return room(kind, command, words[0]);
+	}
+
+	/** {@code /part}, or {@code /part #room}: the {@code #} tells a room from a message. */
+	private static CommandLine parsePart(String command, String argument) {
+		String[] words = words(argument);
+		if(words.length == 0)
+			return new CommandLine(Kind.PART, command, "", null, null);
+		if(words.length > 1 || !words[0].startsWith("#"))
+			return error(command, Error.NO_LEAVING_MESSAGE, strip(argument));
+		return room(Kind.PART, command, words[0]);
+	}
+
+	private static CommandLine room(Kind kind, String command, String name) {
 		try {
-			return new CommandLine(kind, command, "", RoomName.parse(words[0]), null);
+			return new CommandLine(kind, command, "", RoomName.parse(name), null);
 		} catch(IllegalArgumentException e) {
 			return error(command, Error.INVALID_ROOM, e.getMessage());
 		}
@@ -144,7 +179,7 @@ public final class CommandLine {
 
 	/** The member is named by the rest of the line: a nickname may contain spaces. */
 	private static CommandLine parseMemberCommand(Kind kind, String command, String argument) {
-		String target = argument.trim();
+		String target = strip(argument);
 		if(target.isEmpty())
 			return error(command, Error.MISSING_ARGUMENT, "");
 		return new CommandLine(kind, command, target, null, null);
@@ -154,19 +189,49 @@ public final class CommandLine {
 		return new CommandLine(Kind.ERROR, command, text, null, error);
 	}
 
-	private static int indexOfWhitespace(String s) {
+	/** @return Whether the character separates words: any white space, no-break included. */
+	static boolean isSeparator(char c) {
+		return Character.isWhitespace(c) || Character.isSpaceChar(c);
+	}
+
+	private static int indexOfSeparator(String s) {
 		for(int i = 0; i < s.length(); i++) {
-			if(Character.isWhitespace(s.charAt(i)))
+			if(isSeparator(s.charAt(i)))
 				return i;
 		}
 		return -1;
 	}
 
-	private static String stripLeadingWhitespace(String s) {
+	private static String stripLeading(String s) {
 		int start = 0;
-		while(start < s.length() && Character.isWhitespace(s.charAt(start)))
+		while(start < s.length() && isSeparator(s.charAt(start)))
 			start++;
 		return s.substring(start);
+	}
+
+	/** @return The text without the separators at its start and its end. */
+	static String strip(String s) {
+		String leading = stripLeading(s);
+		int end = leading.length();
+		while(end > 0 && isSeparator(leading.charAt(end - 1)))
+			end--;
+		return leading.substring(0, end);
+	}
+
+	private static String[] words(String s) {
+		String stripped = strip(s);
+		if(stripped.isEmpty())
+			return new String[0];
+		List<String> words = new ArrayList<String>();
+		int start = 0;
+		for(int i = 0; i <= stripped.length(); i++) {
+			if(i == stripped.length() || isSeparator(stripped.charAt(i))) {
+				if(i > start)
+					words.add(stripped.substring(start, i));
+				start = i + 1;
+			}
+		}
+		return words.toArray(new String[words.size()]);
 	}
 
 	public Kind getKind() {

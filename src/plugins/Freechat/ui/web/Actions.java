@@ -11,8 +11,10 @@ import java.util.List;
 
 import plugins.Freechat.chat.ChatMember;
 import plugins.Freechat.chat.ChatMessage;
+import plugins.Freechat.chat.ChatOwnIdentity;
 import plugins.Freechat.chat.ChatService;
 import plugins.Freechat.chat.ChatStatus;
+import plugins.Freechat.chat.ChatTopic;
 import plugins.Freechat.chat.RoomView;
 import plugins.Freechat.protocol.RoomName;
 import plugins.Freechat.ui.CommandLine;
@@ -24,6 +26,8 @@ import plugins.Freechat.ui.CommandLine;
  * sends the browser to the page to show, so that reloading it does not post again.
  *
  * Only an explicit request of the user leaves a room: the /part command or a Leave button.
+ * What happened is told where the user lands: in the room whose input line asked, or in the
+ * status window of the room list once the room shown is left.
  */
 final class Actions {
 
@@ -49,10 +53,20 @@ final class Actions {
 	static final String TARGET = "target";
 	/** The field which confirms a switch of identity, "1" if checked. */
 	static final String CONFIRM = "confirm";
+	/**
+	 * The field of the "Go back" buttons, "1": the choice goes back to the identity of before a
+	 * switch, which may be over since the page was shown.
+	 */
+	static final String BACK = "back";
 	/** The field of the input line. */
 	static final String LINE = "line";
 	/** The field which keeps the automatic reload of the room page, "1" if on. */
 	static final String AUTO = "auto";
+	/**
+	 * The most characters of the input line: a long line is sent as several messages, and four
+	 * bytes a character still fit in {@link Form#MAX_LENGTH}.
+	 */
+	static final int MAX_LINE_CHARS = Form.MAX_LENGTH / 4 - 96;
 
 	/** The keys of the lines of {@code /help}, in order. */
 	static final String[] HELP = { "Help.Intro", "Help.Join", "Help.Part", "Help.Me",
@@ -75,14 +89,14 @@ final class Actions {
 		String action = form.get(ACTION);
 		switch(action) {
 			case USE:
-				use(form.get(IDENTITY), "1".equals(form.get(CONFIRM)));
+				use(form.get(IDENTITY), "1".equals(form.get(CONFIRM)),
+					"1".equals(form.get(BACK)));
 				return Reply.seeOther(WebInterface.IDENTITY_PATH);
 			case ENABLE:
 				enable(form.get(IDENTITY));
 				return Reply.seeOther(WebInterface.IDENTITY_PATH);
 			case IGNORE:
-				ignoreFromList(form.get(TARGET));
-				return Reply.seeOther(WebInterface.IGNORED_PATH);
+				return ignoreFromList(form.get(TARGET));
 			case UNIGNORE:
 				unignoreFromList(form.get(IDENTITY));
 				return Reply.seeOther(WebInterface.IGNORED_PATH);
@@ -105,8 +119,7 @@ final class Actions {
 			case JOIN:
 				return join(null, room, auto);
 			case PART:
-				part(room);
-				return Reply.seeOther(WebInterface.PATH);
+				return part(null, room, status(), auto);
 			default:
 				return Reply.seeOther(WebInterface.PATH);
 		}
@@ -125,9 +138,26 @@ final class Actions {
 		return Html.roomPath(room) + (auto ? "&" + AUTO + "=1" : "");
 	}
 
+	/** @return The status, or null if it cannot be read now. */
+	private ChatStatus status() {
+		try {
+			return Calls.await(service.getStatus());
+		} catch(Calls.Failure e) {
+			return null;
+		}
+	}
+
 	/** Carries out the input line of a room. */
 	private Reply say(RoomName room, String line, boolean auto) {
 		CommandLine command = CommandLine.parse(line);
+		if(command.getKind() == CommandLine.Kind.NONE)
+			return Reply.seeOther(roomLocation(room, auto));
+		ChatStatus status = status();
+		if(status != null && !status.getJoinedRooms().contains(room)) {
+			// A page of a room left meanwhile: the room has no log any more.
+			log.addError(null, Text.get("Error.NotInRoom", "room", Html.channel(room)));
+			return Reply.seeOther(WebInterface.PATH);
+		}
 		switch(command.getKind()) {
 			case NONE:
 				break;
@@ -138,11 +168,10 @@ final class Actions {
 			case JOIN:
 				return join(room, command.getRoom(), auto);
 			case PART:
-				RoomName target = command.getRoom() != null ? command.getRoom() : room;
-				if(part(target) && target.equals(room))
-					return Reply.seeOther(WebInterface.PATH);
-				if(!target.equals(room))
-					log.addInfo(room, Text.get("Info.Left", "room", Html.channel(target)));
+				return part(room, command.getRoom() != null ? command.getRoom() : room, status,
+					auto);
+			case SHOW_TOPIC:
+				showTopic(room);
 				break;
 			case TOPIC:
 				try {
@@ -152,7 +181,7 @@ final class Actions {
 				}
 				break;
 			case IGNORE:
-				ignore(room, command.getText());
+				ignore(room, command.getText(), status);
 				break;
 			case UNIGNORE:
 				unignore(room, command.getText());
@@ -205,26 +234,75 @@ final class Actions {
 		}
 	}
 
-	/** Leaves a room, on the explicit request of the user. @return Whether it worked. */
-	private boolean part(RoomName room) {
+	/**
+	 * Leaves a room, on the explicit request of the user, and says so where the user lands.
+	 *
+	 * @param from The room whose input line asked, null for the room list.
+	 * @param status The status, null if unknown: a room not joined is refused, since leaving it
+	 *     does nothing.
+	 */
+	private Reply part(RoomName from, RoomName room, ChatStatus status, boolean auto) {
+		Reply back = Reply.seeOther(from != null ? roomLocation(from, auto) : WebInterface.PATH);
+		if(status != null && !status.getJoinedRooms().contains(room)) {
+			log.addError(from, Text.get("Room.NotJoined", "room", Html.channel(room)));
+			return back;
+		}
 		try {
 			Calls.await(service.part(room));
-			log.addInfo(null, Text.get("Info.Left", "room", Html.channel(room)));
-			return true;
 		} catch(Calls.Failure e) {
-			log.addError(room, Text.get("Error.Part", "room", Html.channel(room),
+			log.addError(from, Text.get("Error.Part", "room", Html.channel(room),
 				"reason", e.getMessage()));
+			return back;
+		}
+		String left = Text.get("Info.Left", "room", Html.channel(room));
+		if(room.equals(from)) {
+			// The room shown is gone: the room list shows what happened.
+			log.addInfo(null, left);
+			return Reply.seeOther(WebInterface.PATH);
+		}
+		log.addInfo(from, left);
+		return back;
+	}
+
+	/** Tells the topic of the room, IRC /topic without text. */
+	private void showTopic(RoomName room) {
+		try {
+			ChatTopic topic = Calls.await(service.getRoomView(room)).getTopic();
+			if(topic == null || topic.getText().isEmpty()) {
+				log.addInfo(room, Text.get("Info.NoTopic", "room", Html.channel(room)));
+			} else {
+				log.addInfo(room, Text.get("Info.Topic", "room", Html.channel(room),
+					"topic", topic.getText(), "member", Html.name(topic.getSetBy()),
+					"time", Html.format("yyyy-MM-dd HH:mm", topic.getTime())));
+			}
+		} catch(Calls.Failure e) {
+			log.addError(room, e.getMessage());
+		}
+	}
+
+	/** @return Whether the member is one of the user's own identities, not only the one used. */
+	private boolean isOwn(ChatMember member, ChatStatus status) {
+		if(status != null && member.equals(status.getViewIdentity()))
+			return true;
+		try {
+			for(ChatOwnIdentity own : Calls.await(service.getOwnIdentities())) {
+				if(own.getMember().equals(member))
+					return true;
+			}
+			return false;
+		} catch(Calls.Failure e) {
+			// Without the Web of Trust, only the identity used is known as one's own.
 			return false;
 		}
 	}
 
-	private void ignore(RoomName room, String target) {
+	private void ignore(RoomName room, String target, ChatStatus status) {
 		try {
 			List<ChatMember> candidates = new ArrayList<ChatMember>();
 			addCandidates(candidates, Calls.await(service.getRoomView(room)));
 			ChatMember member = match(room, target, candidates);
 			if(member != null)
-				ignore(room, member);
+				ignore(room, member, status);
 		} catch(Calls.Failure e) {
 			log.addError(room, e.getMessage());
 		}
@@ -239,37 +317,65 @@ final class Actions {
 		}
 	}
 
-	/** Ignores a member, and tells it in the log of the room, or the status window for null. */
-	private void ignore(RoomName room, ChatMember member) throws Calls.Failure {
-		ChatStatus status = Calls.await(service.getStatus());
-		if(member.equals(status.getViewIdentity())) {
+	/**
+	 * Ignores a member, unless it is one of the user's own identities, and tells it in the log
+	 * of the room, or the status window for null.
+	 *
+	 * @param status The status, or null if unknown.
+	 */
+	private void ignore(RoomName room, ChatMember member, ChatStatus status)
+			throws Calls.Failure {
+		if(isOwn(member, status)) {
 			log.addError(room, Text.get("Error.IgnoreSelf"));
 			return;
 		}
 		Calls.await(service.ignore(member.getID()));
-		log.addInfo(room, Text.get("Info.Ignored", "member", Html.name(member)));
+		// The page of the ignored members has no input line for /unignore.
+		log.addInfo(room, Text.get(room != null ? "Info.Ignored" : "Info.IgnoredFromList",
+			"member", Html.name(member)));
 	}
 
-	/** The form of the page of the ignored members: a member of any joined room, or an ID. */
-	private void ignoreFromList(String target) {
+	/**
+	 * @return The members whom the user may mean on the page of the ignored members: those
+	 *     present in the joined rooms, and the authors of their messages.
+	 */
+	List<ChatMember> candidates(ChatStatus status) {
+		List<ChatMember> candidates = new ArrayList<ChatMember>();
+		for(RoomName room : status.getJoinedRooms()) {
+			try {
+				addCandidates(candidates, Calls.await(service.getRoomView(room)));
+			} catch(Calls.Failure e) {
+				// Left meanwhile: its members are not candidates.
+			}
+		}
+		return candidates;
+	}
+
+	/**
+	 * The form of the page of the ignored members: a member of any joined room, or an ID. It
+	 * ignores at once only the member named exactly, by its name as shown or its whole ID. A
+	 * nickname or the start of an ID may name somebody else than the user thinks: the page then
+	 * shows the members which match, each with a button which gives its whole ID.
+	 */
+	private Reply ignoreFromList(String target) {
+		Reply back = Reply.seeOther(WebInterface.IGNORED_PATH);
 		target = target.trim();
 		if(target.isEmpty())
-			return;
+			return back;
 		try {
-			List<ChatMember> candidates = new ArrayList<ChatMember>();
-			for(RoomName room : Calls.await(service.getStatus()).getJoinedRooms()) {
-				try {
-					addCandidates(candidates, Calls.await(service.getRoomView(room)));
-				} catch(Calls.Failure e) {
-					// Left meanwhile: its members are not candidates.
-				}
+			ChatStatus status = Calls.await(service.getStatus());
+			List<ChatMember> found = MemberMatcher.find(target, candidates(status));
+			if(found.isEmpty()) {
+				log.addError(null, Text.get("Error.NoMember", "target", target));
+			} else if(found.size() == 1 && MemberMatcher.isExact(target, found.get(0))) {
+				ignore(null, found.get(0), status);
+			} else {
+				return Reply.seeOther(IgnoredPage.matchesLocation(target));
 			}
-			ChatMember member = match(null, target, candidates);
-			if(member != null)
-				ignore(null, member);
 		} catch(Calls.Failure e) {
 			log.addError(null, e.getMessage());
 		}
+		return back;
 	}
 
 	private void unignoreFromList(String id) {
@@ -287,12 +393,18 @@ final class Actions {
 	 * confirmation of the user, who was told what it implies: going back to the previous
 	 * identity during a switch cancels it, and needs none.
 	 */
-	private void use(String id, boolean confirmed) {
+	private void use(String id, boolean confirmed, boolean back) {
 		try {
 			ChatStatus status = Calls.await(service.getStatus());
 			ChatMember member = Calls.await(service.getMember(id));
 			if(member.equals(status.getViewIdentity())) {
 				log.addInfo(null, Text.get("Info.AlreadyInUse", "member", Html.name(member)));
+				return;
+			}
+			if(back && isSwitch(status, id)) {
+				// A page shown during a switch which ended since: going back would be a new
+				// switch, which needs its own confirmation.
+				log.addError(null, Text.get("Error.SwitchOver", "member", Html.name(member)));
 				return;
 			}
 			if(isSwitch(status, id) && !confirmed) {
@@ -373,6 +485,8 @@ final class Actions {
 				return Text.get("Error.MissingArgument", "command", name);
 			case TOO_MANY_ARGUMENTS:
 				return Text.get("Error.TooManyArguments", "command", name);
+			case NO_LEAVING_MESSAGE:
+				return Text.get("Error.NoLeavingMessage");
 			default:
 				return Text.get("Error.RoomName", "reason", command.getText());
 		}

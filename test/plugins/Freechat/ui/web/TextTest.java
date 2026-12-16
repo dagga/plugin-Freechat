@@ -8,6 +8,7 @@ import static org.junit.Assert.assertTrue;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.Arrays;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -73,5 +74,12 @@ public final class TextTest {
 			}
 		}
 		assertTrue(missing.toString(), missing.isEmpty());
+	}
+
+	@Test
+	public void testPartsAlternateTextAndParameters() {
+		assertEquals(Arrays.asList("", "member", " joined ", "room", ""),
+			Text.parts("Notice.Joined"));
+		assertEquals(Arrays.asList("No.Such.Key"), Text.parts("No.Such.Key"));
 	}
 }

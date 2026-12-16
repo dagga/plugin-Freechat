@@ -81,7 +81,6 @@ public final class WebInterface {
 		if(toadlets != null)
 			return;
 		String formPassword = pluginRespirator.getNode().getClientCore().getFormPassword();
-		service.addListener(log);
 		Actions actions = new Actions(service, log, formPassword);
 
 		PageToadlet rooms = new PageToadlet(PATH,
@@ -113,6 +112,7 @@ public final class WebInterface {
 		container.register(statics, null, STATIC_PATH, true, true);
 		container.register(events, null, EVENTS_PATH, true, true);
 		toadlets = new Toadlet[] { rooms, identity, ignored, room, statics, events };
+		service.addListener(log);
 	}
 
 	/** Removes the pages and the menu. Rooms stay joined: closing the interface parts nothing. */
