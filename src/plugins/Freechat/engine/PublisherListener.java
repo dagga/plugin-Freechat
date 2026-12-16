@@ -39,7 +39,13 @@ public interface PublisherListener {
 		IDENTITY_SWITCHED,
 		/** The user left the room before it was published, and nothing was published in the
 		 *  room since the node started (doc/protocol.md section 5). */
-		ROOM_LEFT
+		ROOM_LEFT,
+		/**
+		 * The publisher gave it up after an insert of its edition failed for a transient
+		 * reason or collided, because the user switched to another own identity: that insert
+		 * may have reached the network all the same, so the message may be published.
+		 */
+		PUBLICATION_UNCERTAIN
 	}
 
 	/** The message was queued, and will be published in the next edition of its room. */
@@ -49,9 +55,13 @@ public interface PublisherListener {
 	 * An edition which holds the message for the first time was inserted.
 	 *
 	 * @param number The number which the message got in the room (protocol, section 4.3).
-	 * @param timeMillis When the insert succeeded, in milliseconds since 1970-01-01 UTC.
+	 * @param messageTime The time of the message in that edition, in milliseconds since
+	 *     1970-01-01 UTC, rounded down to the minute: when the user sent it, or the time of the
+	 *     edition if it waited too long (protocol, section 5). Readers show it at this time.
+	 * @param insertTime When the insert succeeded, in milliseconds since 1970-01-01 UTC.
 	 */
-	void messagePublished(OutgoingMessage message, long number, long timeMillis);
+	void messagePublished(OutgoingMessage message, long number, long messageTime,
+		long insertTime);
 
 	/** The message is dropped: it will never be published. */
 	void messageFailed(OutgoingMessage message, FailureReason reason);

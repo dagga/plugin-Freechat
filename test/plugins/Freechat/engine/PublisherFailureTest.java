@@ -36,7 +36,7 @@ public final class PublisherFailureTest extends PublisherTestBase {
 		Insert first = inserter.last();
 		fail(first, Kind.TRANSIENT);
 		send(ROOM, "meanwhile");
-		executor.advance(Publisher.FIRST_RETRY_DELAY - 1);
+		executor.advance(shortestRetry(1) - 1);
 		assertEquals(2, insertCount());
 		executor.advance(1);
 		assertEquals(3, insertCount());
@@ -44,7 +44,7 @@ public final class PublisherFailureTest extends PublisherTestBase {
 		assertEquals(first.edition, second.edition);
 		assertArrayEquals(first.data, second.data);
 		fail(second, Kind.TRANSIENT);
-		executor.advance(2 * Publisher.FIRST_RETRY_DELAY - 1);
+		executor.advance(shortestRetry(2) - 1);
 		assertEquals(3, insertCount());
 		executor.advance(1);
 		assertEquals(4, insertCount());
@@ -59,9 +59,9 @@ public final class PublisherFailureTest extends PublisherTestBase {
 
 	@Test
 	public void retryDelayIsCapped() {
-		assertEquals(Publisher.FIRST_RETRY_DELAY, Publisher.retryDelay(1));
-		assertEquals(4 * Publisher.FIRST_RETRY_DELAY, Publisher.retryDelay(3));
-		assertEquals(Publisher.MAX_RETRY_DELAY, Publisher.retryDelay(100));
+		assertEquals(Publisher.FIRST_RETRY_DELAY, Publisher.baseRetryDelay(1));
+		assertEquals(4 * Publisher.FIRST_RETRY_DELAY, Publisher.baseRetryDelay(3));
+		assertEquals(Publisher.MAX_RETRY_DELAY, Publisher.baseRetryDelay(100));
 	}
 
 	@Test
@@ -72,7 +72,7 @@ public final class PublisherFailureTest extends PublisherTestBase {
 		fail(inserter.last(), Kind.FATAL);
 		assertTrue(events.contains("failed hello INSERT_FAILED"));
 		send(ROOM, "next");
-		executor.advance(Publisher.FIRST_RETRY_DELAY - 1);
+		executor.advance(shortestRetry(1) - 1);
 		assertEquals(2, insertCount());
 		executor.advance(1);
 		assertEquals(3, insertCount());
@@ -101,7 +101,8 @@ public final class PublisherFailureTest extends PublisherTestBase {
 		fail(collided, Kind.COLLISION);
 		Lookup lookUp = lookup.last();
 		assertEquals(ALICE.getRequestURI(), lookUp.requestURI);
-		assertEquals(2, lookUp.fromEdition);
+		// From the edition which collided: its highest message number counts too.
+		assertEquals(1, lookUp.fromEdition);
 		lookUp.callback.onFound(3);
 		executor.runReady();
 		Fetch fetch = fetcher.last();
@@ -159,7 +160,7 @@ public final class PublisherFailureTest extends PublisherTestBase {
 		store.joinRoom(ROOM.toString());
 		start(ALICE);
 		lookup.last().callback.onFailed(new TransportFailure(Kind.TRANSIENT, "test"));
-		executor.advance(Publisher.FIRST_RETRY_DELAY - 1);
+		executor.advance(shortestRetry(1) - 1);
 		assertEquals(1, lookup.lookups.size());
 		executor.advance(1);
 		assertEquals(2, lookup.lookups.size());

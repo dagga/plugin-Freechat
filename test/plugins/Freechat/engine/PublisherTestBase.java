@@ -5,6 +5,7 @@ package plugins.Freechat.engine;
 
 import static org.junit.Assert.assertEquals;
 
+import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -66,12 +67,17 @@ public abstract class PublisherTestBase {
 	final Map<RoomName, List<String>> present = new HashMap<RoomName, List<String>>();
 	/** What the listener received, as text. */
 	final List<String> events = new ArrayList<String>();
+	/** The message times of {@link PublisherListener#messagePublished}, in order. */
+	final List<Long> publishedTimes = new ArrayList<Long>();
 	StateStore store;
+	/** The directory of the store. */
+	File storeDirectory;
 	Publisher publisher;
 
 	@Before
 	public void setUpPublisher() throws IOException {
-		store = new StateStore(folder.newFolder("freechat"));
+		storeDirectory = folder.newFolder("freechat");
+		store = new StateStore(storeDirectory);
 		SeenSource seen = new SeenSource() {
 			@Override public List<String> getPresentMembers(RoomName room) {
 				List<String> ids = present.get(room);
@@ -84,8 +90,9 @@ public abstract class PublisherTestBase {
 			}
 
 			@Override public void messagePublished(OutgoingMessage message, long number,
-					long timeMillis) {
+					long messageTime, long insertTime) {
 				events.add("published " + message.getText() + " #" + number);
+				publishedTimes.add(messageTime);
 			}
 
 			@Override public void messageFailed(OutgoingMessage message, FailureReason reason) {
@@ -102,7 +109,14 @@ public abstract class PublisherTestBase {
 
 	@After
 	public void closeStore() throws IOException {
+		setStoreWritable(true);
 		store.close();
+	}
+
+	/** Makes every write of the store fail, or succeed again. */
+	void setStoreWritable(boolean writable) {
+		if(!storeDirectory.setWritable(writable))
+			throw new AssertionError("Cannot change the permissions of " + storeDirectory);
 	}
 
 	/** An own identity with real keys, whose ID is the Base64 of its routing key as in WoT. */
@@ -211,6 +225,13 @@ public abstract class PublisherTestBase {
 
 	int insertCount() {
 		return inserter.inserts.size();
+	}
+
+	/** The delay of a retry after so many failures, with the shortest jitter: the delay which
+	 *  {@link ControlledRandom} gives with a fraction of 0. */
+	static long shortestRetry(int failures) {
+		long base = Publisher.baseRetryDelay(failures);
+		return base - base / 5;
 	}
 
 	/** The texts of the messages of the edition, with their numbers: "0:hello". */

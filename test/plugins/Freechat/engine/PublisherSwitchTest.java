@@ -91,7 +91,8 @@ public final class PublisherSwitchTest extends PublisherTestBase {
 		Insert inFlight = inserter.last();
 		switchTo(BOB);
 		fail(inFlight, Kind.TRANSIENT);
-		assertTrue(events.contains("failed hello IDENTITY_SWITCHED"));
+		// The failed insert may have reached the network.
+		assertTrue(events.contains("failed hello PUBLICATION_UNCERTAIN"));
 		executor.advance(20 * MINUTE);
 		assertEquals(2, insertCount());
 	}
