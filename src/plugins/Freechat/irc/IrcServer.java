@@ -9,10 +9,15 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 
 import freenet.support.Logger;
@@ -31,9 +36,11 @@ import plugins.Freechat.protocol.RoomName;
  * {@link ChatService}.
  *
  * It listens on the loopback address unless told otherwise, and may require a password. What
- * a client may cost is bounded: the connections, the length of a line, and the events waiting
- * for a client, beyond which a slow client is dropped rather than slowing the service down.
- * See {@link IrcSession} for the commands and how the rooms appear.
+ * a client may cost is bounded: the connections, the length of a line, the time to register,
+ * the events waiting for a client, beyond which a slow client is dropped rather than slowing
+ * the service down, and the time a write to a client may take. See {@link IrcSession} for the
+ * commands and how the rooms appear, and for what it does against web pages which send IRC
+ * lines to the port.
  *
  * {@link #start()} opens the port; {@link #stop()} closes it, closes every connection and
  * ends every thread, within about {@link Limits#stopWaitMillis}. The user stays in the rooms
@@ -53,8 +60,21 @@ public final class IrcServer {
 		int maxConnections = 8;
 		/** The most jobs waiting for a client's worker: events, commands, results. */
 		int maxQueuedJobs = 4000;
-		/** How long a client may say nothing before it is pinged, then dropped. */
+		/**
+		 * How long a registered client may send no line before it is pinged; it is dropped
+		 * after twice as long.
+		 */
 		int pingIntervalMillis = 90 * 1000;
+		/** How long after its connection a client must be registered, whatever it sends. */
+		int registrationTimeoutMillis = 30 * 1000;
+		/** The most lines a client may send before it is registered. */
+		int maxLinesBeforeRegistration = 20;
+		/** How long one write to a client may block before the client is dropped. */
+		int writeTimeoutMillis = 30 * 1000;
+		/** How often the timeouts are checked. */
+		int tickMillis = 1000;
+		/** How long every password check waits after a wrong password, for all clients. */
+		int passwordFailureDelayMillis = 1000;
 		/** The send buffer of the sockets, or 0 for the system's. */
 		int sendBufferSize = 0;
 		/** The most messages shown again when a client opens a channel. */
@@ -66,12 +86,17 @@ public final class IrcServer {
 	private final ChatService service;
 	private final InetAddress bindAddress;
 	private final int port;
-	private final String password;
+	/** The SHA-256 digest of the password, or null for none. */
+	private final byte[] passwordDigest;
 	private final Limits limits;
 	private final List<IrcConnection> connections = new CopyOnWriteArrayList<IrcConnection>();
 	private final ChatListener listener = new Dispatcher();
 	private ServerSocket serverSocket;
 	private Thread acceptor;
+	/** Checks the timeouts of the connections, see {@link Limits#tickMillis}. */
+	private ScheduledThreadPoolExecutor timer;
+	/** When the last wrong password was given, in System.nanoTime(), or 0. */
+	private long lastPasswordFailure = 0;
 	private volatile boolean stopped = false;
 	/** Set once the service said it stops: the clients are told so and closed. */
 	private volatile boolean serviceStopped = false;
@@ -106,7 +131,7 @@ public final class IrcServer {
 		this.service = service;
 		this.bindAddress = bindAddress;
 		this.port = port;
-		this.password = password != null && !password.isEmpty() ? password : null;
+		this.passwordDigest = password != null && !password.isEmpty() ? digest(password) : null;
 		this.limits = limits;
 	}
 
@@ -122,7 +147,7 @@ public final class IrcServer {
 		if(!bindAddress.isLoopbackAddress()) {
 			Logger.warning(this, "The IRC server listens on " + bindAddress
 				+ ", which is not a loopback address"
-				+ (password == null ? ", without a password" : ""));
+				+ (passwordDigest == null ? ", without a password" : ""));
 		}
 		ServerSocket socket = new ServerSocket();
 		try {
@@ -134,6 +159,21 @@ public final class IrcServer {
 		}
 		serverSocket = socket;
 		service.addListener(listener);
+		timer = new ScheduledThreadPoolExecutor(1, new ThreadFactory() {
+			@Override public Thread newThread(Runnable runnable) {
+				Thread thread = new Thread(runnable, "Freechat IRC timer");
+				thread.setDaemon(true);
+				return thread;
+			}
+		});
+		timer.setRemoveOnCancelPolicy(true);
+		timer.scheduleWithFixedDelay(new Runnable() {
+			@Override public void run() {
+				long now = System.nanoTime();
+				for(IrcConnection connection : connections)
+					connection.tick(now);
+			}
+		}, limits.tickMillis, limits.tickMillis, TimeUnit.MILLISECONDS);
 		acceptor = new Thread(new Runnable() {
 			@Override public void run() {
 				accept();
@@ -152,13 +192,17 @@ public final class IrcServer {
 	public void stop() {
 		ServerSocket socket;
 		Thread acceptThread;
+		ScheduledThreadPoolExecutor timerThread;
 		synchronized(this) {
 			if(stopped)
 				return;
 			stopped = true;
 			socket = serverSocket;
 			acceptThread = acceptor;
+			timerThread = timer;
 		}
+		if(timerThread != null)
+			timerThread.shutdownNow();
 		service.removeListener(listener);
 		if(socket != null) {
 			try {
@@ -175,6 +219,8 @@ public final class IrcServer {
 		try {
 			if(acceptThread != null)
 				TimeUnit.NANOSECONDS.timedJoin(acceptThread, deadline - System.nanoTime());
+			if(timerThread != null)
+				timerThread.awaitTermination(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
 			for(IrcConnection connection : open)
 				connection.join(deadline);
 		} catch(InterruptedException e) {
@@ -199,8 +245,58 @@ public final class IrcServer {
 		return service;
 	}
 
-	String getPassword() {
-		return password;
+	/** @return The address listened on, or null before start(). */
+	synchronized InetAddress getAddress() {
+		return serverSocket != null ? serverSocket.getInetAddress() : null;
+	}
+
+	boolean hasPassword() {
+		return passwordDigest != null;
+	}
+
+	/**
+	 * Compares the digests of the passwords, so that the time it takes tells nothing of the
+	 * password or of its length.
+	 */
+	boolean checkPassword(String given) {
+		return given != null && MessageDigest.isEqual(digest(given), passwordDigest);
+	}
+
+	/** @return How long a password check must still wait after a wrong password, in ms. */
+	synchronized long passwordDelayMillis() {
+		if(lastPasswordFailure == 0)
+			return 0;
+		long waited = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - lastPasswordFailure);
+		return Math.max(0, limits.passwordFailureDelayMillis - waited);
+	}
+
+	/** A client gave a wrong password: every check waits for a while. */
+	synchronized void passwordFailed() {
+		lastPasswordFailure = System.nanoTime();
+		Logger.warning(this, "A client of the IRC server gave a wrong password");
+	}
+
+	private static byte[] digest(String password) {
+		try {
+			return MessageDigest.getInstance("SHA-256")
+				.digest(password.getBytes(StandardCharsets.UTF_8));
+		} catch(NoSuchAlgorithmException e) {
+			throw new Error("Every Java has SHA-256", e);
+		}
+	}
+
+	/** Runs a job after a delay, or never if the server is stopped. */
+	void schedule(Runnable job, long delayMillis) {
+		ScheduledThreadPoolExecutor timerThread;
+		synchronized(this) {
+			timerThread = timer;
+		}
+		try {
+			if(timerThread != null)
+				timerThread.schedule(job, delayMillis, TimeUnit.MILLISECONDS);
+		} catch(RejectedExecutionException e) {
+			// Stopped.
+		}
 	}
 
 	Limits getLimits() {

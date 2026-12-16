@@ -3,8 +3,6 @@
  * http://www.gnu.org/ for further details of the GPL. */
 package plugins.Freechat.irc;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
@@ -22,6 +20,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 
+import freenet.support.Logger;
 import plugins.Freechat.Version;
 import plugins.Freechat.chat.ChatException;
 import plugins.Freechat.chat.ChatListener;
@@ -78,6 +77,13 @@ import plugins.Freechat.protocol.TextRules;
  * events of a room whose view is coming are kept, then applied after the view if it does not
  * include them. The other events of a room the client is not in are ignored: the view, asked
  * for later, includes them.
+ *
+ * <h3>Web pages</h3>
+ * Any web page which the user's browser shows can send a request to the port: its body could
+ * hold IRC lines which write as the user. Before registration, a client whose first line is an
+ * HTTP request, or which sends a header line ({@code Name: value}), is dropped at once, and
+ * then it may send only {@link IrcServer.Limits#maxLinesBeforeRegistration} lines. A browser
+ * always sends the request line and its headers before the body.
  */
 final class IrcSession {
 
@@ -129,6 +135,13 @@ final class IrcSession {
 		"- Long observation: comparing restarts with the moments one",
 		"  identity disappears and another appears can link them over",
 		"  weeks. Only two different nodes prevent it."};
+
+	/**
+	 * The methods of HTTP: a first line which starts with one comes from a web browser or a web
+	 * page, never from an IRC client.
+	 */
+	private static final Set<String> HTTP_METHODS = new TreeSet<String>(java.util.Arrays.asList(
+		"GET", "POST", "PUT", "HEAD", "OPTIONS", "DELETE", "PATCH", "CONNECT", "TRACE"));
 
 	static final String NO_IDENTITY = "No identity is active: choose one on the Freechat page of"
 		+ " the node's web interface. Until then you cannot join rooms or write.";
@@ -186,10 +199,14 @@ final class IrcSession {
 
 	private final IrcConnection connection;
 	private final ChatService service;
-	private final String password;
+	private final IrcServer server;
 	private final IrcServer.Limits limits;
 
 	private boolean registered = false;
+	/** The lines the client sent before it registered. */
+	private int linesBeforeRegistration = 0;
+	/** Whether the password check waits, after another client gave a wrong password. */
+	private boolean passwordCheckWaits = false;
 	private String pass;
 	private String nick;
 	private String user;
@@ -219,11 +236,10 @@ final class IrcSession {
 	 */
 	private final Set<Long> ownMessages = new LinkedHashSet<Long>();
 
-	IrcSession(IrcConnection connection, ChatService service, String password,
-			IrcServer.Limits limits) {
+	IrcSession(IrcConnection connection, IrcServer server, IrcServer.Limits limits) {
 		this.connection = connection;
-		this.service = service;
-		this.password = password;
+		this.server = server;
+		this.service = server.getService();
 		this.limits = limits;
 	}
 
@@ -309,6 +325,8 @@ final class IrcSession {
 	/** Handles a line of the client. */
 	void handle(IrcLine line) {
 		String command = line.getCommand();
+		if(!registered && !acceptBeforeRegistration(command))
+			return;
 		if(command.equals("CAP"))
 			cap(line);
 		else if(command.equals("PASS"))
@@ -330,6 +348,27 @@ final class IrcSession {
 			numeric("451", "You have not registered");
 		else
 			handleRegistered(line);
+	}
+
+	/**
+	 * Refuses what is not an IRC client before it registers, see the class comment.
+	 *
+	 * @return False if the connection was closed: nothing more is read from it.
+	 */
+	private boolean acceptBeforeRegistration(String command) {
+		linesBeforeRegistration++;
+		if((linesBeforeRegistration == 1 && HTTP_METHODS.contains(command))
+				|| command.endsWith(":")) {
+			Logger.warning(this, "Refused a client of the IRC server which speaks HTTP, maybe a"
+				+ " web page: " + (command.length() > 20 ? command.substring(0, 20) : command));
+			connection.closeNow(null);
+			return false;
+		}
+		if(linesBeforeRegistration > limits.maxLinesBeforeRegistration) {
+			connection.close("Too many lines before registration");
+			return false;
+		}
+		return true;
 	}
 
 	private void handleRegistered(IrcLine line) {
@@ -465,15 +504,27 @@ final class IrcSession {
 	}
 
 	private void tryRegister() {
-		if(registered || nick == null || user == null || capNegotiating)
+		if(registered || nick == null || user == null || capNegotiating || passwordCheckWaits)
 			return;
-		// Compared in constant time, so that the time of the answer tells nothing of it.
-		if(password != null && (pass == null || !MessageDigest.isEqual(
-				pass.getBytes(StandardCharsets.UTF_8),
-				password.getBytes(StandardCharsets.UTF_8)))) {
-			numeric("464", "Password incorrect");
-			connection.close("Bad password");
-			return;
+		if(server.hasPassword()) {
+			// After a wrong password, every check waits: guessing takes a second per try.
+			long wait = server.passwordDelayMillis();
+			if(wait > 0) {
+				passwordCheckWaits = true;
+				connection.postLater(new Runnable() {
+					@Override public void run() {
+						passwordCheckWaits = false;
+						tryRegister();
+					}
+				}, wait);
+				return;
+			}
+			if(!server.checkPassword(pass)) {
+				server.passwordFailed();
+				numeric("464", "Password incorrect");
+				connection.close("Bad password");
+				return;
+			}
 		}
 		nicks = new NickRegistry(nick);
 		registered = true;

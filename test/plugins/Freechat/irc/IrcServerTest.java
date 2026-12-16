@@ -10,11 +10,15 @@ import static org.junit.Assert.fail;
 
 import java.io.IOException;
 import java.net.InetAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.After;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.Timeout;
 
 import plugins.Freechat.chat.ChatListener;
 import plugins.Freechat.chat.ChatMessage;
@@ -32,7 +36,10 @@ public final class IrcServerTest {
 	static final String EVIL = "EVL1bTbdCKsfTxzV5uXH9gNEXQbJTkT9gBhJRF1jq3oA";
 	static final RoomName LOBBY = RoomName.parse("lobby");
 
-	final FakeChatService service = new FakeChatService();
+	/** No test may hang the build, whatever goes wrong. */
+	@Rule public final Timeout timeout = new Timeout(60, TimeUnit.SECONDS);
+
+	final SlowViews service = new SlowViews();
 	private IrcServer server;
 	private final List<TestIrcClient> clients = new ArrayList<TestIrcClient>();
 
@@ -80,6 +87,15 @@ public final class IrcServerTest {
 				fail("Not called: " + call + "; calls: " + service.calls);
 			Thread.yield();
 		}
+	}
+
+	private static int count(List<String> lines, String text) {
+		int n = 0;
+		for(String line : lines) {
+			if(line.contains(text))
+				n++;
+		}
+		return n;
 	}
 
 	private static boolean anyContains(List<String> lines, String text) {
@@ -446,7 +462,9 @@ public final class IrcServerTest {
 	}
 
 	@Test public void requiresThePassword() throws IOException {
-		start("secret", new IrcServer.Limits(), true);
+		IrcServer.Limits limits = new IrcServer.Limits();
+		limits.passwordFailureDelayMillis = 300;
+		start("secret", limits, true);
 		TestIrcClient wrong = connect();
 		wrong.send("PASS wrong");
 		wrong.send("NICK alice");
@@ -457,11 +475,94 @@ public final class IrcServerTest {
 		none.send("NICK alice");
 		none.send("USER guest 0 * :x");
 		none.expect(" 464 alice :Password incorrect");
+		// Every check waits after a wrong password, the right one too.
+		long begin = System.nanoTime();
 		TestIrcClient right = connect();
 		right.send("PASS secret");
 		right.send("NICK alice");
 		right.send("USER guest 0 * :x");
 		right.expect(" 001 alice ");
+		assertTrue(System.nanoTime() - begin >= TimeUnit.MILLISECONDS.toNanos(250));
+	}
+
+	@Test public void acceptsTheRightPasswordAtOnce() throws IOException {
+		start("secret", new IrcServer.Limits(), true);
+		long begin = System.nanoTime();
+		TestIrcClient right = connect();
+		right.send("PASS secret");
+		right.register("alice");
+		assertTrue(System.nanoTime() - begin < TimeUnit.MILLISECONDS.toNanos(900));
+	}
+
+	/** A web page sends the request line and headers first: the body never counts. */
+	private void assertRefused(String request) throws IOException {
+		start();
+		TestIrcClient browser = connect();
+		browser.sendRaw(request.getBytes(StandardCharsets.UTF_8));
+		browser.expectClosed();
+		assertFalse(anyContains(browser.received, " 001 "));
+		// The service got nothing: the server closed before reading the body.
+		TestIrcClient client = connect();
+		client.register("alice");
+		client.sync();
+		assertFalse(service.calls.toString(), service.calls.contains("join(attacker)"));
+	}
+
+	@Test public void refusesAnHttpPost() throws IOException {
+		String body = "NICK x\r\nUSER x 0 * :x\r\nJOIN #attacker\r\n";
+		assertRefused("POST / HTTP/1.1\r\nHost: 127.0.0.1:6667\r\n"
+			+ "Origin: https://evil.example\r\nContent-Type: text/plain\r\n"
+			+ "Content-Length: " + body.length() + "\r\n\r\n" + body);
+	}
+
+	@Test public void refusesAFormSentAsText() throws IOException {
+		// <form enctype="text/plain"> with a field "NICK x" whose value is the rest.
+		String body = "NICK x=\r\nUSER x 0 * :x\r\nJOIN #attacker\r\n\r\n";
+		assertRefused("POST /irc HTTP/1.1\r\nHost: localhost:6667\r\n"
+			+ "Content-Type: text/plain\r\nContent-Length: " + body.length() + "\r\n"
+			+ "Origin: null\r\n\r\n" + body);
+	}
+
+	@Test public void refusesAWebSocket() throws IOException {
+		assertRefused("GET /chat HTTP/1.1\r\nHost: 127.0.0.1:6667\r\nUpgrade: websocket\r\n"
+			+ "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+			+ "Sec-WebSocket-Version: 13\r\nOrigin: https://evil.example\r\n\r\n"
+			+ "JOIN #attacker\r\n");
+	}
+
+	@Test public void refusesAHeaderLine() throws IOException {
+		assertRefused("NICK x\r\nHost: 127.0.0.1\r\nUSER x 0 * :x\r\nJOIN #attacker\r\n");
+	}
+
+	@Test public void limitsTheLinesBeforeRegistration() throws IOException {
+		IrcServer.Limits limits = new IrcServer.Limits();
+		limits.maxLinesBeforeRegistration = 5;
+		start(null, limits, true);
+		TestIrcClient client = connect();
+		for(int i = 0; i < 6; i++)
+			client.send("PING :p" + i);
+		List<String> lines = client.readUntil("ERROR :Closing link: Too many lines");
+		assertEquals(5, count(lines, " PONG "));
+		client.expectClosed();
+	}
+
+	@Test public void dropsAnUnregisteredClientEvenIfItTalks() throws Exception {
+		IrcServer.Limits limits = new IrcServer.Limits();
+		limits.registrationTimeoutMillis = 500;
+		limits.maxLinesBeforeRegistration = 1000;
+		limits.tickMillis = 50;
+		start(null, limits, true);
+		TestIrcClient client = connect();
+		for(int i = 0; ; i++) {
+			assertTrue("Never dropped", i < 1000);
+			client.send("PING :p" + i);
+			String line = client.readLine();
+			if(line.contains("ERROR :Closing link: Registration timeout"))
+				break;
+			assertTrue(line, line.endsWith(" p" + i));
+			Thread.sleep(20);
+		}
+		client.expectClosed();
 	}
 
 	@Test public void limitsTheConnections() throws IOException {
@@ -477,7 +578,9 @@ public final class IrcServerTest {
 
 	@Test public void pingsAnIdleClientThenDropsIt() throws IOException {
 		IrcServer.Limits limits = new IrcServer.Limits();
-		limits.pingIntervalMillis = 200;
+		limits.pingIntervalMillis = 500;
+		limits.registrationTimeoutMillis = 1000;
+		limits.tickMillis = 50;
 		start(null, limits, true);
 		TestIrcClient client = connect();
 		client.register("alice");
@@ -488,6 +591,37 @@ public final class IrcServerTest {
 		client.expectClosed();
 		TestIrcClient silent = connect();
 		silent.expect("ERROR :Closing link: Registration timeout");
+	}
+
+	/** Only complete lines count: a client which sends a byte at times is dropped too. */
+	@Test public void dropsAClientWhichNeverEndsALine() throws Exception {
+		IrcServer.Limits limits = new IrcServer.Limits();
+		limits.pingIntervalMillis = 500;
+		limits.tickMillis = 50;
+		start(null, limits, true);
+		final TestIrcClient client = connect();
+		client.register("alice");
+		Thread trickle = new Thread(new Runnable() {
+			@Override public void run() {
+				try {
+					for(int i = 0; i < 200; i++) {
+						client.sendRaw(new byte[] {'a'});
+						Thread.sleep(50);
+					}
+				} catch(IOException e) {
+					// Closed by the server.
+				} catch(InterruptedException e) {
+					// Done.
+				}
+			}
+		});
+		trickle.setDaemon(true);
+		trickle.start();
+		try {
+			client.expect("ERROR :Closing link: Ping timeout");
+		} finally {
+			trickle.interrupt();
+		}
 	}
 
 	@Test public void closesTheClientsWhenTheServiceStops() throws IOException {
@@ -567,9 +701,9 @@ public final class IrcServerTest {
 		server = new IrcServer(service, 0, null);
 		server.start();
 		assertTrue(server.getPort() > 0);
+		assertTrue(server.getAddress().isLoopbackAddress());
 		TestIrcClient client = connect();
 		client.register("alice");
-		assertTrue(InetAddress.getLoopbackAddress().isLoopbackAddress());
 	}
 
 	@Test(expected = IllegalStateException.class)

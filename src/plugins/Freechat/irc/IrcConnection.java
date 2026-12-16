@@ -7,7 +7,6 @@ import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.Socket;
-import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
@@ -25,6 +24,14 @@ import freenet.support.Logger;
  * The queue is bounded. The events are queued by the thread of the service, which must never
  * wait: when the queue is full, because the client does not read what it is sent and the
  * worker is stuck writing to it, the client is dropped instead.
+ *
+ * The server's timer calls {@link #tick} to check the timeouts, whatever the client sends:
+ * - a client must be registered within {@link IrcServer.Limits#registrationTimeoutMillis} of
+ *   its connection, even if it keeps sending;
+ * - a registered client which sent no complete line for one ping interval is pinged, and
+ *   dropped after a second one;
+ * - a client is dropped when one write to it blocks for longer than
+ *   {@link IrcServer.Limits#writeTimeoutMillis}.
  */
 final class IrcConnection {
 
@@ -43,8 +50,17 @@ final class IrcConnection {
 	/** Set by the worker once the client is registered: before, events are not queued. */
 	private volatile boolean registered = false;
 
-	/** Whether nothing came from the client for one ping interval: read by the worker only. */
-	private boolean idle = false;
+	/** When the client connected, in System.nanoTime(). */
+	private final long connectedAt = System.nanoTime();
+
+	/** When the last complete line came, in System.nanoTime(), set by the reader. */
+	private volatile long lastLineAt = connectedAt;
+
+	/** Whether the client was pinged since its last line: on the worker only. */
+	private boolean pinged = false;
+
+	/** When the write running now started, in System.nanoTime(), or 0 if none runs. */
+	private volatile long writeStartedAt = 0;
 
 	IrcConnection(IrcServer server, Socket socket, int number) throws IOException {
 		this.server = server;
@@ -54,9 +70,8 @@ final class IrcConnection {
 		if(limits.sendBufferSize > 0)
 			socket.setSendBufferSize(limits.sendBufferSize);
 		socket.setTcpNoDelay(true);
-		socket.setSoTimeout(limits.pingIntervalMillis);
 		this.out = new BufferedOutputStream(socket.getOutputStream(), 16384);
-		this.session = new IrcSession(this, server.getService(), server.getPassword(), limits);
+		this.session = new IrcSession(this, server, limits);
 		this.reader = new Thread(new Runnable() {
 			@Override public void run() {
 				read();
@@ -101,6 +116,52 @@ final class IrcConnection {
 			closeNow("Too slow: more than " + limits.maxQueuedJobs + " events waiting");
 	}
 
+	/** Queues a job for the worker after a delay. */
+	void postLater(final Runnable job, long delayMillis) {
+		server.schedule(new Runnable() {
+			@Override public void run() {
+				post(job);
+			}
+		}, delayMillis);
+	}
+
+	// The timeouts
+
+	/** Checks the timeouts, on the server's timer: see the class comment. */
+	void tick(final long now) {
+		if(closed)
+			return;
+		long write = writeStartedAt;
+		if(write != 0 && now - write > TimeUnit.MILLISECONDS.toNanos(limits.writeTimeoutMillis)) {
+			// The worker is stuck: only closing the socket wakes it up.
+			closeNow("A write blocked for " + limits.writeTimeoutMillis + " ms");
+			return;
+		}
+		post(new Runnable() {
+			@Override public void run() {
+				checkTimeouts(now);
+			}
+		});
+	}
+
+	/** On the worker. */
+	private void checkTimeouts(long now) {
+		if(!session.isRegistered()) {
+			if(now - connectedAt
+					> TimeUnit.MILLISECONDS.toNanos(limits.registrationTimeoutMillis))
+				close("Registration timeout");
+			return;
+		}
+		long silence = now - lastLineAt;
+		long interval = TimeUnit.MILLISECONDS.toNanos(limits.pingIntervalMillis);
+		if(silence > 2 * interval)
+			close("Ping timeout");
+		else if(silence > interval && !pinged) {
+			pinged = true;
+			session.ping();
+		}
+	}
+
 	// The reader
 
 	private void read() {
@@ -118,9 +179,10 @@ final class IrcConnection {
 					post(closeJob("Connection closed"));
 					return;
 				}
+				lastLineAt = System.nanoTime();
 				post(new Runnable() {
 					@Override public void run() {
-						idle = false;
+						pinged = false;
 						IrcLine parsed = IrcLine.parse(line);
 						if(parsed != null)
 							session.handle(parsed);
@@ -132,31 +194,11 @@ final class IrcConnection {
 						session.lineTooLong();
 					}
 				});
-			} catch(SocketTimeoutException e) {
-				post(new Runnable() {
-					@Override public void run() {
-						onIdle();
-					}
-				});
 			} catch(IOException e) {
 				closeNow(null);
 				return;
 			}
 		}
-	}
-
-	/** Nothing came from the client for one ping interval: on the worker. */
-	private void onIdle() {
-		if(!session.isRegistered()) {
-			close("Registration timeout");
-			return;
-		}
-		if(idle) {
-			close("Ping timeout");
-			return;
-		}
-		idle = true;
-		session.ping();
 	}
 
 	private Runnable closeJob(final String reason) {
@@ -196,21 +238,27 @@ final class IrcConnection {
 	void send(String line) {
 		if(closed)
 			return;
+		writeStartedAt = System.nanoTime();
 		try {
 			out.write(IrcLine.removeLineBreaks(line).getBytes(StandardCharsets.UTF_8));
 			out.write(CRLF);
 		} catch(IOException e) {
 			closeNow(null);
+		} finally {
+			writeStartedAt = 0;
 		}
 	}
 
 	private void flush() {
 		if(closed)
 			return;
+		writeStartedAt = System.nanoTime();
 		try {
 			out.flush();
 		} catch(IOException e) {
 			closeNow(null);
+		} finally {
+			writeStartedAt = 0;
 		}
 	}
 
@@ -228,7 +276,8 @@ final class IrcConnection {
 
 	/**
 	 * Closes the connection from any thread, at once and without waiting: the socket, which
-	 * wakes up the reader and a worker stuck writing, and the worker's wait for a job.
+	 * wakes up the reader and a worker stuck writing, and the worker's wait for a job. The jobs
+	 * still queued never run, the lines the client sent after included.
 	 *
 	 * @param reason Logged if not null.
 	 */
