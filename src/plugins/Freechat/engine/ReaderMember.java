@@ -45,6 +45,10 @@ final class ReaderMember {
 	 *  {@link RoomReader#MAX_MISSING}: the highest ones. */
 	final TreeSet<Long> missing = new TreeSet<Long>();
 
+	/** The highest message number which the store holds for the member, or -1: see
+	 *  {@link plugins.Freechat.store.StateStore#recordHighestMessageRead}. */
+	long recordedNumber = -1;
+
 	/** The Seen entries of the latest current edition, acted on once the node has caught up
 	 *  with the member, or null. */
 	List<String> pendingSeen;

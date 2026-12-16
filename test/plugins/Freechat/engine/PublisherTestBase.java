@@ -73,18 +73,20 @@ public abstract class PublisherTestBase {
 	/** The directory of the store. */
 	File storeDirectory;
 	Publisher publisher;
+	private SeenSource seen;
+	private PublisherListener listener;
 
 	@Before
 	public void setUpPublisher() throws IOException {
 		storeDirectory = folder.newFolder("freechat");
 		store = new StateStore(storeDirectory);
-		SeenSource seen = new SeenSource() {
+		seen = new SeenSource() {
 			@Override public List<String> getPresentMembers(RoomName room) {
 				List<String> ids = present.get(room);
 				return ids == null ? Collections.<String>emptyList() : ids;
 			}
 		};
-		PublisherListener listener = new PublisherListener() {
+		listener = new PublisherListener() {
 			@Override public void messageQueued(OutgoingMessage message) {
 				events.add("queued " + message.getText());
 			}
@@ -105,6 +107,19 @@ public abstract class PublisherTestBase {
 		};
 		publisher = new Publisher(executor, store, inserter, lookup, fetcher, seen, listener,
 			random);
+	}
+
+	/**
+	 * Restarts as the node would: terminates the publisher, closes the store, then opens the
+	 * store again from its directory and starts a new publisher with the identity.
+	 */
+	void restart(OwnIdentity identity) throws IOException {
+		terminate();
+		store.close();
+		store = new StateStore(storeDirectory);
+		publisher = new Publisher(executor, store, inserter, lookup, fetcher, seen, listener,
+			random);
+		start(identity);
 	}
 
 	@After
