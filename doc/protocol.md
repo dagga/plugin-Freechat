@@ -139,9 +139,11 @@ Only the active own identity publishes (section 7.2).
 **Present members.** A member is present from the first edition with `Presence=here` that the node receives, until:
 
 - an edition with `Presence=leaving`;
-- or **25 min** (*initial*) without any edition: about 2 missed presence editions.
+- or **25 min** (*initial*) without any edition: about 2 missed presence editions. They count from the `Time` of its last edition, or from its reception if that is earlier.
 
 **Old editions.** An edition whose `Time` is more than 25 min before its reception is old: for example the latest edition of a member who left long ago, which the first request of section 6.1 finds, or the editions which the node catches up with after it was off. An old edition does not make its author present, and its `Seen` entries are ignored. In the same way, a message whose `Time` is more than 25 min before its reception is not shown, but its number counts as shown (4.3): it is a message repeated by an edition which the node reads for the first time. An old edition still counts for the topic and for the members known in the room (6.1).
+
+**Clocks.** The clocks of the nodes must therefore agree within about 20 min. A member whose clock is late by 25 min or more is never present, and none of its messages are shown. A clock which is early does no harm, since a `Time` in the future is treated as the time of reception. In the same way, every reader ignores an edition inserted more than 25 min after its `Time`, and a message inserted more than 25 min after its own `Time`: section 5 says what the author's node does with a message which waited that long.
 
 **Requests.** For each member present, the node requests the next edition itself. It does not rely on fred's background polling of the USK (30 min, doubled after each empty round).
 
@@ -150,6 +152,16 @@ Only the active own identity publishes (section 7.2).
 - All the requests use `RealTimeFlag=true`.
 
 A request for an edition that does not exist yet fails at once. It leaves ULPR entries on its path, and these offer the edition as soon as it is inserted. Requesting again within about 14 min keeps them alive.
+
+**Catching up.** When a request finds an edition, the node requests the next one at once: it reads the editions it missed one after the other, and the ULPR entries for the next one are set without delay. When the editions it catches up with are old, it looks up the latest one instead (6.1, "First request"), and so it does at startup for a member whose last edition read is old.
+
+**Lost editions.** An edition which is never found must not hide its author:
+
+- when a present member has published nothing for **12 min**, more than the interval of its presence editions, the node requests once the edition after the one it waits for;
+- when a member expires, the node looks up its latest edition from the edition after the one it waits for;
+- a request started by a `Seen` entry (6.1) which finds nothing also requests the edition after, at most once per 10 min.
+
+When this finds a later edition, the node reads it, then the editions it skipped, newest first, while they are not old, some message numbers are missing (4.3, "Gaps"), and at most 8 of them.
 
 **Topic.** The topic of a room is the one with the latest `TopicTime` among the editions received, and the one received last if several have the same `TopicTime`. A topic which the later editions of the same member repeat keeps the moment it was first received: otherwise two topics of the same minute would take turns. It carries no authority.
 
@@ -184,13 +196,14 @@ A node must notice that a member joined, without following everybody at the rate
 
 - **Known members:** polling every 10 min keeps the ULPR entries alive (about 14 min). The first edition of a known member who joins therefore reaches the node within about 20 s, as for a present member.
 - **Others:** they are polled less often, so that the cost stays bounded. Each node polls at a random phase, so with *k* nodes in the room, one of them notices a newcomer after about 60/(*k* + 1) min on average.
-- **First request:** for a member the node has never read in this room, it first looks up the latest edition, with a USK lookup. Later it requests the edition after the last one it knows.
+- **First request:** for a member the node has never read in this room, it first looks up the latest edition, with a USK lookup. Later it requests the edition after the last one it knows. Once a day, a member who is not present is looked up again from that edition: if that edition was lost, the date hints still find the later ones.
 
 **Members seen by the others.** An edition may list, in `Seen.<j>`, the IDs of the members which the author's node sees present in the room. It lists the most recent arrivals first, then the others in turn from one edition to the next, within the space left (section 4.1).
 
-When a node reads the ID of a member which it does not see present in the room:
+A node acts on the `Seen` entries of a member once it has read the member's latest edition, that is when the request of the next one finds nothing: a member whose editions it catches up with does not start requests for each of them. Of these entries, at most **2** per edition and **8** per room and minute start a request. For the ID of a member which the node does not see present in the room:
 
-- if the identity is not among those it polls yet, the node asks WoT for it, and goes on only if the identity has the context `Freechat` and a Score of 0 or more;
+- an own identity of the node is ignored: the node never reads its own identities, nor lists them in its `Seen` entries (7.2). Until WoT has told the node its own identities, every ID is treated as one of them;
+- if the identity is not among those it polls yet, the node asks WoT for it, and goes on only if the identity has the context `Freechat` and a Score of 0 or more. An identity refused is not asked again for an hour;
 - the node requests the member's next edition at once, unless it requested it in the last 20 s: the `Seen` lists of all the members present repeat the ID in each of their editions;
 - the identity becomes present when one of its own editions says so, never because of the list alone.
 
@@ -239,7 +252,9 @@ With *p* members present, each publishing *m* editions per minute:
 
 - **Inserts:** about *p*·*m* SSK inserts per minute, plus their follow-ups.
 - **Requests:** about *p*·(*p* − 1) requests every 20 s to 2 min.
-- **Discovery:** for each node, one request per 10 min for each member known in the room, and one per 60 min for each other identity with the context `Freechat`.
+- **Discovery:** for each node, one request per 10 min for each member known in the room, and one per 60 min for each other identity with the context `Freechat`. `Seen` entries add at most 8 requests per room and minute.
+- **Catching up:** one more request per edition received, which usually finds nothing.
+- **Lookups:** about 5 requests each, the 4 date hints and an edition, for each identity and room at its first request, at startup for the members whose last edition read is old, once a day for each member who is not present, and when a member expires.
 - **Presence:** one edition per 10 min and per room, for the active identity, for as long as the node runs (section 7.1). Members who stay present all day also stay in the requests of the others.
 
 The load measurement (#6) will give the limit of members present per room, expected between a few dozen and about a hundred.
