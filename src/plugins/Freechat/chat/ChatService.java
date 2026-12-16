@@ -13,11 +13,21 @@ import plugins.Freechat.protocol.RoomName;
  * What the user interfaces of Freechat, the web pages and the IRC server, can do and see: the
  * only API they use. Its implementation runs the room engine, see doc/protocol.md.
  *
- * Every method may be called from any thread and returns at once. The futures complete on the
- * engine's thread: a caller attaches its continuations with the {@code *Async} methods, or waits
- * with a timeout from its own thread, never from a {@link ChatListener}. They complete
- * exceptionally with a {@link ChatException} when the service refuses, with an
- * IllegalArgumentException for an invalid argument.
+ * <b>Threads.</b> Every method may be called from any thread and returns at once; a null
+ * argument throws NullPointerException at once. The futures complete on the service's event
+ * thread, the one which calls the {@link ChatListener}s, in order with the events: a future
+ * completes after the events which its call caused. A caller attaches its continuations with the
+ * {@code *Async} methods, or waits with a timeout from its own thread, never from a listener.
+ * When the plugin stops, every pending future fails with TERMINATED.
+ *
+ * <b>Failures.</b> The futures complete exceptionally with a {@link ChatException}, whose kinds
+ * each method lists, or with an IllegalArgumentException for an invalid argument. Any method may
+ * fail with TERMINATED, and those which need the Web of Trust or the active identity with
+ * NOT_READY while the service starts.
+ *
+ * <b>Anonymity.</b> Presence in a room is tied to the node, not to an interface (doc/protocol.md
+ * section 7.1): an interface never parts a room because a browser page closes or an IRC client
+ * disconnects. Only an explicit request of the user parts.
  */
 public interface ChatService {
 
@@ -25,55 +35,99 @@ public interface ChatService {
 	CompletableFuture<ChatStatus> getStatus();
 
 	/**
-	 * @return The own identities of the Web of Trust which the user may choose from, with their
-	 *     nicknames. Fails with WOT_UNAVAILABLE if the Web of Trust does not answer.
+	 * @return The own identities of the Web of Trust, with whether each has the Freechat
+	 *     context. Fails with WOT_UNAVAILABLE.
 	 */
-	CompletableFuture<List<ChatMember>> getOwnIdentities();
+	CompletableFuture<List<ChatOwnIdentity>> getOwnIdentities();
 
 	/**
-	 * Makes the identity the active one: at once if none was active, otherwise by a switch, which
-	 * takes 25 to 30 min during which the user reads with the new identity but cannot write, see
-	 * doc/protocol.md section 7.2. Choosing the active identity again cancels a pending switch.
-	 * Adds the Freechat context to the identity in the Web of Trust.
+	 * Adds the Freechat context to an own identity, in the Web of Trust: other nodes then follow
+	 * it. The edition of the identity which carries the context is public and dated: doing it well
+	 * before switching to the identity keeps it from showing when the switch happened, see
+	 * doc/protocol.md section 7.3. The interfaces explain this to the user.
 	 *
-	 * @return The status once the change is recorded.
+	 * Fails with UNKNOWN_IDENTITY or WOT_UNAVAILABLE.
+	 */
+	CompletableFuture<Void> addFreechatContext(String identityID);
+
+	/**
+	 * Chooses the identity with which the user chats, see doc/protocol.md section 7.2. If no
+	 * identity has published yet, it is used at once. Otherwise this starts a switch: the
+	 * user reads with the new identity at once, but no identity publishes for 25 to 30 min,
+	 * longer if an insert of the previous identity runs. Choosing the previous identity during a
+	 * switch cancels it. Choosing the view identity again changes nothing.
+	 *
+	 * Fails with UNKNOWN_IDENTITY, NO_FREECHAT_CONTEXT, WOT_UNAVAILABLE or STORAGE_FAILURE.
+	 *
+	 * @return The status once the choice is recorded.
 	 */
 	CompletableFuture<ChatStatus> setActiveIdentity(String identityID);
 
 	/** @return The rooms the user joined, in name order. */
 	CompletableFuture<List<RoomName>> getJoinedRooms();
 
-	/** Joins a room. Does nothing if it is joined already. */
+	/**
+	 * Joins a room. Does nothing if it is joined already. The rooms are the user's, whatever the
+	 * identity: a switch keeps them.
+	 *
+	 * Fails with STORAGE_FAILURE.
+	 */
 	CompletableFuture<Void> join(RoomName room);
 
-	/** Leaves a room, which publishes a leaving edition. Does nothing if it is not joined. */
+	/**
+	 * Leaves a room, on an explicit request of the user only: this publishes a leaving edition.
+	 * Does nothing if it is not joined.
+	 *
+	 * Fails with STORAGE_FAILURE.
+	 */
 	CompletableFuture<Void> part(RoomName room);
 
 	/**
-	 * Writes a message. The text is sanitized and, if it is too long, split into several
-	 * messages, as {@link plugins.Freechat.protocol.TextRules#toMessageTexts(String)} does.
+	 * Writes a message. The text is plain text: an interface decodes its own markup itself, e.g.
+	 * the IRC server turns a CTCP ACTION into action=true and drops every other CTCP, which
+	 * would publish data such as the exact time (doc/protocol.md section 4.4). Control characters
+	 * are removed, and a text too long is split into several messages, as
+	 * {@link plugins.Freechat.protocol.TextRules} does.
 	 *
-	 * @param action Whether it is an action, {@code /me} in IRC.
-	 * @return The messages queued, in order; also given to the listeners by messageAdded().
+	 * Fails with NO_ACTIVE_IDENTITY, SWITCH_PENDING or NOT_JOINED, and with an
+	 * IllegalArgumentException if the text contains the CTCP delimiter \u0001.
+	 *
+	 * @param action Whether it is an action, {@code /me} in IRC; an action may be empty.
+	 * @return The messages queued, in order, also given by messageAdded; empty if the text is
+	 *     empty, or nothing but control characters, and not an action.
 	 */
 	CompletableFuture<List<ChatMessage>> sendMessage(RoomName room, String text, boolean action);
 
-	/** Sets the topic of a room; an empty text clears it. */
+	/**
+	 * Sets the topic of a room; an empty text clears it. Control characters are removed, and a
+	 * text too long is cut at {@link plugins.Freechat.protocol.TextRules#MAX_TOPIC_BYTES}.
+	 *
+	 * Fails with NO_ACTIVE_IDENTITY, SWITCH_PENDING, NOT_JOINED or STORAGE_FAILURE.
+	 */
 	CompletableFuture<Void> setTopic(RoomName room, String text);
 
-	/** @return What to show of a joined room. Fails with NOT_JOINED otherwise. */
+	/**
+	 * @return What to show of a joined room, see {@link RoomView} for how to apply the events
+	 *     which follow. Fails with NOT_JOINED.
+	 */
 	CompletableFuture<RoomView> getRoomView(RoomName room);
 
-	/** @return The IDs of the members the user ignores: their messages are not shown. */
-	CompletableFuture<Set<String>> getIgnored();
+	/** @return The members the user ignores: their messages and topics are not shown. */
+	CompletableFuture<Set<ChatMember>> getIgnored();
 
-	/** Ignores a member: its messages and topics are no longer shown. Local only. */
+	/**
+	 * Ignores a member: its messages and topics are no longer shown. Local only: it changes
+	 * nothing on the network. Fails with STORAGE_FAILURE.
+	 */
 	CompletableFuture<Void> ignore(String identityID);
 
-	/** Stops ignoring a member. */
+	/** Stops ignoring a member. Fails with STORAGE_FAILURE. */
 	CompletableFuture<Void> unignore(String identityID);
 
-	/** @return What is known of a member, from the Web of Trust. Never fails for a valid ID. */
+	/**
+	 * @return What is known of a member, from the Web of Trust; its nickname null if unknown.
+	 *     Never fails for a valid ID but with TERMINATED.
+	 */
 	CompletableFuture<ChatMember> getMember(String identityID);
 
 	/** Adds a listener; it gets the events which happen after this returns. */
