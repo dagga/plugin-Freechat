@@ -269,6 +269,8 @@ final class EngineFakes {
 		final List<CompletableFuture<List<OwnIdentity>>> ownReplies = Collections
 			.synchronizedList(new ArrayList<CompletableFuture<List<OwnIdentity>>>());
 		final List<String> contextsAdded = Collections.synchronizedList(new ArrayList<String>());
+		/** If set, adding the context fails with it. */
+		volatile WoTException.Kind contextFailure;
 		final List<String> memberViews = Collections.synchronizedList(new ArrayList<String>());
 		final List<CompletableFuture<List<Identity>>> memberReplies = Collections
 			.synchronizedList(new ArrayList<CompletableFuture<List<Identity>>>());
@@ -291,6 +293,12 @@ final class EngineFakes {
 
 		@Override public CompletableFuture<Void> addFreechatContext(String ownIdentityID) {
 			contextsAdded.add(ownIdentityID);
+			WoTException.Kind failure = contextFailure;
+			if(failure != null) {
+				CompletableFuture<Void> reply = new CompletableFuture<Void>();
+				reply.completeExceptionally(new WoTException(failure, "refused"));
+				return reply;
+			}
 			synchronized(own) {
 				for(int i = 0; i < own.size(); i++) {
 					OwnIdentity identity = own.get(i);
