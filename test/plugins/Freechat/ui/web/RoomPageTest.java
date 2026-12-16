@@ -114,7 +114,7 @@ public final class RoomPageTest {
 		web.service.simulateOwnPresence(web.lobby, RoomView.OwnPresence.WAITING);
 		String html = web.lobbyPage();
 		assertTrue(html, html.contains("a switch of identity is in progress"));
-		assertTrue(html, html.contains("Switching from me|OWN1 to other|OTH1"));
+		assertTrue(html, text(html).contains("Switching from me|OWN1 to other|OTH1"));
 		assertTrue(html, text(html).contains("other|OTH1: waiting"));
 	}
 
@@ -191,6 +191,6 @@ public final class RoomPageTest {
 	static String text(String html) {
 		return html.replaceAll("<[^>]*>", "").replaceAll("\\s*\n\\s*", "").replace("&lt;", "<")
 			.replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'")
-			.replace("&amp;", "&");
+			.replace("&amp;", "&").replace("\u2068", "").replace("\u2069", "");
 	}
 }

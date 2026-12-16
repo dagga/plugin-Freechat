@@ -19,6 +19,11 @@ import plugins.Freechat.protocol.RoomName;
  */
 final class Html {
 
+	/** Starts a text isolated from the direction of what surrounds it, as {@code <bdi>}. */
+	static final char FIRST_STRONG_ISOLATE = '\u2068';
+	/** Ends the text which {@link #FIRST_STRONG_ISOLATE} started. */
+	static final char POP_DIRECTIONAL_ISOLATE = '\u2069';
+
 	/** The longest name of a member shown, in characters. */
 	static final int MAX_NAME_LENGTH = 80;
 
@@ -66,10 +71,13 @@ final class Html {
 	 * The name of a member as shown, {@code nick|LXR1}, which the service made unique and safe.
 	 * It is checked again here, as everything which comes from the network: the characters which
 	 * could change the display of what follows, such as the controls and the Unicode direction
-	 * overrides, are replaced, and a long name is shortened.
+	 * overrides, are replaced, and a long name is shortened. The name is isolated between
+	 * U+2068 and U+2069, the plain text form of {@code <bdi>}: a name written right to left
+	 * cannot reorder the text around it.
 	 */
 	static String name(ChatMember member) {
-		return harmless(member.getDisplayName(), MAX_NAME_LENGTH);
+		return FIRST_STRONG_ISOLATE + harmless(member.getDisplayName(), MAX_NAME_LENGTH)
+			+ POP_DIRECTIONAL_ISOLATE;
 	}
 
 	/**
@@ -99,10 +107,14 @@ final class Html {
 			|| type == Character.PRIVATE_USE || type == Character.UNASSIGNED;
 	}
 
-	/** Adds the name of a member, with its full ID as tooltip. */
+	/**
+	 * Adds the name of a member in a {@code <bdi>}, isolated from the direction of the text
+	 * around it, with its full ID as tooltip.
+	 */
 	static HTMLNode member(HTMLNode parent, ChatMember member) {
-		return parent.addChild("span", new String[] { "class", "title" },
-			new String[] { "freechat-nick", member.getID() }, name(member));
+		return parent.addChild("bdi", new String[] { "class", "title" },
+			new String[] { "freechat-nick", member.getID() },
+			harmless(member.getDisplayName(), MAX_NAME_LENGTH));
 	}
 
 	/**

@@ -28,11 +28,20 @@ public final class HtmlTest {
 	}
 
 	@Test
-	public void testNameReplacesControlsAndDirectionOverrides() {
-		assertEquals("a\ufffdb\ufffdc\ufffdd|LXR1",
-			Html.name(new ChatMember(ID, "x", "a\u202Eb\u0007c\u200Bd|LXR1")));
-		assertEquals("\u00e9l\u00e8ve_\u65e5\u672c|LXR1",
-			Html.name(new ChatMember(ID, "x", "\u00e9l\u00e8ve_\u65e5\u672c|LXR1")));
+	public void testNameReplacesControlsAndIsIsolated() {
+		assertEquals("⁨a�b�c�d�e�|LXR1⁩",
+			Html.name(new ChatMember(ID, "x", "a‮b\u0007c​d⁩e⁨|LXR1")));
+		assertEquals("⁨élève_日本|LXR1⁩",
+			Html.name(new ChatMember(ID, "x", "élève_日本|LXR1")));
+	}
+
+	@Test
+	public void testMemberIsABdi() {
+		HTMLNode parent = new HTMLNode("div");
+		Html.member(parent, new ChatMember(ID, "x", "שלום|LXR1"));
+		String html = parent.generate();
+		assertTrue(html, html.contains("<bdi "));
+		assertTrue(html, html.contains("class=\"freechat-nick\""));
 	}
 
 	@Test
@@ -40,9 +49,9 @@ public final class HtmlTest {
 		StringBuilder nickname = new StringBuilder();
 		for(int i = 0; i < 1000; i++)
 			nickname.append('x');
-		String name = Html.name(new ChatMember(ID, "x", nickname + "|LXR1"));
+		String name = Html.harmless(nickname + "|LXR1", Html.MAX_NAME_LENGTH);
 		assertEquals(Html.MAX_NAME_LENGTH + 1, name.length());
-		assertTrue(name, name.endsWith("x\u2026"));
+		assertTrue(name, name.endsWith("x…"));
 	}
 
 	@Test
