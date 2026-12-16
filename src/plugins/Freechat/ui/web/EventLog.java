@@ -35,6 +35,11 @@ final class EventLog implements ChatListener {
 
 	/** The most notices kept per room. */
 	static final int MAX_NOTICES = 200;
+	/**
+	 * How long the status window shows a notice, in ms: it answers a form, and an old answer
+	 * would be taken for the answer of a new one.
+	 */
+	static final long STATUS_NOTICE_MILLIS = 60 * 60 * 1000;
 
 	/** The clock of the node, in ms since 1970: replaced by the tests. */
 	interface Clock {
@@ -59,6 +64,11 @@ final class EventLog implements ChatListener {
 
 	/** @return The notices of a room, or of the status window for null, oldest first. */
 	synchronized List<Notice> getNotices(RoomName room) {
+		if(room == null) {
+			long oldest = clock.now() - STATUS_NOTICE_MILLIS;
+			while(!statusWindow.isEmpty() && statusWindow.peekFirst().getTime() < oldest)
+				statusWindow.removeFirst();
+		}
 		Deque<Notice> notices = room != null ? rooms.get(room) : statusWindow;
 		return notices != null ? new ArrayList<Notice>(notices) : new ArrayList<Notice>();
 	}

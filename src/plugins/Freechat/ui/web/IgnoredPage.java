@@ -3,6 +3,8 @@
  * http://www.gnu.org/ for further details of the GPL. */
 package plugins.Freechat.ui.web;
 
+import java.io.UnsupportedEncodingException;
+import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -40,6 +42,10 @@ final class IgnoredPage implements PageToadlet.Handler {
 		String title = Text.get("Ignored.Title");
 		StatusBox.addMessages(content, log);
 
+		String target = query.get(Actions.TARGET);
+		if(target != null && !target.trim().isEmpty())
+			matches(content, target.trim());
+
 		HTMLNode box = Html.infobox(content, "infobox-normal", Text.get("Ignored.Header"));
 		box.addChild("p", Text.get("Ignored.Help"));
 		try {
@@ -68,6 +74,49 @@ final class IgnoredPage implements PageToadlet.Handler {
 		Html.submit(form, Text.get("Ignored.Ignore"));
 		add.addChild("p", Text.get("Ignored.AddHelp"));
 		return new Page(title, content, 0);
+	}
+
+	/** @return The page which shows the members which a target matches, to choose one. */
+	static String matchesLocation(String target) {
+		try {
+			return WebInterface.IGNORED_PATH + "?" + Actions.TARGET + "="
+				+ URLEncoder.encode(target, "UTF-8");
+		} catch(UnsupportedEncodingException e) {
+			throw new AssertionError(e); // UTF-8 is always supported.
+		}
+	}
+
+	/**
+	 * The members which a nickname or the start of an ID matches, each with a button which
+	 * ignores it by its whole ID: the user sees whom it is before ignoring.
+	 */
+	private void matches(HTMLNode parent, String target) {
+		HTMLNode box = Html.infobox(parent, "infobox-warning", Text.get("Ignored.Matches",
+			"target", target));
+		List<ChatMember> found;
+		try {
+			found = MemberMatcher.find(target,
+				actions.candidates(Calls.await(service.getStatus())));
+		} catch(Calls.Failure e) {
+			box.addChild("p", "class", "freechat-error", e.getMessage());
+			return;
+		}
+		if(found.isEmpty()) {
+			box.addChild("p", Text.get("Error.NoMember", "target", target));
+			return;
+		}
+		box.addChild("p", Text.get("Ignored.MatchesHelp"));
+		HTMLNode table = box.addChild("table", "class", "freechat-matches");
+		for(ChatMember member : found) {
+			HTMLNode row = table.addChild("tr");
+			Html.member(row.addChild("td"), member);
+			row.addChild("td", "class", "freechat-id", member.getID());
+			HTMLNode form = Html.form(row.addChild("td"), WebInterface.IGNORED_PATH,
+				formPassword);
+			Html.hidden(form, Actions.ACTION, Actions.IGNORE);
+			Html.hidden(form, Actions.TARGET, member.getID());
+			Html.submit(form, Text.get("Ignored.Ignore"));
+		}
 	}
 
 	private void table(HTMLNode parent, List<ChatMember> ignored) {

@@ -113,4 +113,21 @@ public final class EventLogTest {
 		assertEquals("There is no topic now.", LogLines.text(notices.get(notices.size() - 1),
 			web.lobby));
 	}
+
+	@Test
+	public void testStatusWindowForgetsAfterAnHour() {
+		web.log.addInfo(null, "old");
+		web.now += EventLog.STATUS_NOTICE_MILLIS / 2;
+		web.log.addInfo(null, "recent");
+		assertEquals(2, web.log.getNotices(null).size());
+		web.now += EventLog.STATUS_NOTICE_MILLIS / 2 + 1;
+		List<Notice> notices = web.log.getNotices(null);
+		assertEquals(1, notices.size());
+		assertEquals("recent", notices.get(0).getText());
+		// The rooms keep their notices: they are the log of the room.
+		web.log.addInfo(web.lobby, "kept");
+		web.now += 2 * EventLog.STATUS_NOTICE_MILLIS;
+		assertEquals("kept", web.log.getNotices(web.lobby).get(
+			web.log.getNotices(web.lobby).size() - 1).getText());
+	}
 }

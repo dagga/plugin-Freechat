@@ -100,6 +100,7 @@ final class IdentityPage implements PageToadlet.Handler {
 		HTMLNode form = Html.form(parent, WebInterface.IDENTITY_PATH, formPassword);
 		Html.hidden(form, Actions.ACTION, Actions.USE);
 		Html.hidden(form, Actions.IDENTITY, status.getPreviousIdentity().getID());
+		Html.hidden(form, Actions.BACK, "1");
 		Html.submit(form, Text.get("Identity.GoBack",
 			"previous", Html.name(status.getPreviousIdentity())));
 	}
@@ -108,8 +109,9 @@ final class IdentityPage implements PageToadlet.Handler {
 	private static void warning(HTMLNode parent) {
 		HTMLNode box = Html.infobox(parent, "infobox-warning", Text.get("Identity.Warning"));
 		HTMLNode list = box.addChild("ul");
-		for(String key : new String[] { "Identity.Warning.Delay", "Identity.Warning.NoLeaving",
-				"Identity.Warning.Rooms", "Identity.Warning.Why" })
+		for(String key : new String[] { "Identity.Warning.Delay", "Identity.Warning.Queued",
+				"Identity.Warning.NoLeaving", "Identity.Warning.Link", "Identity.Warning.Rooms",
+				"Identity.Warning.Advice", "Identity.Warning.Why" })
 			list.addChild("li", Text.get(key));
 	}
 
@@ -139,6 +141,7 @@ final class IdentityPage implements PageToadlet.Handler {
 			label.addChild("#", " " + Text.get("Identity.Confirm") + " ");
 			Html.submit(form, Text.get("Identity.SwitchTo"));
 		} else if(status.isSwitching()) {
+			Html.hidden(form, Actions.BACK, "1");
 			Html.submit(form, Text.get("Identity.GoBack", "previous", Html.name(member)));
 		} else {
 			Html.submit(form, Text.get("Identity.Use"));

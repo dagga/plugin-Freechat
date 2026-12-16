@@ -53,6 +53,11 @@ final class Actions {
 	static final String TARGET = "target";
 	/** The field which confirms a switch of identity, "1" if checked. */
 	static final String CONFIRM = "confirm";
+	/**
+	 * The field of the "Go back" buttons, "1": the choice goes back to the identity of before a
+	 * switch, which may be over since the page was shown.
+	 */
+	static final String BACK = "back";
 	/** The field of the input line. */
 	static final String LINE = "line";
 	/** The field which keeps the automatic reload of the room page, "1" if on. */
@@ -84,14 +89,14 @@ final class Actions {
 		String action = form.get(ACTION);
 		switch(action) {
 			case USE:
-				use(form.get(IDENTITY), "1".equals(form.get(CONFIRM)));
+				use(form.get(IDENTITY), "1".equals(form.get(CONFIRM)),
+					"1".equals(form.get(BACK)));
 				return Reply.seeOther(WebInterface.IDENTITY_PATH);
 			case ENABLE:
 				enable(form.get(IDENTITY));
 				return Reply.seeOther(WebInterface.IDENTITY_PATH);
 			case IGNORE:
-				ignoreFromList(form.get(TARGET));
-				return Reply.seeOther(WebInterface.IGNORED_PATH);
+				return ignoreFromList(form.get(TARGET));
 			case UNIGNORE:
 				unignoreFromList(form.get(IDENTITY));
 				return Reply.seeOther(WebInterface.IGNORED_PATH);
@@ -325,30 +330,52 @@ final class Actions {
 			return;
 		}
 		Calls.await(service.ignore(member.getID()));
-		log.addInfo(room, Text.get("Info.Ignored", "member", Html.name(member)));
+		// The page of the ignored members has no input line for /unignore.
+		log.addInfo(room, Text.get(room != null ? "Info.Ignored" : "Info.IgnoredFromList",
+			"member", Html.name(member)));
 	}
 
-	/** The form of the page of the ignored members: a member of any joined room, or an ID. */
-	private void ignoreFromList(String target) {
+	/**
+	 * @return The members whom the user may mean on the page of the ignored members: those
+	 *     present in the joined rooms, and the authors of their messages.
+	 */
+	List<ChatMember> candidates(ChatStatus status) {
+		List<ChatMember> candidates = new ArrayList<ChatMember>();
+		for(RoomName room : status.getJoinedRooms()) {
+			try {
+				addCandidates(candidates, Calls.await(service.getRoomView(room)));
+			} catch(Calls.Failure e) {
+				// Left meanwhile: its members are not candidates.
+			}
+		}
+		return candidates;
+	}
+
+	/**
+	 * The form of the page of the ignored members: a member of any joined room, or an ID. It
+	 * ignores at once only the member named exactly, by its name as shown or its whole ID. A
+	 * nickname or the start of an ID may name somebody else than the user thinks: the page then
+	 * shows the members which match, each with a button which gives its whole ID.
+	 */
+	private Reply ignoreFromList(String target) {
+		Reply back = Reply.seeOther(WebInterface.IGNORED_PATH);
 		target = target.trim();
 		if(target.isEmpty())
-			return;
+			return back;
 		try {
-			List<ChatMember> candidates = new ArrayList<ChatMember>();
 			ChatStatus status = Calls.await(service.getStatus());
-			for(RoomName room : status.getJoinedRooms()) {
-				try {
-					addCandidates(candidates, Calls.await(service.getRoomView(room)));
-				} catch(Calls.Failure e) {
-					// Left meanwhile: its members are not candidates.
-				}
+			List<ChatMember> found = MemberMatcher.find(target, candidates(status));
+			if(found.isEmpty()) {
+				log.addError(null, Text.get("Error.NoMember", "target", target));
+			} else if(found.size() == 1 && MemberMatcher.isExact(target, found.get(0))) {
+				ignore(null, found.get(0), status);
+			} else {
+				return Reply.seeOther(IgnoredPage.matchesLocation(target));
 			}
-			ChatMember member = match(null, target, candidates);
-			if(member != null)
-				ignore(null, member, status);
 		} catch(Calls.Failure e) {
 			log.addError(null, e.getMessage());
 		}
+		return back;
 	}
 
 	private void unignoreFromList(String id) {
@@ -366,12 +393,18 @@ final class Actions {
 	 * confirmation of the user, who was told what it implies: going back to the previous
 	 * identity during a switch cancels it, and needs none.
 	 */
-	private void use(String id, boolean confirmed) {
+	private void use(String id, boolean confirmed, boolean back) {
 		try {
 			ChatStatus status = Calls.await(service.getStatus());
 			ChatMember member = Calls.await(service.getMember(id));
 			if(member.equals(status.getViewIdentity())) {
 				log.addInfo(null, Text.get("Info.AlreadyInUse", "member", Html.name(member)));
+				return;
+			}
+			if(back && isSwitch(status, id)) {
+				// A page shown during a switch which ended since: going back would be a new
+				// switch, which needs its own confirmation.
+				log.addError(null, Text.get("Error.SwitchOver", "member", Html.name(member)));
 				return;
 			}
 			if(isSwitch(status, id) && !confirmed) {

@@ -8,9 +8,16 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+
 import org.junit.Test;
 
+import plugins.Freechat.chat.ChatException;
+import plugins.Freechat.chat.ChatOwnIdentity;
+import plugins.Freechat.chat.ChatService;
 import plugins.Freechat.chat.ChatStatus;
+import plugins.Freechat.chat.FakeChatService;
 
 public final class IdentityPageTest {
 
@@ -40,7 +47,7 @@ public final class IdentityPageTest {
 		String html = web.identityPage();
 		String text = RoomPageTest.text(html);
 		assertTrue(text, text.contains("You chat as me|OWN1"));
-		assertTrue(text, text.contains("A switch takes 25 to 30 minutes"));
+		assertTrue(text, text.contains("A switch takes about 25 to 30 minutes"));
 		assertTrue(text, text.contains("you cannot write"));
 		assertTrue(text, text.contains("sends no leaving message"));
 		assertTrue(html, RoomPageTest.hasTag(html, "input", "type=\"checkbox\"",
@@ -124,5 +131,84 @@ public final class IdentityPageTest {
 			Actions.IDENTITY, WebFixture.OWN, WebInterface.FORM_PASSWORD, "x"));
 		assertEquals(403, reply.getStatus());
 		assertNull(status().getViewIdentity());
+	}
+
+	@Test
+	public void testSwitchWarningTellsWhatLinksTheIdentities() {
+		web.inLobby();
+		String text = RoomPageTest.text(web.identityPage());
+		assertTrue(text, text.contains("about 25 to 30 minutes"));
+		assertTrue(text, text.contains("about half an hour later another one appears"));
+		assertTrue(text, text.contains("because you switched to another identity"));
+		assertTrue(text, text.contains("switch rarely, or when your node restarts anyway"));
+		assertTrue(text, text.contains("use each on its own node"));
+	}
+
+	@Test
+	public void testGoBackAfterTheSwitchEndedIsNotANewSwitch() {
+		web.inLobby();
+		web.post(Actions.ACTION, Actions.USE, Actions.IDENTITY, WebFixture.OTHER_OWN,
+			Actions.CONFIRM, "1");
+		assertTrue(web.identityPage().contains("name=\"back\""));
+		web.service.simulateSwitchComplete();
+		web.service.calls.clear();
+		// The page shown during the switch posts its Go back button.
+		web.post(Actions.ACTION, Actions.USE, Actions.IDENTITY, WebFixture.OWN, Actions.BACK,
+			"1");
+		assertEquals(WebFixture.OTHER_OWN, status().getViewIdentity().getID());
+		assertFalse(status().isSwitching());
+		assertFalse(web.service.calls.toString(),
+			web.service.calls.contains("setActiveIdentity(" + WebFixture.OWN + ")"));
+		assertTrue(RoomPageTest.text(web.identityPage()).contains(
+			"The switch is over: going back to me|OWN1 now would be a new switch"));
+	}
+
+	@Test
+	public void testEnableRepeatsToWaitBeforeSwitching() {
+		web.service.addOwnIdentity(NEW, "new", false);
+		web.post(Actions.ACTION, Actions.ENABLE, Actions.IDENTITY, NEW);
+		assertTrue(RoomPageTest.text(web.identityPage()).contains(
+			"Wait some days before you switch to it"));
+	}
+
+	@Test
+	public void testServiceNotReady() {
+		FakeChatService starting = new FakeChatService() {
+			@Override public CompletableFuture<ChatStatus> getStatus() {
+				return failed(ChatException.Kind.NOT_READY);
+			}
+		};
+		String html = page(starting);
+		assertTrue(html, RoomPageTest.text(html).contains("Freechat is starting"));
+	}
+
+	@Test
+	public void testWebOfTrustUnavailable() {
+		FakeChatService service = new FakeChatService() {
+			@Override public CompletableFuture<List<ChatOwnIdentity>> getOwnIdentities() {
+				return failed(ChatException.Kind.WOT_UNAVAILABLE);
+			}
+		};
+		String html = page(service);
+		assertTrue(html, RoomPageTest.text(html).contains(
+			"The Web of Trust plugin does not answer"));
+		assertFalse(html, html.contains("freechat-identities"));
+	}
+
+	private static <T> CompletableFuture<T> failed(ChatException.Kind kind) {
+		CompletableFuture<T> future = new CompletableFuture<T>();
+		future.completeExceptionally(new ChatException(kind, "test"));
+		return future;
+	}
+
+	/** @return The identity page with another service. */
+	private String page(ChatService service) {
+		Actions actions = new Actions(service, web.log, WebFixture.PASSWORD);
+		return new IdentityPage(service, web.log, actions, WebFixture.PASSWORD,
+			new EventLog.Clock() {
+				@Override public long now() {
+					return web.now;
+				}
+			}).get(WebFixture.form()).getContent().generate();
 	}
 }

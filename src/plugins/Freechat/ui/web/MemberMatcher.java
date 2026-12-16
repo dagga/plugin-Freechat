@@ -78,6 +78,15 @@ final class MemberMatcher {
 		return result;
 	}
 
+	/**
+	 * @return Whether the target names the member exactly, by its name as shown or its whole
+	 *     ID, rather than by a nickname or the start of an ID, which others may share.
+	 */
+	static boolean isExact(String typed, ChatMember member) {
+		String target = withoutBidiControls(typed).trim();
+		return target.equals(member.getDisplayName()) || target.equals(member.getID());
+	}
+
 	/** @return The text without U+200E, U+200F, U+202A to U+202E and U+2066 to U+2069. */
 	static String withoutBidiControls(String text) {
 		StringBuilder result = new StringBuilder(text.length());
