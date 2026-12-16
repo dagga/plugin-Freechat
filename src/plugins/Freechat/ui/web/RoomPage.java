@@ -68,10 +68,9 @@ final class RoomPage implements PageToadlet.Handler {
 		}
 		StatusBox.add(content, status, null);
 
-		List<RoomName> joined;
+		List<RoomName> joined = status.getJoinedRooms();
 		RoomView view;
 		try {
-			joined = Calls.await(service.getJoinedRooms());
 			view = Calls.await(service.getRoomView(room));
 		} catch(Calls.Failure e) {
 			if(e.getKind() == ChatException.Kind.NOT_JOINED)

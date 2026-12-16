@@ -85,12 +85,12 @@ public final class ActionsTest {
 		Reply reply = web.actions.post(WebFixture.form(WebInterface.FORM_PASSWORD,
 			WebFixture.PASSWORD, Actions.ACTION, Actions.JOIN, WebInterface.ROOM, "#News"));
 		assertEquals("/Freechat/Room?room=news", reply.getLocation());
-		assertEquals(2, web.service.getJoinedRooms().join().size());
+		assertEquals(2, web.service.getStatus().join().getJoinedRooms().size());
 
 		reply = web.actions.post(WebFixture.form(WebInterface.FORM_PASSWORD,
 			WebFixture.PASSWORD, Actions.ACTION, Actions.PART, WebInterface.ROOM, "news"));
 		assertEquals("/Freechat/", reply.getLocation());
-		assertEquals(1, web.service.getJoinedRooms().join().size());
+		assertEquals(1, web.service.getStatus().join().getJoinedRooms().size());
 
 		reply = web.actions.post(WebFixture.form(WebInterface.FORM_PASSWORD,
 			WebFixture.PASSWORD, Actions.ACTION, Actions.JOIN, WebInterface.ROOM, "<bad room>"));
@@ -146,14 +146,14 @@ public final class ActionsTest {
 		web.say("/ignore bob|EVE1");
 		assertTrue(RoomPageTest.text(web.lobbyPage()),
 			web.service.calls.contains("ignore(" + WebFixture.EVE + ")"));
-		assertEquals(1, web.service.getIgnored().join().size());
+		assertEquals(1, web.service.getStatus().join().getIgnored().size());
 		web.say("/ignore " + WebFixture.OWN);
 		assertTrue(RoomPageTest.text(web.lobbyPage()).contains("You cannot ignore yourself."));
-		assertEquals(1, web.service.getIgnored().join().size());
+		assertEquals(1, web.service.getStatus().join().getIgnored().size());
 
 		web.say("/unignore EVE");
 		assertTrue(web.service.calls.contains("unignore(" + WebFixture.EVE + ")"));
-		assertTrue(web.service.getIgnored().join().isEmpty());
+		assertTrue(web.service.getStatus().join().getIgnored().isEmpty());
 	}
 
 	@Test
@@ -171,6 +171,7 @@ public final class ActionsTest {
 			Actions.LINE, "hi"));
 		assertEquals("/Freechat/", reply.getLocation());
 		assertFalse(web.service.calls.toString(), web.service.calls.toString().contains("hi"));
-		assertEquals(RoomName.parse("lobby"), web.service.getJoinedRooms().join().get(0));
+		assertEquals(RoomName.parse("lobby"),
+			web.service.getStatus().join().getJoinedRooms().get(0));
 	}
 }

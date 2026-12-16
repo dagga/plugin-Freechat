@@ -49,10 +49,25 @@ public final class EventLogTest {
 		web.log.addError(web.lobby, "an error");
 		web.service.part(web.lobby);
 		assertTrue(web.log.getNotices(web.lobby).isEmpty());
+		// The leaving edition is out: no log shows it.
+		web.service.simulateOwnPresence(web.lobby, RoomView.OwnPresence.ABSENT);
+		assertTrue(web.log.getNotices(web.lobby).isEmpty());
 		web.service.join(web.lobby);
 		List<Notice> notices = web.log.getNotices(web.lobby);
 		assertEquals(1, notices.size());
 		assertEquals(RoomView.OwnPresence.WAITING, notices.get(0).getPresence());
+	}
+
+	@Test
+	public void testRejoinWhileLeaving() {
+		web.service.part(web.lobby);
+		web.service.join(web.lobby);
+		assertTrue(web.log.getNotices(web.lobby).isEmpty());
+		web.service.simulateOwnPresence(web.lobby, RoomView.OwnPresence.ABSENT);
+		List<Notice> notices = web.log.getNotices(web.lobby);
+		assertEquals(2, notices.size());
+		assertEquals(RoomView.OwnPresence.ABSENT, notices.get(0).getPresence());
+		assertEquals(RoomView.OwnPresence.WAITING, notices.get(1).getPresence());
 	}
 
 	@Test

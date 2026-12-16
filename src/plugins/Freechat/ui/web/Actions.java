@@ -257,7 +257,7 @@ final class Actions {
 			return;
 		try {
 			List<ChatMember> candidates = new ArrayList<ChatMember>();
-			for(RoomName room : Calls.await(service.getJoinedRooms())) {
+			for(RoomName room : Calls.await(service.getStatus()).getJoinedRooms()) {
 				try {
 					addCandidates(candidates, Calls.await(service.getRoomView(room)));
 				} catch(Calls.Failure e) {
@@ -333,7 +333,8 @@ final class Actions {
 
 	private void unignore(RoomName room, String target) {
 		try {
-			ChatMember member = match(room, target, Calls.await(service.getIgnored()));
+			ChatMember member = match(room, target,
+				Calls.await(service.getStatus()).getIgnored());
 			if(member == null)
 				return;
 			Calls.await(service.unignore(member.getID()));
