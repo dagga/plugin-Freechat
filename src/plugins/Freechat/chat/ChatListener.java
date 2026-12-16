@@ -109,8 +109,10 @@ public interface ChatListener {
 	void ignoreListChanged(long seq, Set<ChatMember> ignored);
 
 	/**
-	 * The plugin is stopping: no event follows, and every pending future fails with TERMINATED.
-	 * The IRC server closes its connections.
+	 * The service is stopping: no event follows, and every pending future fails with
+	 * TERMINATED. An interface which still listens then closes, as the IRC server closes its
+	 * connections. When the plugin stops, it removes its interfaces before the service, so they
+	 * may not get this event.
 	 */
 	void serviceStopping(long seq);
 }

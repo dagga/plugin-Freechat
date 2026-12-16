@@ -55,8 +55,9 @@ public final class Freechat implements FredPlugin, FredPluginThreadless, FredPlu
 	private volatile StateStore unownedStore;
 	private volatile SingleThreadExecutor unownedExecutor;
 
-	/** How long {@link #terminate()} lets the event thread give the last events, such as
-	 *  serviceStopping, to the user interfaces. */
+	/** How long {@link #terminate()} lets the event thread give the last events to the
+	 *  listeners which remain. The web pages and the IRC server are gone by then: they stop
+	 *  first, so that no request reaches an engine which stops. */
 	static final long EVENTS_SHUTDOWN_WAIT = TimeUnit.SECONDS.toMillis(5);
 
 	/**
@@ -122,10 +123,10 @@ public final class Freechat implements FredPlugin, FredPluginThreadless, FredPlu
 		try {
 			server.start();
 		} catch(IOException e) {
-			Logger.error(this, "Freechat cannot open the IRC port " + IrcServer.DEFAULT_PORT
-				+ " on the loopback address; it runs without its IRC server", e);
+			// start() opened nothing then: there is nothing to stop.
 			irc = null;
-			server.stop();
+			Logger.error(this, "Freechat cannot open the IRC port " + IrcServer.DEFAULT_PORT
+				+ " on the loopback address (" + e + "); it runs without its IRC server");
 		}
 	}
 
