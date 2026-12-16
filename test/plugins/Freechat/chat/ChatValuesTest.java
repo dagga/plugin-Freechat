@@ -12,7 +12,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import org.junit.Test;
 
@@ -84,19 +86,58 @@ public final class ChatValuesTest {
 			Arrays.asList((ChatMember) null), Collections.<ChatMessage>emptyList(), null);
 	}
 
+	private static final Set<ChatStatus.Problem> NO_PROBLEM =
+		EnumSet.noneOf(ChatStatus.Problem.class);
+	private static final List<RoomName> NO_ROOM = Collections.<RoomName>emptyList();
+	private static final Set<ChatMember> NOBODY = Collections.<ChatMember>emptySet();
+	private final ChatMember bob = new ChatMember("BOB1" + ID.substring(4), "bob", "bob|BOB1");
+
 	@Test public void aStatusDescribesASwitch() {
-		ChatMember bob = new ChatMember("BOB1" + ID.substring(4), "bob", "bob|BOB1");
-		ChatStatus status = new ChatStatus(1, bob, null, alice, 5000,
-			EnumSet.of(ChatStatus.Problem.WOT_UNAVAILABLE));
+		ChatStatus status = new ChatStatus(1, 9, bob, null, alice, 5000,
+			EnumSet.of(ChatStatus.Problem.WOT_UNAVAILABLE), NO_ROOM, NOBODY);
 		assertTrue(status.isSwitching());
 		assertEquals(alice, status.getPreviousIdentity());
 		assertNull(status.getPublishingIdentity());
-		assertFalse(new ChatStatus(1, bob, bob, null, -1,
-			EnumSet.noneOf(ChatStatus.Problem.class)).isSwitching());
+		assertEquals(9, status.getEventSeq());
+		assertFalse(new ChatStatus(1, 0, bob, bob, null, -1, NO_PROBLEM, NO_ROOM, NOBODY)
+			.isSwitching());
+		assertFalse(new ChatStatus(1, 0, null, null, null, -1, NO_PROBLEM, NO_ROOM, NOBODY)
+			.isSwitching());
+	}
+
+	@Test public void aStatusHoldsTheRoomsSortedAndTheIgnoredMembers() {
+		List<RoomName> rooms = new ArrayList<RoomName>(Arrays.asList(RoomName.parse("zoo"),
+			lobby));
+		Set<ChatMember> ignored = new HashSet<ChatMember>(Arrays.asList(bob));
+		ChatStatus status = new ChatStatus(1, 3, alice, alice, null, -1, NO_PROBLEM, rooms,
+			ignored);
+		rooms.clear();
+		ignored.clear();
+		assertEquals(Arrays.asList(lobby, RoomName.parse("zoo")), status.getJoinedRooms());
+		assertEquals(Collections.singleton(bob), status.getIgnored());
+		try {
+			status.getJoinedRooms().clear();
+			throw new AssertionError("Modifiable");
+		} catch(UnsupportedOperationException expected) {
+		}
 	}
 
 	@Test(expected = IllegalArgumentException.class) public void nobodyPublishesDuringASwitch() {
-		new ChatStatus(1, alice, alice, alice, 5000, EnumSet.noneOf(ChatStatus.Problem.class));
+		new ChatStatus(1, 0, alice, alice, alice, 5000, NO_PROBLEM, NO_ROOM, NOBODY);
+	}
+
+	@Test(expected = IllegalArgumentException.class) public void aSwitchHasAViewIdentity() {
+		new ChatStatus(1, 0, null, null, alice, 5000, NO_PROBLEM, NO_ROOM, NOBODY);
+	}
+
+	@Test(expected = IllegalArgumentException.class)
+	public void outsideASwitchTheViewIdentityPublishes() {
+		new ChatStatus(1, 0, alice, bob, null, -1, NO_PROBLEM, NO_ROOM, NOBODY);
+	}
+
+	@Test(expected = IllegalArgumentException.class)
+	public void outsideASwitchAnIdentityIsViewedIfItPublishes() {
+		new ChatStatus(1, 0, null, bob, null, -1, NO_PROBLEM, NO_ROOM, NOBODY);
 	}
 
 	@Test public void aChatExceptionHasAKind() {
