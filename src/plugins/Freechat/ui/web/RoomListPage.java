@@ -16,9 +16,6 @@ import plugins.Freechat.protocol.RoomName;
  */
 final class RoomListPage implements PageToadlet.Handler {
 
-	/** The most notices of the status window shown. */
-	static final int MAX_STATUS_NOTICES = 20;
-
 	private final ChatService service;
 	private final EventLog log;
 	private final Actions actions;
@@ -45,14 +42,7 @@ final class RoomListPage implements PageToadlet.Handler {
 			StatusBox.add(content, null, e);
 		}
 
-		List<Notice> notices = log.getNotices(null);
-		if(!notices.isEmpty()) {
-			HTMLNode box = Html.infobox(content, "infobox-normal", Text.get("Rooms.Messages"));
-			HTMLNode lines = box.addChild("div", "class", "freechat-status-window");
-			for(Notice notice : notices.subList(Math.max(0, notices.size() - MAX_STATUS_NOTICES),
-					notices.size()))
-				LogLines.notice(lines, notice, null);
-		}
+		StatusBox.addMessages(content, log);
 
 		HTMLNode rooms = Html.infobox(content, "infobox-normal", Text.get("Rooms.Joined"));
 		try {

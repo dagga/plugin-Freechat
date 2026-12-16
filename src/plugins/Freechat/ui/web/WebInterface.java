@@ -29,6 +29,10 @@ public final class WebInterface {
 	static final String PATH = "/Freechat/";
 	/** The page of a room, with the parameter {@link #ROOM}. */
 	static final String ROOM_PATH = PATH + "Room";
+	/** The page to choose the identity. */
+	static final String IDENTITY_PATH = PATH + "Identity";
+	/** The page of the ignored members. */
+	static final String IGNORED_PATH = PATH + "Ignored";
 	/** The prefix of the static files. */
 	static final String STATIC_PATH = PATH + "static/";
 	static final String CSS_PATH = STATIC_PATH + "freechat.css";
@@ -43,6 +47,12 @@ public final class WebInterface {
 	private final ChatService service;
 	private final EventLog log;
 	private Toadlet[] toadlets;
+
+	private static final EventLog.Clock CLOCK = new EventLog.Clock() {
+		@Override public long now() {
+			return System.currentTimeMillis();
+		}
+	};
 
 	/** Translates the keys of the menu for fred, from {@link Text}. */
 	private static final FredPluginL10n MENU_TEXTS = new FredPluginL10n() {
@@ -60,11 +70,7 @@ public final class WebInterface {
 			throw new NullPointerException();
 		this.pluginRespirator = pluginRespirator;
 		this.service = service;
-		this.log = new EventLog(new EventLog.Clock() {
-			@Override public long now() {
-				return System.currentTimeMillis();
-			}
-		});
+		this.log = new EventLog(CLOCK);
 	}
 
 	/** Adds the pages and the menu to the node's web interface. */
@@ -79,6 +85,10 @@ public final class WebInterface {
 			new RoomListPage(service, log, actions, formPassword), null);
 		PageToadlet room = new PageToadlet(ROOM_PATH,
 			new RoomPage(service, log, actions, formPassword), rooms);
+		PageToadlet identity = new PageToadlet(IDENTITY_PATH,
+			new IdentityPage(service, log, actions, formPassword, CLOCK), null);
+		PageToadlet ignored = new PageToadlet(IGNORED_PATH,
+			new IgnoredPage(service, log, actions, formPassword), null);
 		Map<String, String> files = new LinkedHashMap<String, String>();
 		files.put("freechat.css", "text/css; charset=utf-8");
 		StaticToadlet statics = new StaticToadlet(STATIC_PATH, files);
@@ -90,9 +100,13 @@ public final class WebInterface {
 		// which matches.
 		container.register(rooms, MENU, PATH, true, "Freechat.Menu.Rooms",
 			"Freechat.Menu.Rooms.Title", true, null, MENU_TEXTS);
+		container.register(identity, MENU, IDENTITY_PATH, true, "Freechat.Menu.Identity",
+			"Freechat.Menu.Identity.Title", true, null, MENU_TEXTS);
+		container.register(ignored, MENU, IGNORED_PATH, true, "Freechat.Menu.Ignored",
+			"Freechat.Menu.Ignored.Title", true, null, MENU_TEXTS);
 		container.register(room, null, ROOM_PATH, true, true);
 		container.register(statics, null, STATIC_PATH, true, true);
-		toadlets = new Toadlet[] { rooms, room, statics };
+		toadlets = new Toadlet[] { rooms, identity, ignored, room, statics };
 	}
 
 	/** Removes the pages and the menu. Rooms stay joined: closing the interface parts nothing. */
