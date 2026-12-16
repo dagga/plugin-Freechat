@@ -173,6 +173,18 @@ final class IrcSession {
 		}
 	}
 
+	/** A room whose view is coming. */
+	private static final class Opening {
+		/** Tells this opening from an earlier one of the same room, whose view is obsolete. */
+		final long generation;
+		/** The events which came meanwhile. */
+		final List<Deferred> events = new ArrayList<Deferred>();
+
+		Opening(long generation) {
+			this.generation = generation;
+		}
+	}
+
 	/** An event of a room whose view is coming, with its seq. */
 	private static final class Deferred {
 		final long seq;
@@ -220,7 +232,11 @@ final class IrcSession {
 	 * The rooms whose view was asked for, with the events which came for them meanwhile: those
 	 * which the view does not include are applied after it.
 	 */
-	private final Map<RoomName, List<Deferred>> opening = new TreeMap<RoomName, List<Deferred>>();
+	private final Map<RoomName, Opening> opening = new TreeMap<RoomName, Opening>();
+	/** The number of the last {@link Opening}. */
+	private long openings = 0;
+	/** The rooms which the client asked to leave and which are not left yet. */
+	private final Set<RoomName> parting = new TreeSet<RoomName>();
 	/** The members the user ignores, or null until the service told. */
 	private Set<ChatMember> ignored;
 	/**
@@ -668,7 +684,12 @@ final class IrcSession {
 			if(name.isEmpty())
 				continue;
 			final RoomName room = parseChannel(name);
-			if(room == null || channels.containsKey(room) || opening.containsKey(room))
+			if(room == null)
+				continue;
+			// A room being left is joined again once it is left: the service runs the calls
+			// in order, and so the results.
+			if((channels.containsKey(room) || opening.containsKey(room))
+					&& !parting.contains(room))
 				continue;
 			if(status != null)
 				join(room, status);
@@ -726,8 +747,10 @@ final class IrcSession {
 				numeric("442", channelName(room), "You're not on that channel");
 				continue;
 			}
+			parting.add(room);
 			whenDone(service.part(room), new Result<Void>() {
 				@Override public void done(Void result, Throwable failure) {
+					parting.remove(room);
 					if(failure == null)
 						close(room);
 					else
@@ -741,10 +764,11 @@ final class IrcSession {
 	private void open(final RoomName room) {
 		if(channels.containsKey(room) || opening.containsKey(room))
 			return;
-		opening.put(room, new ArrayList<Deferred>());
+		final long generation = ++openings;
+		opening.put(room, new Opening(generation));
 		whenDone(service.getRoomView(room), new Result<RoomView>() {
 			@Override public void done(RoomView view, Throwable failure) {
-				opened(room, view, failure);
+				opened(room, generation, view, failure);
 			}
 		});
 	}
@@ -756,20 +780,22 @@ final class IrcSession {
 	 * @return Whether it was kept: the caller then does nothing more.
 	 */
 	private boolean deferred(RoomName room, long seq, Runnable event) {
-		List<Deferred> events = opening.get(room);
-		if(events == null)
+		Opening open = opening.get(room);
+		if(open == null)
 			return false;
-		if(events.size() >= limits.maxQueuedJobs)
+		if(open.events.size() >= limits.maxQueuedJobs)
 			connection.close("Too many events");
 		else
-			events.add(new Deferred(seq, event));
+			open.events.add(new Deferred(seq, event));
 		return true;
 	}
 
-	private void opened(RoomName room, RoomView view, Throwable failure) {
-		List<Deferred> events = opening.remove(room);
-		if(events == null)
-			return; // Left meanwhile.
+	private void opened(RoomName room, long generation, RoomView view, Throwable failure) {
+		Opening open = opening.get(room);
+		if(open == null || open.generation != generation)
+			return; // Left meanwhile, and maybe opened again: this view is obsolete.
+		opening.remove(room);
+		List<Deferred> events = open.events;
 		if(failure != null) {
 			if(kindOf(failure) != ChatException.Kind.NOT_JOINED)
 				notice("Cannot show " + channelName(room) + ": " + describe(failure));
@@ -1214,7 +1240,11 @@ final class IrcSession {
 	 * Also after the room was left: the outcome of the last messages is still told. An update
 	 * of a message which this client was not shown is ignored.
 	 */
-	void messageUpdated(long seq, ChatMessage message) {
+	void messageUpdated(final long seq, final ChatMessage message) {
+		// The view of an opening room may include the message: wait for it, so that it is
+		// followed first.
+		if(deferred(message.getRoom(), seq, () -> messageUpdated(seq, message)))
+			return;
 		if(message.getState() == ChatMessage.State.QUEUED || !ownMessages.remove(message.getID()))
 			return;
 		noticeFailure(message);

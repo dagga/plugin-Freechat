@@ -314,6 +314,30 @@ public final class IrcServerTest {
 
 	@Test public void appliesTheEventsAfterTheViewOnly() throws IOException {
 		start();
+		service.join(LOBBY);
+		service.simulateMemberJoined(LOBBY, BOB, "bob");
+		service.simulateMessage(LOBBY, BOB, "one", false);
+		service.delay = true;
+		TestIrcClient client = connect();
+		client.register("alice");
+		waitForCall("getRoomView(lobby)");
+		// Events while the view comes: the view does not include them.
+		service.simulateMessage(LOBBY, BOB, "two", false);
+		service.simulateMemberJoined(LOBBY, EVIL, "evil");
+		assertFalse(anyContains(client.sync(), "#lobby"));
+		service.release();
+		List<String> lines = client.readUntil(" 366 alice #lobby ");
+		assertTrue(anyContains(lines, " 353 alice = #lobby :alice bob|BOB1"));
+		lines = client.readUntil("evil|EVL1!member@" + EVIL + " JOIN #lobby");
+		lines.addAll(client.sync());
+		assertEquals(1, count(client.received, "> one"));
+		assertEquals(1, count(client.received, "PRIVMSG #lobby :two"));
+		assertEquals(0, count(client.received, "bob|BOB1!member@" + BOB + " JOIN"));
+		assertEquals(1, count(client.received, "evil|EVL1!member@" + EVIL + " JOIN"));
+	}
+
+	@Test public void showsNothingTwiceAfterPartAndJoin() throws IOException {
+		start();
 		TestIrcClient client = joined();
 		// Events of the room before the view, then the view: nothing twice, nothing lost.
 		service.simulateMemberJoined(LOBBY, BOB, "bob");
@@ -721,6 +745,64 @@ public final class IrcServerTest {
 			// Expected.
 		}
 		new IrcServer(service, any, 0, "secret"); // Not started.
+	}
+
+	@Test public void showsAnUpdateWhileTheViewComes() throws IOException {
+		start();
+		service.join(LOBBY);
+		service.delay = true;
+		TestIrcClient client = connect();
+		client.register("alice");
+		waitForCall("getRoomView(lobby)");
+		// Another interface writes, then the message fails, while the view comes.
+		ChatMessage written = service.sendMessage(LOBBY, "from web", false).join().get(0);
+		service.simulateMessageState(written, ChatMessage.State.FAILED,
+			ChatMessage.Failure.INSERT_FAILED);
+		client.sync();
+		service.release();
+		client.expect(" 366 alice #lobby ");
+		client.expect("PRIVMSG #lobby :from web");
+		client.expect("NOTICE #lobby :Not sent");
+	}
+
+	/** /cycle sends PART then JOIN at once: the user is in the room after. */
+	@Test public void joinsAgainAfterAPart() throws IOException {
+		start();
+		TestIrcClient client = joined();
+		client.sendRaw("PART #lobby\r\nJOIN #lobby\r\n".getBytes(StandardCharsets.UTF_8));
+		client.expect(":alice!guest@freechat PART #lobby");
+		client.expect(":alice!guest@freechat JOIN #lobby");
+		client.expect(" 366 alice #lobby ");
+		assertTrue(service.getStatus().join().getJoinedRooms().contains(LOBBY));
+	}
+
+	/** A view asked for before a PART and a JOIN is obsolete: the next one is shown. */
+	@Test public void dropsTheViewOfAnEarlierJoin() throws IOException {
+		start();
+		service.delay = true;
+		TestIrcClient client = connect();
+		client.register("alice");
+		client.send("JOIN #lobby");
+		waitForCall("getRoomView(lobby)");
+		client.send("PART #lobby");
+		waitForCall("part(lobby)");
+		client.sync();
+		service.afterJoin = new Runnable() {
+			@Override public void run() {
+				service.simulateMemberJoined(LOBBY, BOB, "bob");
+			}
+		};
+		client.send("JOIN #lobby");
+		long end = System.currentTimeMillis() + TestIrcClient.TIMEOUT_MILLIS;
+		while(service.heldCount() < 2) {
+			assertTrue("The second view was not asked for", System.currentTimeMillis() < end);
+			Thread.yield();
+		}
+		service.release();
+		List<String> lines = client.readUntil(" 366 alice #lobby ");
+		assertTrue(lines.toString(), anyContains(lines, " 353 alice = #lobby :alice bob|BOB1"));
+		client.sync();
+		assertEquals(1, count(client.received, ":alice!guest@freechat JOIN #lobby"));
 	}
 
 	@Test(expected = IllegalStateException.class)
