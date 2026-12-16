@@ -75,6 +75,11 @@ public final class IrcNicksTest {
 		assertEquals("_|LXR1", nick("\u0301")); // A lone accent
 	}
 
+	@Test public void keepsTheMeaningOfCompatibilityCharacters() {
+		assertEquals("ABC|LXR1", nick("\uff21\uff22\uff23")); // Fullwidth
+		assertEquals("fine|LXR1", nick("\ufb01ne")); // The fi ligature
+	}
+
 	@Test public void fixesALeadingDigitOrHyphen() {
 		assertEquals("_42|LXR1", nick("42"));
 		assertEquals("_-x|LXR1", nick("-x"));

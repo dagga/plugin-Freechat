@@ -88,7 +88,9 @@ public final class IrcNicks {
 
 	/**
 	 * Makes a WoT nickname fit before the {@code |}:
-	 * - accents are removed, for example an acute e becomes e;
+	 * - accents are removed, for example an acute e becomes e, and compatibility characters
+	 *   become what they stand for, for example a fullwidth A becomes A and the fi ligature fi
+	 *   (Unicode NFKD);
 	 * - every other character which a nickname cannot hold, {@code |} and spaces included,
 	 *   becomes {@code _}, one per character;
 	 * - a leading digit or {@code -}, which cannot start a nickname, gets a {@code _} before it;
@@ -99,7 +101,7 @@ public final class IrcNicks {
 	public static String nicknamePart(String nickname) {
 		if(nickname == null || nickname.isEmpty())
 			return String.valueOf(REPLACEMENT);
-		String decomposed = Normalizer.normalize(nickname, Normalizer.Form.NFD);
+		String decomposed = Normalizer.normalize(nickname, Normalizer.Form.NFKD);
 		StringBuilder result = new StringBuilder(decomposed.length());
 		for(int i = 0; i < decomposed.length(); ) {
 			int codePoint = decomposed.codePointAt(i);
