@@ -994,9 +994,16 @@ final class IrcSession {
 			return;
 		}
 		StringBuilder whole = new StringBuilder();
+		// With echo-message the client gets all of its messages back: nothing to remember.
+		final boolean echo = capabilities.contains(ECHO_MESSAGE);
+		final List<Sent> parted = new ArrayList<Sent>(parts.size());
 		for(String part : parts) {
 			whole.append(part);
-			sent.addLast(new Sent(room, part, action));
+			if(!echo) {
+				Sent s = new Sent(room, part, action);
+				parted.add(s);
+				sent.addLast(s);
+			}
 		}
 		while(sent.size() > MAX_SENT)
 			sent.removeFirst();
@@ -1005,10 +1012,15 @@ final class IrcSession {
 			@Override public void done(List<ChatMessage> result, Throwable failure) {
 				if(failure == null)
 					return;
-				for(Iterator<Sent> i = sent.iterator(); i.hasNext(); ) {
-					Sent s = i.next();
-					if(s.room.equals(room) && s.action == action)
-						i.remove();
+				// Only this call's: the others may still come back. By identity, since another
+				// call may have written the same text.
+				for(Sent s : parted) {
+					for(Iterator<Sent> i = sent.iterator(); i.hasNext(); ) {
+						if(i.next() == s) {
+							i.remove();
+							break;
+						}
+					}
 				}
 				if(kindOf(failure) == ChatException.Kind.SWITCH_PENDING && status != null
 						&& status.isSwitching()) {

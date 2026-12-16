@@ -805,6 +805,27 @@ public final class IrcServerTest {
 		assertEquals(1, count(client.received, ":alice!guest@freechat JOIN #lobby"));
 	}
 
+	/** With echo-message, nothing is kept to hide the echo: it would hide a later message. */
+	@Test public void keepsNothingToHideWithEchoMessage() throws IOException {
+		start();
+		TestIrcClient client = connect();
+		client.send("CAP LS");
+		client.send("CAP REQ :echo-message");
+		client.send("NICK alice");
+		client.send("USER guest 0 * :x");
+		client.send("CAP END");
+		client.expect(" 376 ");
+		client.send("JOIN #lobby");
+		client.expect(" 366 alice #lobby ");
+		client.send("PRIVMSG #lobby :same");
+		client.expect(":alice!guest@freechat PRIVMSG #lobby :same");
+		client.send("CAP REQ :-echo-message");
+		client.expect(" CAP alice ACK :-echo-message");
+		// The same text from another interface is not this client's echo.
+		service.sendMessage(LOBBY, "same", false).join();
+		client.expect(":alice!guest@freechat PRIVMSG #lobby :same");
+	}
+
 	@Test(expected = IllegalStateException.class)
 	public void startsOnce() throws IOException {
 		start();
