@@ -134,7 +134,8 @@ public final class Freechat implements FredPlugin, FredPluginThreadless, FredPlu
 	 * the IRC server, which leaves no room: the rooms stay joined for the next start. Then stops
 	 * the engine, then the transport and the client of WoT, then the engine's thread, then
 	 * writes the state: see {@link ChatEngine#terminate(Runnable)}. Then the event thread gives
-	 * the last events and stops. What failed to start is skipped, and each step runs even if one before failed.
+	 * the last events and stops. What failed to start is skipped, and each step runs even if one
+	 * before failed.
 	 */
 	@Override
 	public void terminate() {
