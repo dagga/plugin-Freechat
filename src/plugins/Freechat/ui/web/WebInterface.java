@@ -5,6 +5,7 @@ package plugins.Freechat.ui.web;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.function.Supplier;
 
 import freenet.clients.http.PageMaker;
 import freenet.clients.http.Toadlet;
@@ -13,11 +14,12 @@ import freenet.l10n.BaseL10n.LANGUAGE;
 import freenet.pluginmanager.FredPluginL10n;
 import freenet.pluginmanager.PluginRespirator;
 import plugins.Freechat.chat.ChatService;
+import plugins.Freechat.ui.IrcStatus;
 
 /**
  * The web interface of Freechat: its pages in the node's web interface, with a "Chat" menu, in
  * the spirit of Freetalk for the look and of IRC for the layout and the commands. It uses the
- * {@link ChatService} only.
+ * {@link ChatService} only, and shows the {@link IrcStatus} which the plugin gives.
  *
  * The plugin creates it once the service runs, calls {@link #register()}, and calls
  * {@link #unregister()} when it stops. Every page needs full access to the node, and every
@@ -48,6 +50,7 @@ public final class WebInterface {
 
 	private final PluginRespirator pluginRespirator;
 	private final ChatService service;
+	private final Supplier<IrcStatus> ircStatus;
 	/** The log of the pages registered, new at each {@link #register()}: see there. */
 	private EventLog log;
 	private Toadlet[] toadlets;
@@ -69,11 +72,17 @@ public final class WebInterface {
 		}
 	};
 
-	public WebInterface(PluginRespirator pluginRespirator, ChatService service) {
-		if(pluginRespirator == null || service == null)
+	/**
+	 * @param ircStatus How the local IRC server runs now. It must answer at once: the pages ask
+	 *     it each time they are shown.
+	 */
+	public WebInterface(PluginRespirator pluginRespirator, ChatService service,
+			Supplier<IrcStatus> ircStatus) {
+		if(pluginRespirator == null || service == null || ircStatus == null)
 			throw new NullPointerException();
 		this.pluginRespirator = pluginRespirator;
 		this.service = service;
+		this.ircStatus = ircStatus;
 	}
 
 	/** Adds the pages and the menu to the node's web interface. */
@@ -87,7 +96,7 @@ public final class WebInterface {
 		Actions actions = new Actions(service, log, formPassword);
 
 		PageToadlet rooms = new PageToadlet(PATH,
-			new RoomListPage(service, log, actions, formPassword), null);
+			new RoomListPage(service, log, actions, formPassword, ircStatus), null);
 		PageToadlet room = new PageToadlet(ROOM_PATH,
 			new RoomPage(service, log, actions, formPassword), rooms);
 		PageToadlet identity = new PageToadlet(IDENTITY_PATH,
