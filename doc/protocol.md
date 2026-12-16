@@ -141,6 +141,8 @@ Only the active own identity publishes (section 7.2).
 - an edition with `Presence=leaving`;
 - or **25 min** (*initial*) without any edition: about 2 missed presence editions.
 
+**Old editions.** An edition whose `Time` is more than 25 min before its reception is old: for example the latest edition of a member who left long ago, which the first request of section 6.1 finds, or the editions which the node catches up with after it was off. An old edition does not make its author present, and its `Seen` entries are ignored. In the same way, a message whose `Time` is more than 25 min before its reception is not shown, but its number counts as shown (4.3): it is a message repeated by an edition which the node reads for the first time. An old edition still counts for the topic and for the members known in the room (6.1).
+
 **Requests.** For each member present, the node requests the next edition itself. It does not rely on fred's background polling of the USK (30 min, doubled after each empty round).
 
 - Every **20 to 30 s**, at random, while the room is active: a message was received or sent in the last 5 min (*initial*).
@@ -149,7 +151,7 @@ Only the active own identity publishes (section 7.2).
 
 A request for an edition that does not exist yet fails at once. It leaves ULPR entries on its path, and these offer the edition as soon as it is inserted. Requesting again within about 14 min keeps them alive.
 
-**Topic.** The topic of a room is the one with the latest `TopicTime` among the editions received, and the one received last if several have the same `TopicTime`. It carries no authority.
+**Topic.** The topic of a room is the one with the latest `TopicTime` among the editions received, and the one received last if several have the same `TopicTime`. A topic which the later editions of the same member repeat keeps the moment it was first received: otherwise two topics of the same minute would take turns. It carries no authority.
 
 **Order.** Messages are shown by their `Time`, then in the order of reception within the same minute.
 
@@ -177,7 +179,7 @@ A node must notice that a member joined, without following everybody at the rate
 
 | Members | Interval |
 |---|---|
-| **Known in the room:** an edition of them in this room was received in the last 30 days | 10 min ± 1 min (*initial*) |
+| **Known in the room:** an edition of them in this room, with a `Time` in the last 30 days, was received | 10 min ± 1 min (*initial*) |
 | **Others:** every identity with the context `Freechat` and a Score of 0 or more, according to the active identity | 60 min ± 6 min (*initial*) |
 
 - **Known members:** polling every 10 min keeps the ULPR entries alive (about 14 min). The first edition of a known member who joins therefore reaches the node within about 20 s, as for a present member.
@@ -186,10 +188,10 @@ A node must notice that a member joined, without following everybody at the rate
 
 **Members seen by the others.** An edition may list, in `Seen.<j>`, the IDs of the members which the author's node sees present in the room. It lists the most recent arrivals first, then the others in turn from one edition to the next, within the space left (section 4.1).
 
-When a node reads an ID it does not follow yet:
+When a node reads the ID of a member which it does not see present in the room:
 
-- it asks WoT for the identity;
-- if that identity has the context `Freechat` and a Score of 0 or more, the node requests its next edition at once;
+- if the identity is not among those it polls yet, the node asks WoT for it, and goes on only if the identity has the context `Freechat` and a Score of 0 or more;
+- the node requests the member's next edition at once, unless it requested it in the last 20 s: the `Seen` lists of all the members present repeat the ID in each of their editions;
 - the identity becomes present when one of its own editions says so, never because of the list alone.
 
 One node noticing a newcomer is therefore enough: its next edition makes the other nodes request the newcomer's editions within about 20 s.
