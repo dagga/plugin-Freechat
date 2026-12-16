@@ -589,6 +589,128 @@ public final class RoomReaderTest {
 			listener.take());
 	}
 
+	// Across restarts ------------------------------------------------------------------------
+
+	/** Stops as the node would: terminates the reader, then closes the store. */
+	private void stop() throws IOException {
+		reader.terminate();
+		executor.runReady();
+		store.close();
+	}
+
+	/** Opens the store again from its directory, and starts a new reader with it. */
+	private void startAgain(Member... accepted) throws IOException {
+		store = new StateStore(directoryFile);
+		reader = new RoomReader(executor, fetcher, lookups, directory, store, new Random(43),
+			listener, flushJobs::add);
+		reader.start();
+		executor.runReady();
+		directory.lastMemberReply().complete(identities(VIEW.id, accepted));
+		executor.runReady();
+	}
+
+	@Test
+	public void repeatedMessagesAreNotShownAgainAfterARestart() throws IOException {
+		alicePresent();
+		fetched(ALICE, here(message(0, nowSeconds(), "zero"), message(1, nowSeconds(), "one")));
+		assertEquals(Arrays.asList("message #hyphanet alice 0 zero",
+			"message #hyphanet alice 1 one"), listener.take());
+		assertEquals(1, store.getKnownMember(ROOM.toString(), ALICE.id)
+			.getHighestMessageRead());
+		notFound(ALICE);
+		stop();
+		startAgain(ALICE);
+		executor.advance(RoomReader.FIRST_KNOWN_POLL_SPREAD);
+		assertEquals(7, onlyFetch(ALICE).edition);
+		fetched(ALICE, here(message(0, nowSeconds(), "zero"), message(1, nowSeconds(), "one"),
+			message(2, nowSeconds(), "two")));
+		assertEquals(Arrays.asList("joined #hyphanet alice", "message #hyphanet alice 2 two"),
+			listener.take());
+		assertEquals(2, store.getKnownMember(ROOM.toString(), ALICE.id)
+			.getHighestMessageRead());
+	}
+
+	@Test
+	public void highestMessageReadOfAMemberUnknownToTheStoreIsRecordedLater() {
+		start(BOB);
+		executor.advance(RoomReader.OTHER_INTERVAL);
+		found(BOB, 2);
+		long old = nowSeconds() - TimeUnit.DAYS.toSeconds(40);
+		// Too old to be recorded: the store does not know Bob, so his number is not recorded.
+		fetched(BOB, edition(old, Presence.HERE, null, Arrays.asList(message(3, old, "old")),
+			Collections.<String>emptyList()));
+		assertNull(store.getKnownMember(ROOM.toString(), BOB.id));
+		// The next edition repeats the message: not shown, but its number is recorded now.
+		fetched(BOB, here(message(3, old, "old")));
+		assertEquals(Arrays.asList("joined #hyphanet bob"), listener.take());
+		KnownMember known = store.getKnownMember(ROOM.toString(), BOB.id);
+		assertEquals(3, known.getLastEdition());
+		assertEquals(3, known.getHighestMessageRead());
+	}
+
+	@Test
+	public void emptyLookupIsRememberedForADayAcrossARestart() throws IOException {
+		start(BOB);
+		executor.advance(RoomReader.OTHER_INTERVAL);
+		Lookup lookup = onlyLookup(BOB);
+		assertEquals(0, lookup.edition);
+		long lookupTime = executor.currentTimeMillis();
+		lookup.answered = true;
+		lookup.callback.onNoneFound();
+		executor.runReady();
+		assertEquals(lookupTime, store.getNoEditionFoundTime(ROOM.toString(), BOB.id));
+		stop();
+		executor.advance(12 * TimeUnit.HOURS.toMillis(1));
+		startAgain(BOB);
+		// At the first poll, within OTHER_INTERVAL: edition 0, without a lookup.
+		executor.advance(RoomReader.OTHER_INTERVAL);
+		assertEquals(0, onlyFetch(BOB).edition);
+		assertTrue(lookups.pending(BOB, ROOM).isEmpty());
+		// Looked up again a day after the lookup which found nothing, not after the restart.
+		idle(lookupTime + RoomReader.LOOKUP_REFRESH - executor.currentTimeMillis() - 1);
+		assertTrue(lookups.pending(BOB, ROOM).isEmpty());
+		idle(RoomReader.OTHER_INTERVAL + RoomReader.OTHER_JITTER + 1);
+		assertEquals(0, onlyLookup(BOB).edition);
+	}
+
+	@Test
+	public void emptyLookupOlderThanADayIsForgottenAfterARestart() throws IOException {
+		start(BOB);
+		executor.advance(RoomReader.OTHER_INTERVAL);
+		Lookup lookup = onlyLookup(BOB);
+		lookup.answered = true;
+		lookup.callback.onNoneFound();
+		executor.runReady();
+		stop();
+		executor.advance(RoomReader.LOOKUP_REFRESH);
+		startAgain(BOB);
+		// The store still has it, but the reader does not trust it any more.
+		assertTrue(store.getNoEditionFoundTime(ROOM.toString(), BOB.id) != StateStore.NO_TIME);
+		int fetches = fetcher.requests.size();
+		executor.advance(RoomReader.OTHER_INTERVAL);
+		assertEquals(0, onlyLookup(BOB).edition);
+		assertEquals(fetches, fetcher.requests.size());
+	}
+
+	@Test
+	public void lookupFromALaterEditionWhichFindsNothingIsNotRecorded() {
+		start(BOB);
+		executor.advance(RoomReader.OTHER_INTERVAL);
+		found(BOB, 2);
+		// Too old to be recorded: the store does not know Bob.
+		fetched(BOB, edition(nowSeconds() - TimeUnit.DAYS.toSeconds(40), Presence.HERE, null,
+			Collections.<Message>emptyList(), Collections.<String>emptyList()));
+		assertNull(store.getKnownMember(ROOM.toString(), BOB.id));
+		idle(RoomReader.LOOKUP_REFRESH + RoomReader.OTHER_INTERVAL + RoomReader.OTHER_JITTER);
+		Lookup lookup = onlyLookup(BOB);
+		assertEquals(3, lookup.edition);
+		lookup.answered = true;
+		lookup.callback.onNoneFound();
+		executor.runReady();
+		// Bob published in the room: a restart must not start from his edition 0.
+		assertEquals(StateStore.NO_TIME, store.getNoEditionFoundTime(ROOM.toString(), BOB.id));
+	}
+
 	// Discovery ------------------------------------------------------------------------------
 
 	@Test
