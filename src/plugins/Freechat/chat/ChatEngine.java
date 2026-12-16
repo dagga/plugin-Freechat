@@ -143,6 +143,9 @@ public final class ChatEngine implements ChatService {
 	private boolean deferring = false;
 	private final List<Event> deferred = new ArrayList<Event>();
 
+	/** While set, no statusChanged is given: a switch starts. */
+	private boolean statusHeld = false;
+
 	private boolean publisherStarted = false;
 
 	/** Every own identity of the node which WoT listed, and the ones the store named. */
@@ -167,7 +170,8 @@ public final class ChatEngine implements ChatService {
 	private final Set<ChatStatus.Problem> engineProblems =
 		EnumSet.noneOf(ChatStatus.Problem.class);
 
-	/** The status as last told, null before the start. */
+	/** The status as last told, null before the start: only its identities, switch and
+	 *  problems are compared. */
 	private ChatStatus lastStatus;
 
 	/** The failures in a row of the request of the view identity's keys at startup. */
@@ -320,7 +324,7 @@ public final class ChatEngine implements ChatService {
 				if(pendingSwitch != null)
 					ownIdentities.add(pendingSwitch.getPreviousIdentity());
 				reader.start();
-				lastStatus = status();
+				lastStatus = status(0);
 				if(view == null)
 					startPublisher(null);
 				else
@@ -432,7 +436,7 @@ public final class ChatEngine implements ChatService {
 		return submit("getStatus", new Operation<ChatStatus>() {
 			@Override public void run(Reply<ChatStatus> reply) {
 				refreshStatus();
-				reply.complete(status());
+				reply.complete(status(0));
 			}
 		});
 	}
@@ -504,17 +508,10 @@ public final class ChatEngine implements ChatService {
 							throw new ChatException(ChatException.Kind.NO_FREECHAT_CONTEXT,
 								"The identity lacks the Freechat context: " + identityID);
 						choose(chosen);
-						reply.complete(status());
+						refreshStatus();
+						reply.complete(status(0));
 					}
 				}, reply);
-			}
-		});
-	}
-
-	@Override public CompletableFuture<List<RoomName>> getJoinedRooms() {
-		return submit("getJoinedRooms", new Operation<List<RoomName>>() {
-			@Override public void run(Reply<List<RoomName>> reply) {
-				reply.complete(new ArrayList<RoomName>(rooms.keySet()));
 			}
 		});
 	}
@@ -646,14 +643,6 @@ public final class ChatEngine implements ChatService {
 		});
 	}
 
-	@Override public CompletableFuture<Set<ChatMember>> getIgnored() {
-		return submit("getIgnored", new Operation<Set<ChatMember>>() {
-			@Override public void run(Reply<Set<ChatMember>> reply) {
-				reply.complete(ignoredMembers());
-			}
-		});
-	}
-
 	@Override public CompletableFuture<Void> ignore(String identityID) {
 		return changeIgnored(identityID, true);
 	}
@@ -762,16 +751,23 @@ public final class ChatEngine implements ChatService {
 	/** Makes the identity the one in use: see the class and the interface. */
 	private void choose(OwnIdentity chosen) throws IOException {
 		String previous = store.getViewIdentity();
-		if(publisherStarted) {
-			if(chosen.getID().equals(previous))
-				return; // Changes nothing, the interface says.
-			publisher.switchIdentity(chosen);
-		} else {
-			// The keys of the view identity are not known yet: start with the chosen one.
-			if(!chosen.getID().equals(previous))
-				store.switchIdentity(chosen.getID(), random);
-			startPublisher(chosen);
+		if(publisherStarted && chosen.getID().equals(previous))
+			return; // Changes nothing, the interface says.
+		// The status follows what the publisher tells of the switch: failures, then presences.
+		statusHeld = true;
+		try {
+			if(publisherStarted) {
+				publisher.switchIdentity(chosen);
+			} else {
+				// The keys of the view identity are not known yet: start with the chosen one.
+				if(!chosen.getID().equals(previous))
+					store.switchIdentity(chosen.getID(), random);
+				startPublisher(chosen);
+			}
+		} finally {
+			statusHeld = false;
 		}
+		refreshStatus();
 		if(previous != null)
 			ownIdentities.add(previous);
 		ownIdentities.add(chosen.getID());
@@ -937,7 +933,6 @@ public final class ChatEngine implements ChatService {
 		if(renamedAny) {
 			for(Map.Entry<RoomName, RoomData> entry : rooms.entrySet())
 				updateTopic(entry.getKey(), entry.getValue());
-			refreshStatus();
 		}
 	}
 
@@ -950,25 +945,39 @@ public final class ChatEngine implements ChatService {
 
 	// Views ------------------------------------------------------------------------------------
 
-	private ChatStatus status() {
+	/**
+	 * The status as of now.
+	 *
+	 * @param ahead 0 for a snapshot after the last event, 1 for the status of the next event.
+	 */
+	private ChatStatus status(int ahead) {
 		String view = store.getViewIdentity();
-		String publishing = store.getPublishingIdentity();
 		PendingSwitch pendingSwitch = store.getPendingSwitch();
 		Set<ChatStatus.Problem> problems = EnumSet.noneOf(ChatStatus.Problem.class);
 		problems.addAll(readerProblems);
 		problems.addAll(engineProblems);
-		return new ChatStatus(session, view == null ? null : member(view),
-			publishing == null || pendingSwitch != null ? null : member(publishing),
-			pendingSwitch == null ? null : member(pendingSwitch.getPreviousIdentity()),
-			pendingSwitch == null ? -1 : pendingSwitch.getEarliestPublishTime(), problems);
+		// The members first: a member new to the names may rename others, with events.
+		ChatMember viewMember = view == null ? null : member(view);
+		ChatMember previous = pendingSwitch == null ? null
+			: member(pendingSwitch.getPreviousIdentity());
+		Set<ChatMember> ignored = ignoredMembers();
+		// Outside a switch, the view identity is the one which publishes.
+		return new ChatStatus(session, lastSeq + ahead, viewMember,
+			pendingSwitch == null ? viewMember : null, previous,
+			pendingSwitch == null ? -1 : pendingSwitch.getEarliestPublishTime(), problems,
+			new ArrayList<RoomName>(rooms.keySet()), ignored);
 	}
 
-	/** Tells the listeners if the status changed since they were last told. */
+	/**
+	 * Tells the listeners with statusChanged if the identities, the switch or the problems
+	 * changed since they were last told; the rooms and the ignored members have their own
+	 * events. Not while the events of a join or part are held, nor while a switch starts.
+	 */
 	private void refreshStatus() {
-		if(lastStatus == null)
-			return; // Not started.
-		final ChatStatus status = status();
-		if(status.equals(lastStatus))
+		if(lastStatus == null || deferring || statusHeld || eventsClosed)
+			return;
+		final ChatStatus status = status(1);
+		if(sameIdentitiesAndProblems(status, lastStatus))
 			return;
 		lastStatus = status;
 		emit(new Event() {
@@ -976,6 +985,13 @@ public final class ChatEngine implements ChatService {
 				listener.statusChanged(seq, status);
 			}
 		});
+	}
+
+	private static boolean sameIdentitiesAndProblems(ChatStatus a, ChatStatus b) {
+		return Objects.equals(a.getViewIdentity(), b.getViewIdentity())
+			&& Objects.equals(a.getPublishingIdentity(), b.getPublishingIdentity())
+			&& Objects.equals(a.getPreviousIdentity(), b.getPreviousIdentity())
+			&& a.getSwitchTime() == b.getSwitchTime() && a.getProblems().equals(b.getProblems());
 	}
 
 	/** A snapshot of the room, taken after the events up to {@link #lastSeq}. */
@@ -1188,14 +1204,22 @@ public final class ChatEngine implements ChatService {
 		}
 	}
 
-	/** Keeps the IDs of the messages which the reader still keeps, and forgets the others. */
+	/**
+	 * Keeps the IDs of the messages which the reader still keeps, and forgets the others. The
+	 * reader's state leaves out the messages of the members ignored now, which it keeps all the
+	 * same: their IDs are kept too, so that they show with the same IDs if the member is
+	 * unignored, unless they are too many.
+	 */
 	private void forgetDropped(RoomName room, RoomData data) {
 		ReadRoomState state = reader.getRoomState(room).getNow(null);
-		Set<IncomingMessage> kept = Collections.newSetFromMap(
+		final Set<IncomingMessage> kept = Collections.newSetFromMap(
 			new HashMap<IncomingMessage, Boolean>());
 		if(state != null)
 			kept.addAll(state.getMessages());
-		data.received.keySet().retainAll(kept);
+		data.received.keySet().removeIf(message -> !kept.contains(message)
+			&& !store.isIgnored(message.getAuthor()));
+		if(data.received.size() > 2 * RoomReader.MAX_KEPT_MESSAGES)
+			data.received.keySet().retainAll(kept);
 	}
 
 	// Events of the publisher ------------------------------------------------------------------
