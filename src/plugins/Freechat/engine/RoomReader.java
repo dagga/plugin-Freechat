@@ -6,9 +6,11 @@ package plugins.Freechat.engine;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -17,7 +19,10 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 
 import freenet.keys.FreenetURI;
 import freenet.support.Logger;
@@ -29,12 +34,14 @@ import plugins.Freechat.protocol.Message;
 import plugins.Freechat.protocol.Presence;
 import plugins.Freechat.protocol.RoomName;
 import plugins.Freechat.store.KnownMember;
+import plugins.Freechat.store.PendingSwitch;
 import plugins.Freechat.store.StateStore;
 import plugins.Freechat.transport.Cancellable;
 import plugins.Freechat.transport.EditionFetcher;
 import plugins.Freechat.transport.LatestEditionLookup;
 import plugins.Freechat.transport.TransportFailure;
 import plugins.Freechat.wot.Identity;
+import plugins.Freechat.wot.OwnIdentity;
 import plugins.Freechat.wot.WoTException;
 
 /**
@@ -45,31 +52,44 @@ import plugins.Freechat.wot.WoTException;
  * <h3>Whom it reads</h3>
  * The members which the view identity of the {@link StateStore} accepts: WoT's list of the
  * identities with the context Freechat and a Score of 0 or more (section 2), refreshed every
- * {@link #MEMBER_LIST_REFRESH}, plus those read in {@code Seen} entries which WoT accepts. Each
- * of them is read in every room, at a rate which depends on what the node knows of it there:
+ * {@link #MEMBER_LIST_REFRESH}, plus those read in {@code Seen} entries which WoT accepts. No own
+ * identity of the node is ever read (section 7.2). Each member is read in every room, at a rate
+ * which depends on what the node knows of it there:
  * <ul>
  * <li>present (section 6): every {@link #PRESENT_ACTIVE_MIN} to {@link #PRESENT_ACTIVE_MAX}
  *     while the room is active, a message received or sent in the last
  *     {@link #ACTIVE_ROOM_WINDOW}, else every {@link #PRESENT_IDLE_MIN} to
  *     {@link #PRESENT_IDLE_MAX};</li>
  * <li>known in the room, an edition with a Time in the last 30 days (section 6.1): every
- *     {@link #KNOWN_INTERVAL} &plusmn; {@link #KNOWN_JITTER}; the first request within
- *     {@link #FIRST_KNOWN_POLL_SPREAD} after the member list arrives;</li>
- * <li>the others: every {@link #OTHER_INTERVAL} &plusmn; {@link #OTHER_JITTER}, the first one at
- *     a random phase within {@link #OTHER_INTERVAL}.</li>
+ *     {@link #KNOWN_INTERVAL} &plusmn; {@link #KNOWN_JITTER};</li>
+ * <li>the others: every {@link #OTHER_INTERVAL} &plusmn; {@link #OTHER_JITTER}.</li>
  * </ul>
- * A request finds the next edition, which is requested again at once: the reader catches up
- * with all the editions it missed. Otherwise, the next request waits for the interval. The first
- * request of a member never read in a room is a {@link LatestEditionLookup}. A member which is
- * not present is also looked up again, from its next edition, once per {@link #LOOKUP_REFRESH}:
- * if that edition is lost, the date hints still find its later ones.
+ * When the reader starts or joins a room, the first requests of the known members are spread
+ * over {@link #FIRST_KNOWN_POLL_SPREAD}, and those of the others at a random phase of their
+ * interval. Members added later, for example after a switch of view identity, start at a random
+ * phase of their interval: the switch must not show in the requests (section 7.2).
+ *
+ * <h3>Editions</h3>
+ * An edition found is followed at once by a request of the next one: the reader catches up. The
+ * first request of a member never read in a room is a {@link LatestEditionLookup}, and so is the
+ * first one after a restart if the last edition read is older than {@link #MAX_AGE}, or after an
+ * old edition found while catching up: the reader jumps to the latest edition rather than
+ * reading every edition it missed. A member which is not present is looked up again once per
+ * {@link #LOOKUP_REFRESH}.
+ *
+ * A lost edition must not hide a member (section 6, "Lost editions"). When a present member
+ * published nothing for {@link #SILENCE_PROBE}, or when a request started by a {@code Seen}
+ * entry finds nothing, the edition after the awaited one is requested once. When a member
+ * expires, it is looked up from that edition. After a jump, the editions skipped are read newest
+ * first, at most {@link #MAX_GAP_FILL}, while they are current and message numbers are missing.
  *
  * <h3>Threads</h3>
  * Every change of the state happens in a job of the {@link EngineExecutor}; the callbacks of
  * the transport and of WoT only queue jobs. The methods which change something queue a job too,
- * and may be called from any thread. {@link #presentMembers(RoomName)} and
- * {@link #recentArrivals(RoomName)} must be called on the executor's thread, as the publishing
- * side does. {@link #getRoomState(RoomName)} may be called from any thread.
+ * and may be called from any thread. {@link #presentMembers(RoomName)} must be called on the
+ * executor's thread, as the publishing side does. {@link #getRoomState(RoomName)} may be called
+ * from any thread. The known members are written to the disk on another thread, see
+ * {@link #terminate()}.
  *
  * <h3>Anonymity</h3>
  * Reading publishes nothing. The polls of the members not present start at random phases, and
@@ -89,19 +109,34 @@ public final class RoomReader {
 	public static final long OTHER_INTERVAL = TimeUnit.MINUTES.toMillis(60);
 	public static final long OTHER_JITTER = TimeUnit.MINUTES.toMillis(6);
 
-	/** The first requests of the members known in a room are spread over this delay, so that
-	 *  joining a room or starting does not send them all at the same moment. */
+	/** When the reader starts or joins a room, the first requests of the members known there
+	 *  are spread over this delay. */
 	public static final long FIRST_KNOWN_POLL_SPREAD = TimeUnit.MINUTES.toMillis(1);
 
 	/** A room is active while a message was received or sent in it within this delay. */
 	public static final long ACTIVE_ROOM_WINDOW = TimeUnit.MINUTES.toMillis(5);
 
-	/** A member without a new edition for this long is no longer present (section 6). */
+	/** A member is present until this long after the Time of its last edition, or after its
+	 *  reception if earlier (section 6). */
 	public static final long MEMBER_EXPIRY = StateStore.MEMBER_EXPIRY;
 
 	/** An edition or a message whose Time is older than this at its reception is old: it does
 	 *  not make its author present, nor is the message shown (section 6, "Old editions"). */
 	public static final long MAX_AGE = TimeUnit.MINUTES.toMillis(25);
+
+	/** A present member which published nothing for this long, more than the 10 &plusmn; 1 min
+	 *  of its presence editions, may have lost an edition: the next one is probed. */
+	public static final long SILENCE_PROBE = TimeUnit.MINUTES.toMillis(12);
+
+	/** A request started by a Seen entry which finds nothing probes the next edition at most
+	 *  once per this delay. */
+	public static final long PROBE_MIN_GAP = TimeUnit.MINUTES.toMillis(10);
+
+	/** At most this many editions skipped by a jump are read back. */
+	public static final int MAX_GAP_FILL = 8;
+
+	/** At most this many missing message numbers are remembered per member. */
+	public static final int MAX_MISSING = 64;
 
 	/** How often the list of members is asked to WoT. The members which are not present are
 	 *  polled every 10 to 60 min, so a fresher list would not be read sooner. */
@@ -110,7 +145,15 @@ public final class RoomReader {
 	/** How soon the list of members is asked again after WoT failed to give it. */
 	public static final long MEMBER_LIST_RETRY = TimeUnit.MINUTES.toMillis(2);
 
-	/** A lookup which did not end by then is stopped. */
+	/** How soon the list is asked again when WoT does not know the view identity. */
+	public static final long VIEW_UNKNOWN_RETRY = TimeUnit.MINUTES.toMillis(10);
+
+	/** WoT busy or timing out is a problem only once it lasts this long, or for
+	 *  {@link #WOT_GRACE_TRIES} requests in a row: WoT is busy while it computes scores. */
+	public static final long WOT_GRACE = TimeUnit.MINUTES.toMillis(5);
+	public static final int WOT_GRACE_TRIES = 3;
+
+	/** A lookup which did not end by then is stopped. The publishing side uses the same. */
 	public static final long LOOKUP_TIMEOUT = TimeUnit.MINUTES.toMillis(5);
 
 	/** A member which is not present is looked up again after this delay, see the class. */
@@ -120,6 +163,12 @@ public final class RoomReader {
 	 *  (section 6.1): every edition of every member present repeats the list. */
 	public static final long SEEN_MIN_GAP = TimeUnit.SECONDS.toMillis(20);
 
+	/** At most this many Seen entries of an edition start a request (section 6.1). */
+	public static final int MAX_SEEN_PER_EDITION = 2;
+
+	/** At most this many Seen entries start a request per room and minute (section 6.1). */
+	public static final int MAX_SEEN_PER_ROOM_MINUTE = 8;
+
 	/** An ID of a {@code Seen} entry which WoT does not accept, or does not know, is not asked
 	 *  again before this delay. */
 	public static final long SEEN_REJECTED_RETRY = TimeUnit.HOURS.toMillis(1);
@@ -127,20 +176,36 @@ public final class RoomReader {
 	/** An ID of a {@code Seen} entry is asked again after this delay if WoT failed. */
 	public static final long SEEN_FAILED_RETRY = TimeUnit.MINUTES.toMillis(5);
 
+	/** At most this many IDs of Seen entries are remembered as not to be asked again: the
+	 *  oldest are forgotten first. */
+	public static final int MAX_SEEN_RETRY_ENTRIES = 1024;
+
 	/** How often the members known for more than 30 days are removed from the store. */
 	public static final long PRUNE_INTERVAL = TimeUnit.DAYS.toMillis(1);
 
 	/** How many messages are kept per room, for {@link #getRoomState(RoomName)}. */
 	public static final int MAX_KEPT_MESSAGES = 200;
 
-	/** At most this many IDs are returned by {@link #recentArrivals(RoomName)}. */
-	public static final int MAX_RECENT_ARRIVALS = Edition.MAX_SEEN;
-
 	/** After this many failures in a row which may be transient, the problem
 	 *  {@link ReaderListener.Problem#NETWORK_UNREACHABLE} starts. */
 	public static final int NETWORK_FAILURE_THRESHOLD = 20;
 
 	private static final long NONE = ReaderMember.NONE;
+
+	private static final Cancellable NOTHING = new Cancellable() {
+		@Override public void cancel() {
+		}
+	};
+
+	/** What a fetch is for. */
+	private enum Step {
+		/** The edition after the last one read. */
+		NEXT,
+		/** An edition skipped by a jump, read back. */
+		GAP,
+		/** The edition after the awaited one, in case that one is lost. */
+		PROBE
+	}
 
 	private final EngineExecutor executor;
 	private final EditionFetcher fetcher;
@@ -149,9 +214,13 @@ public final class RoomReader {
 	private final StateStore store;
 	private final Random random;
 	private final ReaderListener listener;
+	private final Executor flushExecutor;
 
 	/** Set by {@link #terminate()}, on any thread: the jobs then do nothing. */
 	private volatile boolean terminated = false;
+
+	/** Whether a write of the known members runs. */
+	private final AtomicBoolean flushing = new AtomicBoolean(false);
 
 	private boolean started = false;
 
@@ -164,21 +233,35 @@ public final class RoomReader {
 	/** The identities accepted by the view identity, by ID. */
 	private final Map<String, Accepted> accepted = new HashMap<String, Accepted>();
 
+	/** The IDs of the own identities of the node, as WoT gave them in the session. */
+	private final Set<String> ownIdentities = new HashSet<String>();
+
+	/** Whether WoT gave the own identities once: until then, no Seen entry is followed. */
+	private boolean ownIdentitiesKnown = false;
+
 	private final Map<RoomName, ReaderRoom> rooms = new TreeMap<RoomName, ReaderRoom>();
 
 	/** The IDs of {@code Seen} entries asked to WoT, with the rooms where they were seen. */
 	private final Map<String, Set<RoomName>> seenRequests = new HashMap<String, Set<RoomName>>();
 
 	/** The IDs of {@code Seen} entries not to ask WoT again before the given time. */
-	private final Map<String, Long> seenRetryTimes = new HashMap<String, Long>();
+	private final Map<String, Long> seenRetryTimes = new LinkedHashMap<String, Long>() {
+		private static final long serialVersionUID = 1L;
+
+		@Override protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
+			return size() > MAX_SEEN_RETRY_ENTRIES;
+		}
+	};
 
 	private Cancellable memberListTimer;
 	private Cancellable flushTimer;
 	private Cancellable pruneTimer;
 
-	private boolean wotProblem = false;
-	private boolean networkProblem = false;
+	private final Set<ReaderListener.Problem> problems =
+		EnumSet.noneOf(ReaderListener.Problem.class);
 	private int transientFailures = 0;
+	private int wotBusyFailures = 0;
+	private long wotBusySince = NONE;
 
 	/** The order of the messages, topics and arrivals received. */
 	private long nextSequence = 0;
@@ -201,6 +284,19 @@ public final class RoomReader {
 	public RoomReader(EngineExecutor executor, EditionFetcher fetcher,
 			LatestEditionLookup lookup, MemberDirectory directory, StateStore store, Random random,
 			ReaderListener listener) {
+		this(executor, fetcher, lookup, directory, store, random, listener, new Executor() {
+			@Override public void execute(Runnable command) {
+				Thread thread = new Thread(command, "Freechat members flush");
+				thread.setDaemon(true);
+				thread.start();
+			}
+		});
+	}
+
+	/** @param flushExecutor Runs the writes of the known members, off the engine's thread. */
+	RoomReader(EngineExecutor executor, EditionFetcher fetcher, LatestEditionLookup lookup,
+			MemberDirectory directory, StateStore store, Random random, ReaderListener listener,
+			Executor flushExecutor) {
 		this.executor = Objects.requireNonNull(executor);
 		this.fetcher = Objects.requireNonNull(fetcher);
 		this.lookup = Objects.requireNonNull(lookup);
@@ -208,6 +304,7 @@ public final class RoomReader {
 		this.store = Objects.requireNonNull(store);
 		this.random = Objects.requireNonNull(random);
 		this.listener = Objects.requireNonNull(listener);
+		this.flushExecutor = Objects.requireNonNull(flushExecutor);
 	}
 
 	// Entry points ---------------------------------------------------------------------------
@@ -215,7 +312,7 @@ public final class RoomReader {
 	/**
 	 * Starts reading the rooms of {@link StateStore#getRooms()} with the view identity of the
 	 * store, at once. Prunes the known members of the store now and every
-	 * {@link #PRUNE_INTERVAL}, and flushes them every {@link StateStore#MEMBERS_FLUSH_INTERVAL}.
+	 * {@link #PRUNE_INTERVAL}, and writes them every {@link StateStore#MEMBERS_FLUSH_INTERVAL}.
 	 * Any thread. Calls after the first one do nothing.
 	 */
 	public void start() {
@@ -248,15 +345,20 @@ public final class RoomReader {
 	}
 
 	/**
-	 * Cancels every request and timer, and stops calling the listener. Any thread. Called on
-	 * the executor's thread, it cancels them before it returns; else a job does, and the
-	 * listener is not called once the job which may run now ends.
+	 * Cancels every request and timer, and stops calling the listener. Any thread.
+	 *
+	 * Called on the executor's thread, for example from a call of the listener, it cancels them
+	 * before it returns: the rest of the current job may still update what the reader keeps in
+	 * memory, but it starts no request, no timer and no write, and calls the listener no more.
+	 * Called on another thread, a job cancels them, and the listener is not called after the
+	 * job which may run at that moment.
 	 *
 	 * The reader owns neither the transport, nor the executor, nor the store. The plugin
 	 * terminates them after it: {@code reader.terminate()}, then the transport's
 	 * {@code terminate()}, which cancels the requests too if the job could not run, then
-	 * {@link EngineExecutor#shutdown()}, which drops the timers, then {@link StateStore#close()},
-	 * which writes the known members.
+	 * {@link EngineExecutor#shutdown()}, which drops the timers, then {@link StateStore#close()}.
+	 * A write of the known members which runs at that moment may finish: the store serializes
+	 * its writes, so close() waits for it, then writes what changed since.
 	 */
 	public void terminate() {
 		terminated = true;
@@ -301,10 +403,11 @@ public final class RoomReader {
 
 	/**
 	 * The view identity of the store may have changed, by a switch (section 7.2). If it did,
-	 * reading restarts from nothing with the trust view of the new one: every member present is
-	 * left with {@link ReaderListener.Departure#NOT_ACCEPTED}, the topics are cleared, and the
-	 * messages kept are dropped. Any thread. The reader also notices a change at its next
-	 * refresh of the member list.
+	 * the list of members of the new one is asked to WoT. Meanwhile, the reader goes on reading
+	 * as before; then it stops reading the members which the new one does not accept
+	 * ({@link ReaderListener.Departure#NOT_ACCEPTED}), and starts reading the new ones at a
+	 * random phase. Nothing else changes: no burst of requests shows the moment of the switch.
+	 * Any thread. The reader also notices a change at its next refresh of the member list.
 	 */
 	public void viewIdentityChanged() {
 		post(new Runnable() {
@@ -349,7 +452,8 @@ public final class RoomReader {
 	/**
 	 * The other members present in a room, the latest arrival first: everyone the node sees
 	 * present, ignored members included, since the ignore list is local and must not change
-	 * what the node publishes. Empty if the user is not in the room. Executor's thread only.
+	 * what the node publishes. Never an own identity of the node. Empty if the user is not in
+	 * the room. Executor's thread only.
 	 */
 	public List<String> presentMembers(RoomName room) {
 		checkEngineThread();
@@ -357,21 +461,11 @@ public final class RoomReader {
 		if(state == null)
 			return Collections.emptyList();
 		List<String> ids = new ArrayList<String>();
-		for(ReaderMember member : state.presentMembers())
-			ids.add(member.id);
+		for(ReaderMember member : state.presentMembers()) {
+			if(!isOwnIdentity(member.id))
+				ids.add(member.id);
+		}
 		return ids;
-	}
-
-	/**
-	 * The latest arrivals in a room, for the {@code Seen} entries of the next edition (section
-	 * 6.1): the first {@link #MAX_RECENT_ARRIVALS} of {@link #presentMembers(RoomName)}, the
-	 * latest arrival first. The publishing side lists them first, then the others in turn.
-	 * Executor's thread only.
-	 */
-	public List<String> recentArrivals(RoomName room) {
-		List<String> present = presentMembers(room);
-		return present.size() <= MAX_RECENT_ARRIVALS ? present
-			: new ArrayList<String>(present.subList(0, MAX_RECENT_ARRIVALS));
 	}
 
 	/**
@@ -379,7 +473,8 @@ public final class RoomReader {
 	 * events of the listener, which are told before or after it, never during it. Any thread;
 	 * on the executor's thread, the future is complete when this returns. A caller on another
 	 * thread should wait with a timeout: the future never completes once the executor is shut
-	 * down.
+	 * down. Its continuations run on the executor's thread unless they are given with the
+	 * {@code *Async} methods of {@link CompletableFuture}: they must not block it.
 	 *
 	 * @return Completes with null if the user is not in the room.
 	 */
@@ -404,11 +499,8 @@ public final class RoomReader {
 			if(!store.isIgnored(message.getAuthor()))
 				messages.add(message);
 		}
-		List<String> present = new ArrayList<String>();
-		for(ReaderMember member : room.presentMembers())
-			present.add(member.id);
-		return new ReadRoomState(room.name, present, messages, chooseTopic(room),
-			isActive(room));
+		return new ReadRoomState(room.name, presentMembers(room.name), messages,
+			chooseTopic(room), isActive(room));
 	}
 
 	// Members and rooms ----------------------------------------------------------------------
@@ -418,6 +510,7 @@ public final class RoomReader {
 		rooms.put(name, room);
 		for(Accepted identity : accepted.values())
 			addMember(room, identity.identity.getID());
+		room.populated = !accepted.isEmpty();
 	}
 
 	/** Starts reading a member in a room, with a first poll as the class says. */
@@ -425,25 +518,41 @@ public final class RoomReader {
 		ReaderMember member = room.members.get(id);
 		if(member != null)
 			return member;
-		member = new ReaderMember(id);
-		KnownMember known = store.getKnownMember(room.name.toString(), id);
-		if(known != null) {
-			member.nextEdition = known.getLastEdition() + 1;
-			member.lastActive = known.getLastReceivedTime();
-			member.lastLookupTime = now();
+		member = room.former.remove(id);
+		if(member == null) {
+			member = new ReaderMember(id);
+			KnownMember known = store.getKnownMember(room.name.toString(), id);
+			if(known != null) {
+				member.nextEdition = known.getLastEdition() + 1;
+				member.lastActive = known.getLastReceivedTime();
+				member.lastLookupTime = now();
+				// Old: jump to the latest edition rather than read every one missed.
+				if(now() - known.getLastReceivedTime() > MAX_AGE)
+					member.lookupFrom = member.nextEdition;
+			}
 		}
+		member.removed = false;
 		room.members.put(id, member);
-		long delay = isKnown(member) ? randomDelay(0, FIRST_KNOWN_POLL_SPREAD)
-			: randomDelay(0, OTHER_INTERVAL);
+		long delay;
+		if(!room.populated && isKnown(member))
+			delay = randomDelay(0, FIRST_KNOWN_POLL_SPREAD);
+		else
+			delay = randomDelay(0, isKnown(member) ? KNOWN_INTERVAL : OTHER_INTERVAL);
 		schedulePoll(room, member, delay);
 		return member;
 	}
 
+	/** Stops reading a member in a room. What it read is kept for the session, in case it
+	 *  comes back. */
 	private void removeMember(ReaderRoom room, ReaderMember member,
 			ReaderListener.Departure departure) {
 		room.members.remove(member.id);
+		room.former.put(member.id, member);
 		member.removed = true;
 		member.cancelAll();
+		member.endGap();
+		member.pendingSeen = null;
+		member.fromLookup = false;
 		if(member.present) {
 			member.present = false;
 			notifyLeft(room, member, departure);
@@ -465,12 +574,36 @@ public final class RoomReader {
 			addMember(room, identity.getID());
 	}
 
+	private void reject(String id) {
+		accepted.remove(id);
+		for(ReaderRoom room : rooms.values()) {
+			ReaderMember member = room.members.get(id);
+			if(member != null)
+				removeMember(room, member, ReaderListener.Departure.NOT_ACCEPTED);
+		}
+	}
+
+	/**
+	 * Whether an ID is an own identity of the node, which must never be read: the view
+	 * identity, the identities of a pending switch, or one which WoT said is own (section 7.2).
+	 */
+	private boolean isOwnIdentity(String id) {
+		if(id.equals(viewIdentity) || ownIdentities.contains(id))
+			return true;
+		PendingSwitch pending = store.getPendingSwitch();
+		return pending != null && (id.equals(pending.getPreviousIdentity())
+			|| id.equals(pending.getTargetIdentity()));
+	}
+
 	private void requestMemberList() {
 		cancel(memberListTimer);
 		memberListTimer = null;
+		if(terminated)
+			return;
 		String view = store.getViewIdentity();
 		if(!Objects.equals(view, viewIdentity))
-			resetView(view);
+			changeView(view);
+		requestOwnIdentities();
 		if(view == null)
 			return; // viewIdentityChanged() will start.
 		final int requestGeneration = generation;
@@ -494,24 +627,51 @@ public final class RoomReader {
 		}));
 	}
 
-	private void onMemberList(long requestTime, List<Identity> list, Throwable failure) {
-		if(failure != null) {
-			Throwable cause = unwrap(failure);
-			if(cause instanceof WoTException
-					&& ((WoTException)cause).getKind() == WoTException.Kind.TERMINATED)
-				return;
-			Logger.warning(this, "Cannot get the members from WoT: " + cause);
-			if(!wotProblem) {
-				wotProblem = true;
-				notifyProblemStarted(ReaderListener.Problem.WOT_UNAVAILABLE, cause.toString());
+	private void requestOwnIdentities() {
+		CompletableFuture<List<OwnIdentity>> reply;
+		try {
+			reply = directory.getOwnIdentities();
+		} catch(RuntimeException e) {
+			reply = new CompletableFuture<List<OwnIdentity>>();
+			reply.completeExceptionally(e);
+		}
+		reply.whenComplete((list, failure) -> post(new Runnable() {
+			@Override public void run() {
+				onOwnIdentities(list, failure);
 			}
-			scheduleMemberList(MEMBER_LIST_RETRY);
+
+			@Override public String toString() {
+				return "Own identities from WoT";
+			}
+		}));
+	}
+
+	private void onOwnIdentities(List<OwnIdentity> list, Throwable failure) {
+		if(failure != null) {
+			// Asked again with the list of members. Until then, in doubt, no Seen entry is
+			// followed.
+			Logger.minor(this, "Cannot get the own identities from WoT: " + unwrap(failure));
 			return;
 		}
-		if(wotProblem) {
-			wotProblem = false;
-			notifyProblemEnded(ReaderListener.Problem.WOT_UNAVAILABLE);
+		ownIdentitiesKnown = true;
+		// Only added: an identity which was own on this node stays so for the session.
+		for(OwnIdentity identity : list)
+			ownIdentities.add(identity.getID());
+		for(String id : new ArrayList<String>(accepted.keySet())) {
+			if(isOwnIdentity(id))
+				reject(id);
 		}
+	}
+
+	private void onMemberList(long requestTime, List<Identity> list, Throwable failure) {
+		if(failure != null) {
+			onMemberListFailure(unwrap(failure));
+			return;
+		}
+		wotBusyFailures = 0;
+		wotBusySince = NONE;
+		endProblem(ReaderListener.Problem.WOT_UNAVAILABLE);
+		endProblem(ReaderListener.Problem.VIEW_IDENTITY_UNKNOWN);
 		Set<String> listed = new HashSet<String>();
 		for(Identity identity : list) {
 			if(!isAcceptable(identity))
@@ -520,22 +680,15 @@ public final class RoomReader {
 			accept(identity, requestTime);
 		}
 		// Those which WoT accepted through a Seen entry since the request stay.
-		Iterator<Map.Entry<String, Accepted>> entries = accepted.entrySet().iterator();
 		List<String> rejected = new ArrayList<String>();
-		while(entries.hasNext()) {
-			Map.Entry<String, Accepted> entry = entries.next();
-			if(!listed.contains(entry.getKey()) && entry.getValue().confirmedTime < requestTime) {
-				entries.remove();
+		for(Map.Entry<String, Accepted> entry : accepted.entrySet()) {
+			if(!listed.contains(entry.getKey()) && entry.getValue().confirmedTime < requestTime)
 				rejected.add(entry.getKey());
-			}
 		}
-		for(String id : rejected) {
-			for(ReaderRoom room : rooms.values()) {
-				ReaderMember member = room.members.get(id);
-				if(member != null)
-					removeMember(room, member, ReaderListener.Departure.NOT_ACCEPTED);
-			}
-		}
+		for(String id : rejected)
+			reject(id);
+		for(ReaderRoom room : rooms.values())
+			room.populated = true;
 		Iterator<Long> retryTimes = seenRetryTimes.values().iterator();
 		while(retryTimes.hasNext()) {
 			if(retryTimes.next() <= now())
@@ -544,8 +697,30 @@ public final class RoomReader {
 		scheduleMemberList(MEMBER_LIST_REFRESH);
 	}
 
+	private void onMemberListFailure(Throwable cause) {
+		WoTException.Kind kind = cause instanceof WoTException
+			? ((WoTException)cause).getKind() : WoTException.Kind.ERROR;
+		if(kind == WoTException.Kind.TERMINATED)
+			return;
+		Logger.warning(this, "Cannot get the members from WoT: " + cause);
+		if(kind == WoTException.Kind.UNKNOWN_OWN_IDENTITY) {
+			startProblem(ReaderListener.Problem.VIEW_IDENTITY_UNKNOWN, cause.toString());
+			scheduleMemberList(VIEW_UNKNOWN_RETRY);
+			return;
+		}
+		boolean busy = kind == WoTException.Kind.BUSY || kind == WoTException.Kind.TIMEOUT;
+		if(busy) {
+			wotBusyFailures++;
+			if(wotBusySince == NONE)
+				wotBusySince = now();
+		}
+		if(!busy || wotBusyFailures >= WOT_GRACE_TRIES || now() - wotBusySince >= WOT_GRACE)
+			startProblem(ReaderListener.Problem.WOT_UNAVAILABLE, cause.toString());
+		scheduleMemberList(MEMBER_LIST_RETRY);
+	}
+
 	private boolean isAcceptable(Identity identity) {
-		return identity.isAcceptedMember() && !identity.getID().equals(viewIdentity)
+		return identity.isAcceptedMember() && !isOwnIdentity(identity.getID())
 			&& IdentityIds.isValid(identity.getID()) && identity.getRequestURI() != null;
 	}
 
@@ -563,21 +738,18 @@ public final class RoomReader {
 		}, delay);
 	}
 
-	/** Drops everything read with the previous view identity. */
-	private void resetView(String view) {
+	/**
+	 * A new view identity: the replies of WoT for the previous one are dropped, and the
+	 * decisions about Seen entries forgotten. The members are kept until the list of the new
+	 * one arrives.
+	 */
+	private void changeView(String view) {
 		generation++;
 		viewIdentity = view;
-		accepted.clear();
 		seenRequests.clear();
 		seenRetryTimes.clear();
-		for(ReaderRoom room : rooms.values()) {
-			for(ReaderMember member : new ArrayList<ReaderMember>(room.members.values()))
-				removeMember(room, member, ReaderListener.Departure.NOT_ACCEPTED);
-			room.messages.clear();
-			room.topics.clear();
-			updateTopic(room);
-			room.lastActivity = NONE;
-		}
+		if(view != null && accepted.containsKey(view))
+			reject(view);
 	}
 
 	private void cancelEverything() {
@@ -601,13 +773,17 @@ public final class RoomReader {
 			@Override public void run() {
 				member.pollTimer = null;
 				if(!member.removed && member.request == null)
-					startRequest(room, member);
+					requestNext(room, member, false);
 			}
 
 			@Override public String toString() {
 				return "Poll " + member.id + " in #" + room.name;
 			}
 		}, delay);
+	}
+
+	private void scheduleNormalPoll(ReaderRoom room, ReaderMember member) {
+		schedulePoll(room, member, pollInterval(room, member));
 	}
 
 	/** The delay until the next poll of a member, after a request which found nothing new. */
@@ -621,45 +797,72 @@ public final class RoomReader {
 		return randomDelay(OTHER_INTERVAL - OTHER_JITTER, OTHER_INTERVAL + OTHER_JITTER);
 	}
 
-	/** Starts the next request of a member: a lookup or a fetch, see the class. */
-	private void startRequest(final ReaderRoom room, final ReaderMember member) {
-		member.cancelPoll();
-		member.cancelRequest();
-		Accepted identity = accepted.get(member.id);
-		if(identity == null)
-			return;
-		FreenetURI uri = identity.identity.getRequestURI();
-		String roomName = room.name.toString();
-		final Object token = new Object();
-		member.requestToken = token;
-		member.lastRequestStart = now();
+	/** Requests the next edition of a member, or looks it up, see the class. */
+	private void requestNext(ReaderRoom room, ReaderMember member, boolean accelerated) {
 		boolean refresh = !member.present && member.lastLookupTime != NONE
 			&& now() - member.lastLookupTime >= LOOKUP_REFRESH;
+		if(member.nextEdition < 0)
+			startLookup(room, member, 0);
+		else if(member.lookupFrom >= 0)
+			startLookup(room, member, member.lookupFrom);
+		else if(refresh)
+			startLookup(room, member, member.nextEdition);
+		else
+			startFetch(room, member, member.nextEdition, Step.NEXT, accelerated);
+	}
+
+	private void startLookup(final ReaderRoom room, final ReaderMember member, final long from) {
+		start(room, member, false, token -> lookup.lookUp(requestURI(member), roomName(room),
+			from, LOOKUP_TIMEOUT, new LookupCallback(room, member, token)));
+	}
+
+	private void startFetch(final ReaderRoom room, final ReaderMember member,
+			final long edition, final Step step, boolean accelerated) {
+		start(room, member, accelerated, token -> fetcher.fetch(requestURI(member),
+			roomName(room), edition, new FetchCallback(room, member, token, step)));
+	}
+
+	/** Starts a request of a member, unless the reader is terminated. */
+	private void start(ReaderRoom room, ReaderMember member, boolean accelerated,
+			Function<Object, Cancellable> request) {
+		member.cancelPoll();
+		member.cancelRequest();
+		if(terminated || member.removed || !accepted.containsKey(member.id))
+			return;
+		Object token = new Object();
+		member.requestToken = token;
+		member.accelerated = accelerated;
+		member.lastRequestStart = now();
 		try {
-			if(member.nextEdition < 0 || refresh) {
-				member.request = lookup.lookUp(uri, roomName, Math.max(0, member.nextEdition),
-					LOOKUP_TIMEOUT, new LookupCallback(room, member, token));
-			} else {
-				member.request = fetcher.fetch(uri, roomName, member.nextEdition,
-					new FetchCallback(room, member, token));
-			}
+			member.request = request.apply(token);
 		} catch(RuntimeException e) {
 			Logger.error(this, "Cannot request " + member.id + " in #" + room.name, e);
 			member.request = null;
 			member.requestToken = null;
-			schedulePoll(room, member, pollInterval(room, member));
+			scheduleNormalPoll(room, member);
 		}
 	}
 
+	private FreenetURI requestURI(ReaderMember member) {
+		return accepted.get(member.id).identity.getRequestURI();
+	}
+
+	private static String roomName(ReaderRoom room) {
+		return room.name.toString();
+	}
+
 	/** Runs a job for the result of a request, unless the request was replaced or dropped. */
-	private void onResult(final ReaderMember member, final Object token, final Runnable job) {
+	private void onResult(final ReaderMember member, final Object token,
+			final Function<Boolean, Void> job) {
 		post(new Runnable() {
 			@Override public void run() {
 				if(member.removed || member.requestToken != token)
 					return;
+				boolean accelerated = member.accelerated;
 				member.request = null;
 				member.requestToken = null;
-				job.run();
+				member.accelerated = false;
+				job.apply(accelerated);
 			}
 
 			@Override public String toString() {
@@ -672,43 +875,66 @@ public final class RoomReader {
 		private final ReaderRoom room;
 		private final ReaderMember member;
 		private final Object token;
+		private final Step step;
 
-		FetchCallback(ReaderRoom room, ReaderMember member, Object token) {
+		FetchCallback(ReaderRoom room, ReaderMember member, Object token, Step step) {
 			this.room = room;
 			this.member = member;
 			this.token = token;
+			this.step = step;
 		}
 
 		@Override public void onFetched(final long edition, final byte[] data) {
-			onResult(member, token, () -> onEditionFetched(room, member, edition, data));
+			onResult(member, token, accelerated -> {
+				networkAnswered();
+				if(step == Step.PROBE) {
+					// The awaited edition may be lost: read this one, then back.
+					member.gapLow = member.nextEdition;
+					member.gapHigh = edition - 1;
+					member.gapFills = 0;
+				}
+				onEditionFetched(room, member, edition, data, step == Step.GAP);
+				return null;
+			});
 		}
 
 		@Override public void onNotFound(final long edition) {
-			onResult(member, token, () -> {
+			onResult(member, token, accelerated -> {
 				networkAnswered();
-				if(member.skipTo > edition) {
-					// The lookup found a later edition: this one is lost.
-					member.nextEdition = member.skipTo;
-					member.skipTo = -1;
-					startRequest(room, member);
-				} else
-					schedulePoll(room, member, pollInterval(room, member));
+				if(step == Step.GAP) {
+					member.gapHigh = edition - 1;
+					continueGap(room, member, true);
+				} else if(step == Step.PROBE)
+					scheduleNormalPoll(room, member);
+				else
+					onCaughtUp(room, member, accelerated);
+				return null;
 			});
 		}
 
 		@Override public void onFailed(final long edition, final TransportFailure failure) {
-			onResult(member, token, () -> {
-				if(failure.isTransient()) {
+			onResult(member, token, accelerated -> {
+				if(failure.getKind() != TransportFailure.Kind.FATAL) {
+					// A collision cannot happen to a fetch: retried as a transient failure.
 					networkFailed(failure);
-				} else {
-					// Invalid or too large: the edition is dropped (section 6). Not requested at
-					// once, in case every edition fails so.
-					networkAnswered();
-					Logger.normal(RoomReader.this, "Dropped edition " + edition + " of "
-						+ member.id + " in #" + room.name + ": " + failure);
-					member.nextEdition = Math.max(member.nextEdition, edition + 1);
+					member.endGap();
+					scheduleNormalPoll(room, member);
+					return null;
 				}
-				schedulePoll(room, member, pollInterval(room, member));
+				// Invalid or too large: the edition is dropped (section 6). The next one is not
+				// requested at once, in case every edition fails so.
+				networkAnswered();
+				Logger.normal(RoomReader.this, "Dropped edition " + edition + " of "
+					+ member.id + " in #" + room.name + ": " + failure);
+				if(step == Step.GAP) {
+					member.gapHigh = edition - 1;
+					continueGap(room, member, true);
+					return null;
+				}
+				member.nextEdition = Math.max(member.nextEdition, edition + 1);
+				member.endGap();
+				scheduleNormalPoll(room, member);
+				return null;
 			});
 		}
 	}
@@ -725,79 +951,152 @@ public final class RoomReader {
 		}
 
 		@Override public void onFound(final long latestEdition) {
-			onResult(member, token, () -> {
+			onResult(member, token, accelerated -> {
 				networkAnswered();
 				found(latestEdition);
+				return null;
 			});
 		}
 
 		@Override public void onNoneFound() {
-			onResult(member, token, () -> {
+			onResult(member, token, accelerated -> {
 				networkAnswered();
 				member.lastLookupTime = now();
+				member.lookupFrom = -1;
 				if(member.nextEdition < 0)
 					member.nextEdition = 0;
-				schedulePoll(room, member, pollInterval(room, member));
+				scheduleNormalPoll(room, member);
+				return null;
 			});
 		}
 
 		@Override public void onFailed(final TransportFailure failure) {
-			onResult(member, token, () -> {
-				if(failure.isTransient())
+			onResult(member, token, accelerated -> {
+				if(failure.getKind() != TransportFailure.Kind.FATAL) {
 					networkFailed(failure);
-				else
-					Logger.normal(RoomReader.this, "Lookup of " + member.id + " in #" + room.name
-						+ " failed: " + failure);
-				schedulePoll(room, member, pollInterval(room, member));
+					scheduleNormalPoll(room, member);
+					return null;
+				}
+				// Retrying cannot help soon: no lookup before the next refresh.
+				networkAnswered();
+				Logger.normal(RoomReader.this, "Lookup of " + member.id + " in #" + room.name
+					+ " failed: " + failure);
+				member.lastLookupTime = now();
+				member.lookupFrom = -1;
+				schedulePoll(room, member, member.nextEdition < 0 ? LOOKUP_REFRESH
+					: pollInterval(room, member));
+				return null;
 			});
 		}
 
 		@Override public void onTimedOut(final long latestFoundEdition) {
-			onResult(member, token, () -> {
+			onResult(member, token, accelerated -> {
 				if(latestFoundEdition >= 0)
 					found(latestFoundEdition);
 				else
-					schedulePoll(room, member, pollInterval(room, member));
+					scheduleNormalPoll(room, member);
+				return null;
 			});
 		}
 
-		/** Requests the edition found, or the editions before it which the node did not read
-		 *  yet: section 4.3, "Gaps". */
+		/** Reads the edition found; the editions skipped are read back afterwards if needed. */
 		private void found(long latestEdition) {
 			member.lastLookupTime = now();
-			if(member.nextEdition < 0 || latestEdition <= member.nextEdition)
-				member.nextEdition = Math.max(member.nextEdition, latestEdition);
-			else
-				member.skipTo = latestEdition;
-			startRequest(room, member);
+			member.lookupFrom = -1;
+			long from = Math.max(0, member.nextEdition);
+			if(latestEdition < from) {
+				requestNext(room, member, false);
+				return;
+			}
+			if(latestEdition > from) {
+				member.gapLow = from;
+				member.gapHigh = latestEdition - 1;
+				member.gapFills = 0;
+			}
+			member.nextEdition = latestEdition;
+			member.fromLookup = true;
+			startFetch(room, member, latestEdition, Step.NEXT, false);
 		}
+	}
+
+	/**
+	 * The next edition of a member was not found: the reader caught up. It acts on the Seen
+	 * entries of the latest edition (section 6.1), and probes the edition after the awaited one
+	 * if that one may be lost.
+	 */
+	private void onCaughtUp(ReaderRoom room, ReaderMember member, boolean accelerated) {
+		List<String> seen = member.pendingSeen;
+		member.pendingSeen = null;
+		if(seen != null)
+			onSeenList(room, seen);
+		if(member.removed || member.request != null)
+			return;
+		long now = now();
+		boolean probe;
+		if(accelerated)
+			probe = member.probedAt == NONE || now - member.probedAt >= PROBE_MIN_GAP;
+		else
+			probe = member.present && member.lastNewEdition != NONE
+				&& now - member.lastNewEdition >= SILENCE_PROBE
+				&& (member.probedAt == NONE || member.probedAt < member.lastNewEdition);
+		if(probe) {
+			member.probedAt = now;
+			startFetch(room, member, member.nextEdition + 1, Step.PROBE, false);
+		} else
+			scheduleNormalPoll(room, member);
+	}
+
+	/** Goes on reading back the editions skipped, or ends and goes forward. */
+	private void continueGap(ReaderRoom room, ReaderMember member, boolean lastWasCurrent) {
+		member.gapFills++;
+		if(member.hasGap() && member.gapFills < MAX_GAP_FILL && lastWasCurrent
+				&& !member.missing.isEmpty()) {
+			startFetch(room, member, member.gapHigh, Step.GAP, false);
+			return;
+		}
+		member.endGap();
+		requestNext(room, member, false);
 	}
 
 	// Editions -------------------------------------------------------------------------------
 
 	private void onEditionFetched(ReaderRoom room, ReaderMember member, long number,
-			byte[] data) {
-		networkAnswered();
-		member.nextEdition = Math.max(member.nextEdition, number + 1);
-		if(member.skipTo >= 0 && member.skipTo < member.nextEdition)
-			member.skipTo = -1;
+			byte[] data, boolean gap) {
 		long now = now();
 		long nowSeconds = TimeUnit.MILLISECONDS.toSeconds(now);
+		boolean fromLookup = member.fromLookup;
+		member.fromLookup = false;
+		if(!gap)
+			member.nextEdition = Math.max(member.nextEdition, number + 1);
 		Edition edition;
 		try {
 			edition = EditionDecoder.decode(data, room.name, nowSeconds);
 		} catch(InvalidEditionException e) {
 			Logger.normal(this, "Dropped edition " + number + " of " + member.id + " in #"
 				+ room.name + ": " + e.getMessage());
-			startRequest(room, member);
+			if(gap) {
+				member.gapHigh = number - 1;
+				continueGap(room, member, true);
+			} else
+				requestNext(room, member, false);
 			return;
 		}
 		long oldest = nowSeconds - TimeUnit.MILLISECONDS.toSeconds(MAX_AGE);
 		boolean current = edition.getTime() >= oldest;
 		recordEdition(room, member, number, edition, now);
+		if(gap) {
+			// An older edition: its messages, and its topic if it is newer than the one known.
+			if(edition.getTopic() != null)
+				receiveTopic(room, member, edition);
+			receiveMessages(room, member, edition, oldest, now);
+			member.gapHigh = number - 1;
+			continueGap(room, member, current);
+			return;
+		}
 
+		member.lastNewEdition = now;
 		if(current && edition.getPresence() == Presence.HERE)
-			markPresent(room, member, now);
+			markPresent(room, member, edition, now);
 		if(edition.getTopic() != null)
 			receiveTopic(room, member, edition);
 		receiveMessages(room, member, edition, oldest, now);
@@ -806,12 +1105,21 @@ public final class RoomReader {
 			member.cancelExpiry();
 			notifyLeft(room, member, ReaderListener.Departure.LEAVING);
 		}
-		if(current) {
-			for(String seen : edition.getSeen())
-				onSeen(room, seen);
+		if(terminated || member.removed)
+			return;
+		member.pendingSeen = current && !edition.getSeen().isEmpty() ? edition.getSeen() : null;
+		if(!current && !fromLookup && !member.hasGap()) {
+			// Catching up with old editions: jump to the latest one.
+			member.lookupFrom = member.nextEdition;
 		}
-		if(!member.removed)
-			startRequest(room, member);
+		if(member.hasGap()) {
+			if(current && !member.missing.isEmpty()) {
+				startFetch(room, member, member.gapHigh, Step.GAP, false);
+				return;
+			}
+			member.endGap();
+		}
+		requestNext(room, member, false);
 	}
 
 	/**
@@ -833,12 +1141,19 @@ public final class RoomReader {
 		}
 	}
 
-	private void markPresent(final ReaderRoom room, final ReaderMember member, long now) {
-		member.presentUntil = now + MEMBER_EXPIRY;
-		scheduleExpiry(room, member, MEMBER_EXPIRY);
+	/** A current edition with {@code here}: present until {@link #MEMBER_EXPIRY} after its
+	 *  Time, or after its reception if earlier (section 6). */
+	private void markPresent(ReaderRoom room, ReaderMember member, Edition edition, long now) {
+		if(isOwnIdentity(member.id))
+			return;
+		long until = Math.min(now, TimeUnit.SECONDS.toMillis(edition.getTime()))
+			+ MEMBER_EXPIRY;
+		if(until <= now)
+			return;
+		member.presentUntil = Math.max(member.presentUntil, until);
+		scheduleExpiry(room, member, member.presentUntil - now);
 		if(!member.present) {
 			member.present = true;
-			member.arrivalTime = now;
 			member.arrivalSequence = nextSequence++;
 			notifyJoined(room, member);
 		}
@@ -858,6 +1173,11 @@ public final class RoomReader {
 				}
 				member.present = false;
 				notifyLeft(room, member, ReaderListener.Departure.EXPIRED);
+				// Its next edition may be lost: look up from the one after it.
+				if(!member.removed && member.nextEdition >= 0) {
+					member.lookupFrom = member.nextEdition + 1;
+					requestNext(room, member, false);
+				}
 			}
 
 			@Override public String toString() {
@@ -903,9 +1223,8 @@ public final class RoomReader {
 			long oldest, long now) {
 		boolean ignored = store.isIgnored(member.id);
 		for(Message message : edition.getMessages()) {
-			if(message.getNumber() <= member.highestNumber)
+			if(!member.takeNumber(message.getNumber()))
 				continue; // Repeated (section 4.3), or a number which went back.
-			member.highestNumber = message.getNumber();
 			if(message.getTime() < oldest)
 				continue;
 			boolean wasActive = isActive(room);
@@ -930,23 +1249,46 @@ public final class RoomReader {
 		}
 	}
 
-	/** A {@code Seen} entry of a current edition: section 6.1, "Members seen by the others". */
-	private void onSeen(ReaderRoom room, String id) {
-		if(id.equals(viewIdentity))
-			return;
-		ReaderMember member = room.members.get(id);
-		if(member != null) {
-			accelerate(room, member);
-			return;
+	// Seen entries ---------------------------------------------------------------------------
+
+	/**
+	 * The Seen entries of the latest edition of a member, once the node caught up with it
+	 * (section 6.1): at most {@link #MAX_SEEN_PER_EDITION} of them start a request, and at most
+	 * {@link #MAX_SEEN_PER_ROOM_MINUTE} per room and minute.
+	 */
+	private void onSeenList(ReaderRoom room, List<String> seen) {
+		long now = now();
+		while(!room.seenActions.isEmpty()
+				&& room.seenActions.peekFirst() <= now - TimeUnit.MINUTES.toMillis(1))
+			room.seenActions.pollFirst();
+		int acted = 0;
+		for(String id : seen) {
+			if(acted >= MAX_SEEN_PER_EDITION
+					|| room.seenActions.size() >= MAX_SEEN_PER_ROOM_MINUTE)
+				return;
+			if(onSeen(room, id)) {
+				acted++;
+				room.seenActions.addLast(now);
+			}
 		}
+	}
+
+	/** @return Whether the entry started a request, to the network or to WoT. */
+	private boolean onSeen(ReaderRoom room, String id) {
+		// In doubt, until WoT told the own identities, an ID may be one of them.
+		if(!ownIdentitiesKnown || isOwnIdentity(id))
+			return false;
+		ReaderMember member = room.members.get(id);
+		if(member != null)
+			return accelerate(room, member);
 		Set<RoomName> waiting = seenRequests.get(id);
 		if(waiting != null) {
 			waiting.add(room.name);
-			return;
+			return false;
 		}
 		Long retryTime = seenRetryTimes.get(id);
 		if(retryTime != null && now() < retryTime)
-			return;
+			return false;
 		seenRetryTimes.remove(id);
 		waiting = new HashSet<RoomName>();
 		waiting.add(room.name);
@@ -970,6 +1312,7 @@ public final class RoomReader {
 				return "Identity of a Seen entry from WoT";
 			}
 		}));
+		return true;
 	}
 
 	private void onSeenIdentity(String id, Identity identity, Throwable failure) {
@@ -984,6 +1327,8 @@ public final class RoomReader {
 			seenRetryTimes.put(id, now() + (unknown ? SEEN_REJECTED_RETRY : SEEN_FAILED_RETRY));
 			return;
 		}
+		if(identity.isOwnIdentity())
+			ownIdentities.add(id);
 		if(!id.equals(identity.getID()) || !isAcceptable(identity)) {
 			seenRetryTimes.put(id, now() + SEEN_REJECTED_RETRY);
 			return;
@@ -998,22 +1343,37 @@ public final class RoomReader {
 	}
 
 	/** Requests the next edition of a member which is not present at once, unless it was
-	 *  requested in the last {@link #SEEN_MIN_GAP}. */
-	private void accelerate(ReaderRoom room, ReaderMember member) {
+	 *  requested in the last {@link #SEEN_MIN_GAP}. @return Whether it did. */
+	private boolean accelerate(ReaderRoom room, ReaderMember member) {
 		if(member.present || member.request != null)
-			return;
+			return false;
 		if(member.lastRequestStart != NONE && now() - member.lastRequestStart < SEEN_MIN_GAP)
-			return;
-		startRequest(room, member);
+			return false;
+		requestNext(room, member, true);
+		return member.request != null;
 	}
 
 	// Store ----------------------------------------------------------------------------------
 
+	/** Writes the known members on the flush executor, unless a write still runs. */
 	private void flush() {
-		try {
-			store.flushMembers();
-		} catch(IOException e) {
-			Logger.error(this, "Cannot write the known members", e);
+		if(flushing.compareAndSet(false, true)) {
+			try {
+				flushExecutor.execute(new Runnable() {
+					@Override public void run() {
+						try {
+							store.flushMembers();
+						} catch(IOException e) {
+							Logger.error(RoomReader.this, "Cannot write the known members", e);
+						} finally {
+							flushing.set(false);
+						}
+					}
+				});
+			} catch(RuntimeException e) {
+				flushing.set(false);
+				Logger.error(this, "Cannot start writing the known members", e);
+			}
 		}
 		flushTimer = later(new Runnable() {
 			@Override public void run() {
@@ -1048,24 +1408,42 @@ public final class RoomReader {
 	private void networkFailed(TransportFailure failure) {
 		Logger.minor(this, "Request failed: " + failure);
 		transientFailures++;
-		if(!networkProblem && transientFailures >= NETWORK_FAILURE_THRESHOLD) {
-			networkProblem = true;
-			notifyProblemStarted(ReaderListener.Problem.NETWORK_UNREACHABLE,
+		if(transientFailures >= NETWORK_FAILURE_THRESHOLD) {
+			startProblem(ReaderListener.Problem.NETWORK_UNREACHABLE,
 				failure.getDescription());
 		}
 	}
 
 	private void networkAnswered() {
 		transientFailures = 0;
-		if(networkProblem) {
-			networkProblem = false;
-			notifyProblemEnded(ReaderListener.Problem.NETWORK_UNREACHABLE);
+		endProblem(ReaderListener.Problem.NETWORK_UNREACHABLE);
+	}
+
+	private void startProblem(ReaderListener.Problem problem, String detail) {
+		if(!problems.add(problem) || terminated)
+			return;
+		try {
+			listener.problemStarted(problem, detail);
+		} catch(RuntimeException e) {
+			Logger.error(this, "The listener failed", e);
+		}
+	}
+
+	private void endProblem(ReaderListener.Problem problem) {
+		if(!problems.remove(problem) || terminated)
+			return;
+		try {
+			listener.problemEnded(problem);
+		} catch(RuntimeException e) {
+			Logger.error(this, "The listener failed", e);
 		}
 	}
 
 	// Listener -------------------------------------------------------------------------------
 
 	private void notifyJoined(ReaderRoom room, ReaderMember member) {
+		if(terminated)
+			return;
 		try {
 			listener.memberJoined(room.name, member.id);
 		} catch(RuntimeException e) {
@@ -1076,6 +1454,8 @@ public final class RoomReader {
 	private void notifyLeft(ReaderRoom room, ReaderMember member,
 			ReaderListener.Departure departure) {
 		member.cancelExpiry();
+		if(terminated)
+			return;
 		try {
 			listener.memberLeft(room.name, member.id, departure);
 		} catch(RuntimeException e) {
@@ -1084,6 +1464,8 @@ public final class RoomReader {
 	}
 
 	private void notifyMessage(IncomingMessage message) {
+		if(terminated)
+			return;
 		try {
 			listener.messageReceived(message);
 		} catch(RuntimeException e) {
@@ -1092,24 +1474,10 @@ public final class RoomReader {
 	}
 
 	private void notifyTopic(ReaderRoom room, IncomingTopic topic) {
+		if(terminated)
+			return;
 		try {
 			listener.topicChanged(room.name, topic);
-		} catch(RuntimeException e) {
-			Logger.error(this, "The listener failed", e);
-		}
-	}
-
-	private void notifyProblemStarted(ReaderListener.Problem problem, String detail) {
-		try {
-			listener.problemStarted(problem, detail);
-		} catch(RuntimeException e) {
-			Logger.error(this, "The listener failed", e);
-		}
-	}
-
-	private void notifyProblemEnded(ReaderListener.Problem problem) {
-		try {
-			listener.problemEnded(problem);
 		} catch(RuntimeException e) {
 			Logger.error(this, "The listener failed", e);
 		}
@@ -1145,7 +1513,11 @@ public final class RoomReader {
 		executor.execute(guard(job));
 	}
 
+	/** Schedules a job which does nothing once the reader is terminated; nothing is scheduled
+	 *  if it already is. */
 	private Cancellable later(Runnable job, long delay) {
+		if(terminated)
+			return NOTHING;
 		return executor.schedule(guard(job), delay);
 	}
 
@@ -1171,5 +1543,10 @@ public final class RoomReader {
 		while(failure instanceof CompletionException && failure.getCause() != null)
 			failure = failure.getCause();
 		return failure;
+	}
+
+	/** The number of IDs of Seen entries not to ask again, for the tests. */
+	int seenRetryEntries() {
+		return seenRetryTimes.size();
 	}
 }

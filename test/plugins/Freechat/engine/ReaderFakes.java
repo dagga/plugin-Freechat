@@ -17,7 +17,9 @@ import plugins.Freechat.transport.Cancellable;
 import plugins.Freechat.transport.EditionFetcher;
 import plugins.Freechat.transport.LatestEditionLookup;
 import plugins.Freechat.wot.Identity;
+import plugins.Freechat.wot.OwnIdentity;
 import plugins.Freechat.wot.WoTClient;
+import plugins.Freechat.wot.WoTException;
 
 /** The fakes of the transport, of WoT and of the listener for {@link RoomReaderTest}. */
 final class ReaderFakes {
@@ -28,6 +30,7 @@ final class ReaderFakes {
 	static final class Member {
 		final String name;
 		final FreenetURI requestURI;
+		final FreenetURI insertURI;
 		final String id;
 
 		Member(String name, long seed) {
@@ -35,7 +38,14 @@ final class ReaderFakes {
 			InsertableClientSSK key =
 				InsertableClientSSK.createRandom(new DummyRandomSource(seed), "WebOfTrust");
 			requestURI = key.getURI().setKeyType("USK").setSuggestedEdition(0);
+			insertURI = key.getInsertURI().setKeyType("USK").setSuggestedEdition(0);
 			id = Base64.encode(requestURI.getRoutingKey());
+		}
+
+		/** As WoT gives it when it is an own identity of the node. */
+		OwnIdentity own() {
+			return new OwnIdentity(id, name, requestURI, insertURI,
+				Arrays.asList(WoTClient.CONTEXT));
 		}
 
 		/** As WoT gives it to the view identity, with the given Score. */
@@ -92,11 +102,28 @@ final class ReaderFakes {
 	static final class Fetcher implements EditionFetcher {
 		final List<Fetch> requests = new ArrayList<Fetch>();
 
+		/** If set, every fetch is answered "not found" on the caller's thread, before fetch()
+		 *  returns, as fred does when it refuses a request at once. */
+		boolean notFoundAtOnce = false;
+
 		@Override public Cancellable fetch(FreenetURI uri, String room, long edition,
 				Callback callback) {
 			Fetch fetch = new Fetch(uri, room, edition, callback);
 			requests.add(fetch);
+			if(notFoundAtOnce) {
+				fetch.answered = true;
+				callback.onNotFound(edition);
+			}
 			return fetch;
+		}
+
+		List<Long> editions(Member member) {
+			List<Long> editions = new ArrayList<Long>();
+			for(Fetch fetch : requests) {
+				if(fetch.uri.equals(member.requestURI))
+					editions.add(fetch.edition);
+			}
+			return editions;
 		}
 
 		List<Fetch> pending(Member member, RoomName room) {
@@ -149,6 +176,19 @@ final class ReaderFakes {
 		final List<CompletableFuture<Identity>> identityReplies =
 			new ArrayList<CompletableFuture<Identity>>();
 
+		/** The own identities given at once to every request, unless ownFails is set. */
+		final List<OwnIdentity> own = new ArrayList<OwnIdentity>();
+		boolean ownFails = false;
+
+		@Override public CompletableFuture<List<OwnIdentity>> getOwnIdentities() {
+			CompletableFuture<List<OwnIdentity>> reply = new CompletableFuture<List<OwnIdentity>>();
+			if(ownFails)
+				reply.completeExceptionally(new WoTException(WoTException.Kind.BUSY, "busy"));
+			else
+				reply.complete(new ArrayList<OwnIdentity>(own));
+			return reply;
+		}
+
 		@Override public CompletableFuture<List<Identity>> getMembers(String viewIdentityID) {
 			CompletableFuture<List<Identity>> reply = new CompletableFuture<List<Identity>>();
 			memberViews.add(viewIdentityID);
@@ -174,6 +214,9 @@ final class ReaderFakes {
 		final List<String> events = new ArrayList<String>();
 		final List<Member> members;
 
+		/** Run after each join is recorded, if set. */
+		Runnable onJoined;
+
 		Listener(Member... members) {
 			this.members = Arrays.asList(members);
 		}
@@ -188,6 +231,8 @@ final class ReaderFakes {
 
 		@Override public void memberJoined(RoomName room, String identityID) {
 			events.add("joined #" + room + " " + name(identityID));
+			if(onJoined != null)
+				onJoined.run();
 		}
 
 		@Override public void memberLeft(RoomName room, String identityID, Departure departure) {

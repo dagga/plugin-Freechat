@@ -3,6 +3,7 @@
  * http://www.gnu.org/ for further details of the GPL. */
 package plugins.Freechat.engine;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -20,6 +21,18 @@ final class ReaderRoom {
 
 	/** By identity ID. */
 	final Map<String, ReaderMember> members = new HashMap<String, ReaderMember>();
+
+	/** The members no longer read, since the view identity does not accept them now: kept
+	 *  for the session, so that their message numbers and editions are not forgotten if they
+	 *  come back. Bounded by the identities accepted in the session. */
+	final Map<String, ReaderMember> former = new HashMap<String, ReaderMember>();
+
+	/** Whether the first members were added: the later ones are polled at a random phase of
+	 *  their interval, see {@link RoomReader#FIRST_KNOWN_POLL_SPREAD}. */
+	boolean populated;
+
+	/** When the Seen entries of the last minute started a request (section 6.1). */
+	final ArrayDeque<Long> seenActions = new ArrayDeque<Long>();
 
 	/** The last messages, in the order in which they are shown. */
 	final List<IncomingMessage> messages = new ArrayList<IncomingMessage>();

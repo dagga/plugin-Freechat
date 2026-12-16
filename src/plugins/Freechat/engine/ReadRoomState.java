@@ -34,8 +34,8 @@ public final class ReadRoomState {
 		return room;
 	}
 
-	/** The identity IDs of the other members present, the latest arrival first. The own
-	 *  identity is never among them. */
+	/** The identity IDs of the other members present, the latest arrival first. No own
+	 *  identity of the node is ever among them; ignored members are. */
 	public List<String> getPresentMembers() {
 		return presentMembers;
 	}
@@ -49,7 +49,8 @@ public final class ReadRoomState {
 		return messages;
 	}
 
-	/** The topic of the room, among the members not ignored, or null if none set one. */
+	/** The topic of the room, among the members not ignored, or null if none set one. Its
+	 *  text is empty if the member who set it last cleared it. */
 	public IncomingTopic getTopic() {
 		return topic;
 	}

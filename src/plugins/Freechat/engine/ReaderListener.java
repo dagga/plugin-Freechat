@@ -10,8 +10,10 @@ import plugins.Freechat.protocol.RoomName;
  * {@link EngineExecutor}, in the order of the events: it must return quickly, and must not wait
  * for the engine. What it throws is logged and ignored.
  *
- * Events are only about the other members: the own identity is never read. The events of a room
- * stop when the user leaves it, without a {@link #memberLeft} for each member.
+ * Events are only about the other members: no own identity of the node is ever read. The events
+ * of a room stop when the user leaves it, without a {@link #memberLeft} for each member. The
+ * joins and departures of ignored members are told too, as an IRC server tells them: the ignore
+ * list only hides their messages and their topic.
  */
 public interface ReaderListener {
 
@@ -21,16 +23,20 @@ public interface ReaderListener {
 		LEAVING,
 		/** No edition of it arrived for {@link RoomReader#MEMBER_EXPIRY}: an IRC QUIT. */
 		EXPIRED,
-		/** The view identity no longer accepts it (Score below 0, or no context Freechat), or
-		 *  the view identity changed: the room is read again from nothing. */
+		/** The view identity no longer accepts it: Score below 0, no context Freechat, or an
+		 *  own identity of the node. Also after a switch of view identity, for the members
+		 *  which the new one does not accept. */
 		NOT_ACCEPTED
 	}
 
 	/** A problem which keeps the node from reading the rooms, worth showing to the user. */
 	enum Problem {
-		/** WoT does not give the list of members: not loaded, busy or failing. Nothing can be
-		 *  read until it does. */
+		/** WoT does not give the list of members: not loaded, failing, or busy for more than
+		 *  {@link RoomReader#WOT_GRACE}. Nothing new can be read until it does. */
 		WOT_UNAVAILABLE,
+		/** WoT does not know the view identity as an own identity: deleted, or the WoT
+		 *  database was replaced. */
+		VIEW_IDENTITY_UNKNOWN,
 		/** The last {@link RoomReader#NETWORK_FAILURE_THRESHOLD} requests failed without an
 		 *  answer from the network, for example "route not found": the node has too few
 		 *  peers. */
@@ -51,7 +57,12 @@ public interface ReaderListener {
 	 */
 	void messageReceived(IncomingMessage message);
 
-	/** The topic of the room changed. @param topic Null if no member sets one any more. */
+	/**
+	 * The topic of the room changed.
+	 *
+	 * @param topic Null if no member sets one any more. A member who cleared the topic gives a
+	 *     topic with an empty text, which is the topic of the room until a later one.
+	 */
 	void topicChanged(RoomName room, IncomingTopic topic);
 
 	/** A problem started. Called once until {@link #problemEnded(Problem)}. */
