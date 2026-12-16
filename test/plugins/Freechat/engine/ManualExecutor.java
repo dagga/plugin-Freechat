@@ -11,8 +11,8 @@ import plugins.Freechat.transport.Cancellable;
 /**
  * An {@link EngineExecutor} for the tests: nothing runs until the test calls {@link #runReady()}
  * or {@link #advance(long)}, on the test's thread. Its clock starts at a fixed time and moves only
- * with {@link #advance(long)} and {@link #moveClock(long)}: jobs take no time. Jobs due at the same time run in the order they
- * were given, as in {@link SingleThreadExecutor}.
+ * with {@link #advance(long)} and {@link #moveClock(long)}: jobs take no time. Jobs due at the
+ * same time run in the order they were given, as in {@link SingleThreadExecutor}.
  */
 public final class ManualExecutor implements EngineExecutor {
 
