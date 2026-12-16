@@ -17,7 +17,7 @@ import plugins.Freechat.protocol.RoomName;
  */
 public final class RoomView {
 
-	/** Whether the user's own identity is present in the room, as other members see it. */
+	/** Whether the user's own identity is present in the room. */
 	public enum OwnPresence {
 		/** Not present: no identity may publish, or the leaving edition was published. */
 		ABSENT,
