@@ -3,6 +3,8 @@
  * http://www.gnu.org/ for further details of the GPL. */
 package plugins.Freechat.chat;
 
+import java.util.Comparator;
+
 import plugins.Freechat.protocol.RoomName;
 
 /**
@@ -22,9 +24,35 @@ public final class ChatMessage {
 		PUBLISHED,
 		/** Written by the user, and not inserted: see {@link ChatMessage#getFailure()}. */
 		FAILED,
-		/** Written by the user; its insert may or may not have reached the network. */
+		/**
+		 * Written by the user; its insert may or may not have reached the network, and it will
+		 * not be tried again: see {@link ChatMessage#getFailure()}.
+		 */
 		UNCERTAIN
 	}
+
+	/** Why one of the user's messages was not, or perhaps not, published. */
+	public enum Failure {
+		/** The insert failed for good, e.g. the data was refused. */
+		INSERT_FAILED,
+		/** The user switched to another identity before the message was published. */
+		IDENTITY_SWITCHED,
+		/** The user left the room before the message was published. */
+		ROOM_LEFT
+	}
+
+	/**
+	 * The order in which interfaces show messages: by time, then by ID. Received times are
+	 * rounded to the minute, the times of the user's queued messages are not and move when they
+	 * are published, so a message may move a little when it is.
+	 */
+	public static final Comparator<ChatMessage> DISPLAY_ORDER = new Comparator<ChatMessage>() {
+		@Override public int compare(ChatMessage a, ChatMessage b) {
+			if(a.time != b.time)
+				return a.time < b.time ? -1 : 1;
+			return a.id < b.id ? -1 : (a.id == b.id ? 0 : 1);
+		}
+	};
 
 	private final long id;
 	private final RoomName room;
@@ -33,20 +61,21 @@ public final class ChatMessage {
 	private final String text;
 	private final boolean action;
 	private final State state;
-	private final String failure;
+	private final Failure failure;
 
 	/**
-	 * @param id Unique among the messages of the service since it started, and growing in the
-	 *     order the service learnt of the messages: interfaces can ask for what came after an ID.
-	 * @param time In ms since 1970: the time of the message, for the user's messages the time
-	 *     at which they were written until they are published, then the time put in the edition.
-	 * @param failure Why the message failed, in English for the user, or null unless the state is
-	 *     FAILED or UNCERTAIN.
+	 * @param id Unique among the messages of the service since it started; given in the order
+	 *     the service learnt of the messages.
+	 * @param time In ms since 1970: the time of the message; for the user's messages the time
+	 *     at which they were written until they are published, then the time of the edition.
+	 * @param failure Non-null exactly when the state is FAILED or UNCERTAIN.
 	 */
 	public ChatMessage(long id, RoomName room, ChatMember author, long time, String text,
-			boolean action, State state, String failure) {
+			boolean action, State state, Failure failure) {
 		if(room == null || author == null || text == null || state == null)
 			throw new NullPointerException();
+		if((failure != null) != (state == State.FAILED || state == State.UNCERTAIN))
+			throw new IllegalArgumentException("Failure " + failure + " with state " + state);
 		this.id = id;
 		this.room = room;
 		this.author = author;
@@ -74,7 +103,7 @@ public final class ChatMessage {
 		return time;
 	}
 
-	/** @return The text, already checked by the protocol: no control characters. */
+	/** @return The text, checked by the protocol: no control characters; may be empty. */
 	public String getText() {
 		return text;
 	}
@@ -93,14 +122,19 @@ public final class ChatMessage {
 		return state != State.RECEIVED;
 	}
 
-	/** @return Why it failed, for the user, or null. */
-	public String getFailure() {
+	/** @return Why it failed, or null unless the state is FAILED or UNCERTAIN. */
+	public Failure getFailure() {
 		return failure;
 	}
 
-	/** @return A copy with another state and failure, for the user's messages. */
-	public ChatMessage withState(long newTime, State newState, String newFailure) {
+	/** @return A copy with another time, state and failure, for the user's messages. */
+	public ChatMessage withState(long newTime, State newState, Failure newFailure) {
 		return new ChatMessage(id, room, author, newTime, text, action, newState, newFailure);
+	}
+
+	/** @return A copy by another author object, e.g. after the author was renamed. */
+	public ChatMessage withAuthor(ChatMember newAuthor) {
+		return new ChatMessage(id, room, newAuthor, time, text, action, state, failure);
 	}
 
 	@Override public String toString() {

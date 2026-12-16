@@ -44,6 +44,18 @@ public final class ChatTopic {
 		return time;
 	}
 
+	@Override public boolean equals(Object o) {
+		if(!(o instanceof ChatTopic))
+			return false;
+		ChatTopic other = (ChatTopic) o;
+		return room.equals(other.room) && text.equals(other.text) && setBy.equals(other.setBy)
+			&& time == other.time;
+	}
+
+	@Override public int hashCode() {
+		return room.hashCode() * 31 + text.hashCode();
+	}
+
 	@Override public String toString() {
 		return room + " topic by " + setBy + ": " + text;
 	}
