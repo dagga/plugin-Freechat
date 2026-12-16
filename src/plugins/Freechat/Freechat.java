@@ -23,6 +23,7 @@ import plugins.Freechat.chat.ChatService;
 import plugins.Freechat.engine.SingleThreadExecutor;
 import plugins.Freechat.store.StateStore;
 import plugins.Freechat.transport.FredTransport;
+import plugins.Freechat.ui.web.WebInterface;
 import plugins.Freechat.wot.WoTClient;
 
 /**
@@ -30,7 +31,8 @@ import plugins.Freechat.wot.WoTClient;
  *
  * It creates the parts of Freechat, the state store, the transport over fred, the client of the
  * Web of Trust and the engine's thread, and starts the {@link ChatEngine}, which the user
- * interfaces use through {@link #getChatService()}.
+ * interfaces use through {@link #getChatService()}. Then it adds the web pages to the node's web
+ * interface.
  */
 public final class Freechat implements FredPlugin, FredPluginThreadless, FredPluginVersioned,
 		FredPluginRealVersioned {
@@ -43,6 +45,7 @@ public final class Freechat implements FredPlugin, FredPluginThreadless, FredPlu
 	private volatile WoTClient wot;
 	private volatile ExecutorService events;
 	private volatile ChatEngine engine;
+	private volatile WebInterface web;
 
 	/** The store and the engine's thread until the engine owns them: {@link #terminate()}
 	 *  closes them if the start failed before. */
@@ -62,7 +65,8 @@ public final class Freechat implements FredPlugin, FredPluginThreadless, FredPlu
 	 * includes state files which cannot be read, see {@link StateStore#StateStore(File)}:
 	 * starting from an empty state would number the messages from 0 again.
 	 *
-	 * @throws RuntimeException If Freechat could not start.
+	 * @throws RuntimeException If Freechat could not start. An Error is thrown again too, once
+	 *     what started is stopped: fred never calls terminate() for a plugin which did not start.
 	 */
 	@Override
 	public void runPlugin(PluginRespirator pr) {
@@ -93,8 +97,11 @@ public final class Freechat implements FredPlugin, FredPluginThreadless, FredPlu
 			unownedStore = null;
 			unownedExecutor = null;
 			chat.start();
+			WebInterface pages = new WebInterface(pr, chat);
+			web = pages;
+			pages.register();
 			Logger.normal(this, "Freechat " + getVersion() + " started.");
-		} catch(RuntimeException e) {
+		} catch(RuntimeException | Error e) {
 			Logger.error(this, "Freechat failed to start", e);
 			terminate();
 			throw e;
@@ -103,13 +110,18 @@ public final class Freechat implements FredPlugin, FredPluginThreadless, FredPlu
 
 	/**
 	 * Called by fred when the plugin is unloaded, including when the node shuts down, and by
-	 * {@link #runPlugin(PluginRespirator)} if the start failed. Stops the engine, then the
+	 * {@link #runPlugin(PluginRespirator)} if the start failed. Removes the web pages, which
+	 * leaves no room: the rooms stay joined for the next start. Then stops the engine, then the
 	 * transport and the client of WoT, then the engine's thread, then writes the state: see
 	 * {@link ChatEngine#terminate(Runnable)}. Then the event thread gives the last events and
 	 * stops. What failed to start is skipped, and each step runs even if one before failed.
 	 */
 	@Override
 	public void terminate() {
+		final WebInterface pages = web;
+		web = null;
+		if(pages != null)
+			terminate("the web interface", pages::unregister);
 		final ChatEngine chat = engine;
 		final FredTransport fred = transport;
 		final WoTClient client = wot;
