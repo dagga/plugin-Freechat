@@ -77,6 +77,21 @@ import plugins.Freechat.wot.WoTException;
  * reading every edition it missed. A member which is not present is looked up again once per
  * {@link #LOOKUP_REFRESH}.
  *
+ * <h3>Across restarts</h3>
+ * The store keeps, for each member known in a room, the last edition read and the highest
+ * message number read: after a restart, the reader goes on from the edition after it, and the
+ * messages which the next editions repeat are not shown again (section 4.3). The number is
+ * passed to {@link StateStore#recordHighestMessageRead(String, String, long)} after the edition
+ * which raised it was passed to {@link StateStore#recordMemberEdition}, at most once per
+ * edition, and only when it grew: an edition which only repeats messages costs nothing.
+ *
+ * The store keeps too when a lookup from edition 0 found nothing. {@link #LOOKUP_REFRESH} is the
+ * freshness bound of that time: a member never read in the room whose lookup found nothing less
+ * than {@link #LOOKUP_REFRESH} before is requested at its edition 0 after a restart, as it would
+ * have been without the restart, and looked up again {@link #LOOKUP_REFRESH} after that lookup.
+ * An older entry is ignored and the member looked up at once, since it may have published many
+ * editions since.
+ *
  * A lost edition must not hide a member (section 6, "Lost editions"). When a present member
  * published nothing for {@link #SILENCE_PROBE}, or when a request started by a {@code Seen}
  * entry finds nothing, the edition after the awaited one is requested once. When a member
@@ -156,7 +171,8 @@ public final class RoomReader {
 	/** A lookup which did not end by then is stopped. The publishing side uses the same. */
 	public static final long LOOKUP_TIMEOUT = TimeUnit.MINUTES.toMillis(5);
 
-	/** A member which is not present is looked up again after this delay, see the class. */
+	/** A member which is not present is looked up again after this delay, see the class. It is
+	 *  also how long a lookup which found nothing is trusted after a restart. */
 	public static final long LOOKUP_REFRESH = TimeUnit.DAYS.toMillis(1);
 
 	/** A {@code Seen} entry requests a member at once, but at most once per this delay
@@ -526,9 +542,20 @@ public final class RoomReader {
 				member.nextEdition = known.getLastEdition() + 1;
 				member.lastActive = known.getLastReceivedTime();
 				member.lastLookupTime = now();
+				// The messages which its next editions repeat are not shown again.
+				member.highestNumber = known.getHighestMessageRead();
+				member.recordedNumber = member.highestNumber;
 				// Old: jump to the latest edition rather than read every one missed.
 				if(now() - known.getLastReceivedTime() > MAX_AGE)
 					member.lookupFrom = member.nextEdition;
+			} else {
+				long noneFound = store.getNoEditionFoundTime(room.name.toString(), id);
+				if(noneFound != StateStore.NO_TIME && now() - noneFound < LOOKUP_REFRESH) {
+					// A lookup found nothing recently: edition 0 rather than a lookup, until
+					// the refresh of that lookup.
+					member.nextEdition = 0;
+					member.lastLookupTime = Math.min(noneFound, now());
+				}
 			}
 		}
 		member.removed = false;
@@ -813,7 +840,7 @@ public final class RoomReader {
 
 	private void startLookup(final ReaderRoom room, final ReaderMember member, final long from) {
 		start(room, member, false, token -> lookup.lookUp(requestURI(member), roomName(room),
-			from, LOOKUP_TIMEOUT, new LookupCallback(room, member, token)));
+			from, LOOKUP_TIMEOUT, new LookupCallback(room, member, token, from)));
 	}
 
 	private void startFetch(final ReaderRoom room, final ReaderMember member,
@@ -943,11 +970,14 @@ public final class RoomReader {
 		private final ReaderRoom room;
 		private final ReaderMember member;
 		private final Object token;
+		/** The edition from which the lookup searches. */
+		private final long from;
 
-		LookupCallback(ReaderRoom room, ReaderMember member, Object token) {
+		LookupCallback(ReaderRoom room, ReaderMember member, Object token, long from) {
 			this.room = room;
 			this.member = member;
 			this.token = token;
+			this.from = from;
 		}
 
 		@Override public void onFound(final long latestEdition) {
@@ -965,6 +995,15 @@ public final class RoomReader {
 				member.lookupFrom = -1;
 				if(member.nextEdition < 0)
 					member.nextEdition = 0;
+				if(from == 0) {
+					// The member never published in the room: remembered across a restart.
+					try {
+						store.recordNoEditionFound(roomName(room), member.id, now());
+					} catch(RuntimeException e) {
+						Logger.error(RoomReader.this, "Cannot record the lookup of "
+							+ member.id + " in #" + room.name, e);
+					}
+				}
 				scheduleNormalPoll(room, member);
 				return null;
 			});
@@ -1089,6 +1128,7 @@ public final class RoomReader {
 			if(edition.getTopic() != null)
 				receiveTopic(room, member, edition);
 			receiveMessages(room, member, edition, oldest, now);
+			recordHighestRead(room, member);
 			member.gapHigh = number - 1;
 			continueGap(room, member, current);
 			return;
@@ -1100,6 +1140,7 @@ public final class RoomReader {
 		if(edition.getTopic() != null)
 			receiveTopic(room, member, edition);
 		receiveMessages(room, member, edition, oldest, now);
+		recordHighestRead(room, member);
 		if(edition.getPresence() == Presence.LEAVING && member.present) {
 			member.present = false;
 			member.cancelExpiry();
@@ -1138,6 +1179,25 @@ public final class RoomReader {
 			store.recordMemberEdition(room.name.toString(), member.id, number, active);
 		} catch(RuntimeException e) {
 			Logger.error(this, "Cannot record edition " + number + " of " + member.id, e);
+		}
+	}
+
+	/**
+	 * Records in the store the highest message number read of a member, if it grew since it was
+	 * last recorded, so that the messages which its next editions repeat are not shown again
+	 * after a restart (section 4.3). It follows {@link #recordEdition}, since the store keeps the
+	 * number on the known member. An edition which repeats only messages already read records
+	 * nothing. If the store does not know the member, for example after an edition too old to be
+	 * recorded, nothing is recorded, and the number is passed again with the next edition.
+	 */
+	private void recordHighestRead(ReaderRoom room, ReaderMember member) {
+		if(member.highestNumber <= member.recordedNumber)
+			return;
+		try {
+			if(store.recordHighestMessageRead(roomName(room), member.id, member.highestNumber))
+				member.recordedNumber = member.highestNumber;
+		} catch(RuntimeException e) {
+			Logger.error(this, "Cannot record the messages read of " + member.id, e);
 		}
 	}
 
