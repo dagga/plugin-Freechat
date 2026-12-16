@@ -252,7 +252,7 @@ public final class IrcServer {
 	}
 
 	/** @return The address listened on, or null before start(). */
-	synchronized InetAddress getAddress() {
+	public synchronized InetAddress getAddress() {
 		return serverSocket != null ? serverSocket.getInetAddress() : null;
 	}
 

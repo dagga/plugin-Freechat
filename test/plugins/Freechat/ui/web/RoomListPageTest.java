@@ -11,6 +11,7 @@ import org.junit.Test;
 
 import plugins.Freechat.chat.ChatStatus;
 import plugins.Freechat.protocol.RoomName;
+import plugins.Freechat.ui.IrcStatus;
 
 public final class RoomListPageTest {
 
@@ -45,6 +46,37 @@ public final class RoomListPageTest {
 		String html = web.roomListPage();
 		assertFalse(html, html.contains("<script"));
 		assertTrue(html, html.contains("&lt;script&gt;x&lt;/script&gt;"));
+	}
+
+	@Test
+	public void testIrcRunning() {
+		web.irc = IrcStatus.running("127.0.0.1", 6667);
+		String html = web.roomListPage();
+		assertTrue(html, html.contains("IRC server listens on 127.0.0.1, port 6667"));
+		assertFalse(html, html.contains("infobox-warning"));
+	}
+
+	@Test
+	public void testIrcPortInUse() {
+		web.irc = IrcStatus.failed(6667, "Address already in use");
+		String html = web.roomListPage();
+		assertTrue(html, html.contains("infobox-warning"));
+		assertTrue(html, html.contains("cannot open the port 6667 on this computer "
+			+ "(Address already in use)"));
+	}
+
+	@Test
+	public void testIrcStopped() {
+		web.irc = IrcStatus.stopped();
+		assertTrue(web.roomListPage().contains("IRC server does not run."));
+	}
+
+	@Test
+	public void testIrcReasonIsEscaped() {
+		web.irc = IrcStatus.failed(6667, "<b>busy</b>");
+		String html = web.roomListPage();
+		assertFalse(html, html.contains("<b>"));
+		assertTrue(html, html.contains("&lt;b&gt;busy&lt;/b&gt;"));
 	}
 
 	@Test

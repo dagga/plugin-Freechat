@@ -5,10 +5,12 @@ package plugins.Freechat.ui.web;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.function.Supplier;
 
 import plugins.Freechat.chat.FakeChatService;
 import plugins.Freechat.chat.RoomView;
 import plugins.Freechat.protocol.RoomName;
+import plugins.Freechat.ui.IrcStatus;
 
 /**
  * The pages of the web interface on a {@link FakeChatService}, without a node: what the tests
@@ -32,7 +34,14 @@ class WebFixture {
 	});
 	final Actions actions = new Actions(service, log, PASSWORD);
 	final RoomPage roomPage = new RoomPage(service, log, actions, PASSWORD);
-	final RoomListPage roomListPage = new RoomListPage(service, log, actions, PASSWORD);
+	/** What the plugin tells of its IRC server. */
+	IrcStatus irc = IrcStatus.running("127.0.0.1", 6667);
+	final RoomListPage roomListPage = new RoomListPage(service, log, actions, PASSWORD,
+		new Supplier<IrcStatus>() {
+			@Override public IrcStatus get() {
+				return irc;
+			}
+		});
 	final IdentityPage identityPage = new IdentityPage(service, log, actions, PASSWORD,
 		new EventLog.Clock() {
 			@Override public long now() {
