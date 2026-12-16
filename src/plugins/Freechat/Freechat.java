@@ -21,6 +21,7 @@ import plugins.Freechat.chat.ChatDirectory;
 import plugins.Freechat.chat.ChatEngine;
 import plugins.Freechat.chat.ChatService;
 import plugins.Freechat.engine.SingleThreadExecutor;
+import plugins.Freechat.irc.IrcServer;
 import plugins.Freechat.store.StateStore;
 import plugins.Freechat.transport.FredTransport;
 import plugins.Freechat.ui.web.WebInterface;
@@ -32,7 +33,8 @@ import plugins.Freechat.wot.WoTClient;
  * It creates the parts of Freechat, the state store, the transport over fred, the client of the
  * Web of Trust and the engine's thread, and starts the {@link ChatEngine}, which the user
  * interfaces use through {@link #getChatService()}. Then it adds the web pages to the node's web
- * interface.
+ * interface, and starts the IRC server on the loopback address, port
+ * {@link IrcServer#DEFAULT_PORT}, without a password: only the programs of this machine reach it.
  */
 public final class Freechat implements FredPlugin, FredPluginThreadless, FredPluginVersioned,
 		FredPluginRealVersioned {
@@ -46,6 +48,7 @@ public final class Freechat implements FredPlugin, FredPluginThreadless, FredPlu
 	private volatile ExecutorService events;
 	private volatile ChatEngine engine;
 	private volatile WebInterface web;
+	private volatile IrcServer irc;
 
 	/** The store and the engine's thread until the engine owns them: {@link #terminate()}
 	 *  closes them if the start failed before. */
@@ -99,6 +102,7 @@ public final class Freechat implements FredPlugin, FredPluginThreadless, FredPlu
 			WebInterface pages = new WebInterface(pr, chat);
 			web = pages;
 			pages.register();
+			startIrc(chat);
 			Logger.normal(this, "Freechat " + getVersion() + " started.");
 		} catch(RuntimeException e) {
 			Logger.error(this, "Freechat failed to start", e);
@@ -108,12 +112,29 @@ public final class Freechat implements FredPlugin, FredPluginThreadless, FredPlu
 	}
 
 	/**
+	 * Starts the IRC server. If its port cannot be opened, for example because another IRC
+	 * server uses it, Freechat runs without it: the web pages still work.
+	 */
+	private void startIrc(ChatService chat) {
+		IrcServer server = new IrcServer(chat, IrcServer.DEFAULT_PORT, null);
+		irc = server;
+		try {
+			server.start();
+		} catch(IOException e) {
+			Logger.error(this, "Freechat cannot open the IRC port " + IrcServer.DEFAULT_PORT
+				+ " on the loopback address; it runs without its IRC server", e);
+			irc = null;
+			server.stop();
+		}
+	}
+
+	/**
 	 * Called by fred when the plugin is unloaded, including when the node shuts down, and by
-	 * {@link #runPlugin(PluginRespirator)} if the start failed. Removes the web pages, which
-	 * leaves no room: the rooms stay joined for the next start. Then stops the engine, then the
-	 * transport and the client of WoT, then the engine's thread, then writes the state: see
-	 * {@link ChatEngine#terminate(Runnable)}. Then the event thread gives the last events and
-	 * stops. What failed to start is skipped, and each step runs even if one before failed.
+	 * {@link #runPlugin(PluginRespirator)} if the start failed. Removes the web pages and stops
+	 * the IRC server, which leaves no room: the rooms stay joined for the next start. Then stops
+	 * the engine, then the transport and the client of WoT, then the engine's thread, then
+	 * writes the state: see {@link ChatEngine#terminate(Runnable)}. Then the event thread gives
+	 * the last events and stops. What failed to start is skipped, and each step runs even if one before failed.
 	 */
 	@Override
 	public void terminate() {
@@ -121,6 +142,10 @@ public final class Freechat implements FredPlugin, FredPluginThreadless, FredPlu
 		web = null;
 		if(pages != null)
 			terminate("the web interface", pages::unregister);
+		final IrcServer server = irc;
+		irc = null;
+		if(server != null)
+			terminate("the IRC server", server::stop);
 		final ChatEngine chat = engine;
 		final FredTransport fred = transport;
 		final WoTClient client = wot;
