@@ -44,7 +44,7 @@ final class IgnoredPage implements PageToadlet.Handler {
 		box.addChild("p", Text.get("Ignored.Help"));
 		try {
 			List<ChatMember> ignored = new ArrayList<ChatMember>(
-				Calls.await(service.getIgnored()));
+				Calls.await(service.getStatus()).getIgnored());
 			Collections.sort(ignored, new Comparator<ChatMember>() {
 				@Override public int compare(ChatMember a, ChatMember b) {
 					return a.getDisplayName().compareToIgnoreCase(b.getDisplayName());

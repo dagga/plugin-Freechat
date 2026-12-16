@@ -19,7 +19,7 @@ public final class IgnoredPageTest {
 		web.service.simulateMemberJoined(web.lobby, WebFixture.BOB, "<b>bob</b>");
 		Reply reply = web.post(Actions.ACTION, Actions.IGNORE, Actions.TARGET, "BOB1");
 		assertEquals("/Freechat/Ignored", reply.getLocation());
-		assertEquals(1, web.service.getIgnored().join().size());
+		assertEquals(1, web.service.getStatus().join().getIgnored().size());
 		String html = web.ignoredPage();
 		assertFalse(html, html.contains("<b>"));
 		assertTrue(html, html.contains("&lt;b&gt;bob&lt;/b&gt;|BOB1"));
@@ -40,14 +40,14 @@ public final class IgnoredPageTest {
 	public void testUnignore() {
 		web.service.ignore(WebFixture.EVE);
 		web.post(Actions.ACTION, Actions.UNIGNORE, Actions.IDENTITY, WebFixture.EVE);
-		assertTrue(web.service.getIgnored().join().isEmpty());
+		assertTrue(web.service.getStatus().join().getIgnored().isEmpty());
 		assertTrue(RoomPageTest.text(web.ignoredPage()).contains("You no longer ignore"));
 	}
 
 	@Test
 	public void testCannotIgnoreSelf() {
 		web.post(Actions.ACTION, Actions.IGNORE, Actions.TARGET, WebFixture.OWN);
-		assertTrue(web.service.getIgnored().join().isEmpty());
+		assertTrue(web.service.getStatus().join().getIgnored().isEmpty());
 		assertTrue(RoomPageTest.text(web.ignoredPage()).contains("You cannot ignore yourself."));
 	}
 }

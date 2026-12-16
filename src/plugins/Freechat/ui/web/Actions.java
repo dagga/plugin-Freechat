@@ -257,7 +257,7 @@ final class Actions {
 			return;
 		try {
 			List<ChatMember> candidates = new ArrayList<ChatMember>();
-			for(RoomName room : Calls.await(service.getJoinedRooms())) {
+			for(RoomName room : Calls.await(service.getStatus()).getJoinedRooms()) {
 				try {
 					addCandidates(candidates, Calls.await(service.getRoomView(room)));
 				} catch(Calls.Failure e) {
