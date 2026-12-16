@@ -95,7 +95,7 @@ public class FakeChatService implements ChatService {
 	// The interface's calls
 
 	@Override public synchronized CompletableFuture<ChatStatus> getStatus() {
-		return CompletableFuture.completedFuture(status());
+		return CompletableFuture.completedFuture(status(seq));
 	}
 
 	@Override public synchronized CompletableFuture<List<ChatOwnIdentity>> getOwnIdentities() {
@@ -124,7 +124,7 @@ public class FakeChatService implements ChatService {
 			if(!context)
 				return failed(new ChatException(ChatException.Kind.NO_FREECHAT_CONTEXT, id));
 			if(id.equals(view))
-				return CompletableFuture.completedFuture(status());
+				return CompletableFuture.completedFuture(status(seq));
 			if(previous != null && id.equals(previous)) {
 				publishing = previous; // Cancels the switch.
 				previous = null;
@@ -136,7 +136,7 @@ public class FakeChatService implements ChatService {
 				publishing = null;
 			}
 			view = id;
-			status = status();
+			status = status(seq + 1);
 			queue(new Event() {
 				@Override public void give(ChatListener l, long s) {
 					l.statusChanged(s, status);
@@ -145,11 +145,6 @@ public class FakeChatService implements ChatService {
 		}
 		flush();
 		return CompletableFuture.completedFuture(status);
-	}
-
-	@Override public synchronized CompletableFuture<List<RoomName>> getJoinedRooms() {
-		return CompletableFuture.completedFuture(
-			(List<RoomName>) new ArrayList<RoomName>(rooms.keySet()));
 	}
 
 	@Override public CompletableFuture<Void> join(final RoomName room) {
@@ -281,10 +276,6 @@ public class FakeChatService implements ChatService {
 			topic = null;
 		return CompletableFuture.completedFuture(new RoomView(SESSION, seq, room,
 			state.presence, present, shown, topic));
-	}
-
-	@Override public synchronized CompletableFuture<Set<ChatMember>> getIgnored() {
-		return CompletableFuture.completedFuture(ignoredMembers());
 	}
 
 	@Override public CompletableFuture<Void> ignore(String id) {
@@ -457,7 +448,7 @@ public class FakeChatService implements ChatService {
 				throw new IllegalStateException("No switch");
 			previous = null;
 			publishing = view;
-			final ChatStatus status = status();
+			final ChatStatus status = status(seq + 1);
 			queue(new Event() {
 				@Override public void give(ChatListener l, long s) {
 					l.statusChanged(s, status);
@@ -472,7 +463,7 @@ public class FakeChatService implements ChatService {
 		synchronized(this) {
 			if(present ? !problems.add(problem) : !problems.remove(problem))
 				return;
-			final ChatStatus status = status();
+			final ChatStatus status = status(seq + 1);
 			queue(new Event() {
 				@Override public void give(ChatListener l, long s) {
 					l.statusChanged(s, status);
@@ -538,11 +529,11 @@ public class FakeChatService implements ChatService {
 		return Collections.unmodifiableSet(set);
 	}
 
-	private ChatStatus status() {
-		return new ChatStatus(SESSION, view == null ? null : member(view),
+	private ChatStatus status(long eventSeq) {
+		return new ChatStatus(SESSION, eventSeq, view == null ? null : member(view),
 			publishing == null ? null : member(publishing),
 			previous == null ? null : member(previous), previous == null ? -1 : now + 25 * 60000,
-			problems);
+			problems, new ArrayList<RoomName>(rooms.keySet()), ignoredMembers());
 	}
 
 	/** Gives the event a seq now, under the lock, so that seqs follow the state's changes. */
