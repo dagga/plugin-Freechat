@@ -73,7 +73,11 @@ import plugins.Freechat.wot.WoTException;
  * {@link StateStore#switchIdentity(String, Random)} allows when no identity was in use. If it
  * names one, the engine asks WoT for its keys, and starts the publisher once it has them, or
  * once the user chose an identity again. Until then the service is not ready: the rooms of the
- * store are read, but the calls which need the publisher fail with NOT_READY.
+ * store are read, but the calls which need the publisher fail with NOT_READY. The status shows
+ * that only through its problems, if WoT fails or does not know the identity: it names the view
+ * identity as the one which publishes, since ChatStatus allows no other value outside a
+ * switch, while it does not publish yet. A choice made meanwhile follows the rules of a switch
+ * all the same, see {@link StateStore#switchIdentity(String, Random)}.
  *
  * Every own identity which WoT lists is given to the publisher, and left out of the
  * {@code Seen} entries and of the members shown, whenever WoT lists them: when the reader asks,
@@ -89,6 +93,13 @@ import plugins.Freechat.wot.WoTException;
  * messages: those received when the reader tells them, the user's when the publisher queues
  * them. {@link #getRoomView(RoomName)} merges the messages which the reader keeps with the last
  * {@link #MAX_OWN_MESSAGES} of the user's in {@link ChatMessage#DISPLAY_ORDER}.
+ *
+ * <h2>Memory</h2>
+ * Most of the state is bounded: the reader's, the user's last messages per room, the IDs of the
+ * messages received, and {@link Nicknames}. What grows during a session, by design: the names
+ * of every member shown (the ID part of a name never gets shorter, so {@link DisplayNames}
+ * forgets no one) with its {@link ChatMember}, and the own identities which WoT listed. A few
+ * hundred bytes per member, for the members shown in the joined rooms and asked for.
  *
  * <h2>Termination</h2>
  * See {@link #terminate(Runnable)}: the engine owns the executor and the store which it was
@@ -459,7 +470,8 @@ public final class ChatEngine implements ChatService {
 	}
 
 	@Override public CompletableFuture<Void> addFreechatContext(final String identityID) {
-		checkID(identityID);
+		if(!isValidID(identityID))
+			return invalidID(identityID);
 		return submit("addFreechatContext", new Operation<Void>() {
 			@Override public void run(final Reply<Void> reply) {
 				CompletableFuture<Void> answer;
@@ -490,7 +502,8 @@ public final class ChatEngine implements ChatService {
 	}
 
 	@Override public CompletableFuture<ChatStatus> setActiveIdentity(final String identityID) {
-		checkID(identityID);
+		if(!isValidID(identityID))
+			return invalidID(identityID);
 		return submit("setActiveIdentity", new Operation<ChatStatus>() {
 			@Override public void run(final Reply<ChatStatus> reply) {
 				askOwnIdentities(new OwnIdentitiesHandler() {
@@ -522,15 +535,16 @@ public final class ChatEngine implements ChatService {
 		return submit("join", new Operation<Void>() {
 			@Override public void run(Reply<Void> reply) throws ChatException, IOException {
 				checkReady();
-				boolean joined;
+				boolean joined = false;
+				boolean done = false;
 				deferring = true;
 				try {
 					joined = publisher.join(room);
-				} catch(IOException e) {
-					deferred.clear(); // Nothing changed.
-					throw e;
+					done = true;
 				} finally {
 					deferring = false;
+					if(!done)
+						deferred.clear(); // Not told: no roomJoined or roomLeft precedes them.
 				}
 				if(joined) {
 					final RoomData data = new RoomData();
@@ -561,15 +575,16 @@ public final class ChatEngine implements ChatService {
 		return submit("part", new Operation<Void>() {
 			@Override public void run(Reply<Void> reply) throws ChatException, IOException {
 				checkReady();
-				boolean left;
+				boolean left = false;
+				boolean done = false;
 				deferring = true;
 				try {
 					left = publisher.part(room);
-				} catch(IOException e) {
-					deferred.clear(); // Nothing changed.
-					throw e;
+					done = true;
 				} finally {
 					deferring = false;
+					if(!done)
+						deferred.clear(); // Not told: no roomJoined or roomLeft precedes them.
 				}
 				if(left) {
 					rooms.remove(room);
@@ -612,7 +627,12 @@ public final class ChatEngine implements ChatService {
 		});
 	}
 
-	/** See the interface: the publisher sanitizes and cuts the text. */
+	/**
+	 * See the interface: the publisher sanitizes and cuts the text. It never fails with
+	 * STORAGE_FAILURE here: the publisher writes the topic to the store at once and, if that
+	 * fails, logs it and writes it again before its next insert, which waits for it. The topic
+	 * shows at once all the same.
+	 */
 	@Override public CompletableFuture<Void> setTopic(final RoomName room, final String text) {
 		Objects.requireNonNull(room);
 		Objects.requireNonNull(text);
@@ -652,7 +672,8 @@ public final class ChatEngine implements ChatService {
 	}
 
 	private CompletableFuture<Void> changeIgnored(final String identityID, final boolean ignore) {
-		checkID(identityID);
+		if(!isValidID(identityID))
+			return invalidID(identityID);
 		return submit(ignore ? "ignore" : "unignore", new Operation<Void>() {
 			@Override public void run(final Reply<Void> reply) throws IOException {
 				boolean changed = ignore ? store.ignore(identityID)
@@ -679,7 +700,8 @@ public final class ChatEngine implements ChatService {
 	}
 
 	@Override public CompletableFuture<ChatMember> getMember(final String identityID) {
-		checkID(identityID);
+		if(!isValidID(identityID))
+			return invalidID(identityID);
 		return submit("getMember", new Operation<ChatMember>() {
 			@Override public void run(final Reply<ChatMember> reply) {
 				nicknames.resolve(identityID).thenRun(new Runnable() {
@@ -732,7 +754,8 @@ public final class ChatEngine implements ChatService {
 					reply.fail(storageFailure(e));
 				} catch(RuntimeException e) {
 					Logger.error(ChatEngine.this, "Failed to handle the own identities", e);
-					reply.fail(e);
+					reply.fail(new ChatException(ChatException.Kind.WOT_UNAVAILABLE,
+						"Cannot use the own identities of WoT: " + e, e));
 				}
 			}
 		}));
@@ -856,17 +879,27 @@ public final class ChatEngine implements ChatService {
 		}, delay);
 	}
 
-	/** While a switch is pending, checks the status every {@link #SWITCH_WATCH_INTERVAL}. */
+	/**
+	 * While a switch is pending, checks the status at the time of the switch, then every
+	 * {@link #SWITCH_WATCH_INTERVAL}: the publisher completes the switch without an event, in a
+	 * job at that time which runs before this check, scheduled after it, or else in one of its
+	 * own checks every {@link Publisher#SWITCH_CHECK_INTERVAL} while an insert of the previous
+	 * identity runs. The status may thus lag the switch by up to that interval.
+	 */
 	private void watchSwitch() {
-		if(switchTimer != null || store.getPendingSwitch() == null)
+		if(switchTimer != null)
 			return;
+		PendingSwitch pendingSwitch = store.getPendingSwitch();
+		if(pendingSwitch == null)
+			return;
+		long wait = pendingSwitch.getEarliestPublishTime() - executor.currentTimeMillis();
 		switchTimer = later("Watch the switch of identity", new Runnable() {
 			@Override public void run() {
 				switchTimer = null;
 				refreshStatus();
 				watchSwitch();
 			}
-		}, SWITCH_WATCH_INTERVAL);
+		}, wait > 0 ? wait : SWITCH_WATCH_INTERVAL);
 	}
 
 	private void checkReady() throws ChatException {
@@ -898,12 +931,16 @@ public final class ChatEngine implements ChatService {
 
 	// Members and names ------------------------------------------------------------------------
 
-	/** The member as shown: added to the names shown if it is new, which may rename others. */
+	/**
+	 * The member as shown: added to the names shown if it is new, which may rename others. Its
+	 * nickname is asked again if it is old, see {@link Nicknames#want(String)}: a check of its
+	 * age when it is fresh.
+	 */
 	private ChatMember member(String id) {
+		nicknames.want(id);
 		ChatMember member = displayed.get(id);
 		if(member != null)
 			return member;
-		nicknames.want(id);
 		rename(id, nicknames.nickname(id));
 		return displayed.get(id);
 	}
@@ -997,7 +1034,9 @@ public final class ChatEngine implements ChatService {
 	/** A snapshot of the room, taken after the events up to {@link #lastSeq}. */
 	private RoomView view(RoomName room) {
 		RoomData data = rooms.get(room);
-		ReadRoomState state = reader.getRoomState(room).getNow(null);
+		// Until the reader handled the join, what it keeps is of the previous membership.
+		ReadRoomState state = data.readerCurrent ? reader.getRoomState(room).getNow(null)
+			: null;
 		List<ChatMember> members = new ArrayList<ChatMember>();
 		List<ChatMessage> messages = new ArrayList<ChatMessage>();
 		if(state != null) {
@@ -1326,7 +1365,7 @@ public final class ChatEngine implements ChatService {
 				for(ChatListener listener : listeners) {
 					try {
 						event.give(listener, seq);
-					} catch(RuntimeException e) {
+					} catch(Throwable e) { // An Error of one listener must not stop the others.
 						Logger.error(ChatEngine.this, "A listener of the chat service failed",
 							e);
 					}
@@ -1415,10 +1454,13 @@ public final class ChatEngine implements ChatService {
 		return new ChatException(ChatException.Kind.TERMINATED, "Freechat is stopping");
 	}
 
-	private static void checkID(String identityID) {
-		Objects.requireNonNull(identityID);
-		if(!IdentityIds.isValid(identityID))
-			throw new IllegalArgumentException("Invalid identity ID: " + identityID);
+	/** @throws NullPointerException If the ID is null: the only failure which is thrown. */
+	private static boolean isValidID(String identityID) {
+		return IdentityIds.isValid(Objects.requireNonNull(identityID));
+	}
+
+	private static <T> CompletableFuture<T> invalidID(String identityID) {
+		return invalid("Invalid identity ID: " + identityID);
 	}
 
 	private static <T> CompletableFuture<T> invalid(String message) {
