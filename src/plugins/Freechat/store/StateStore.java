@@ -35,7 +35,7 @@ import freenet.support.SimpleFieldSet;
  * <li>for each own identity and room joined: the topic which the identity set, which every
  *     later edition repeats (section 5);</li>
  * <li>for each room, the members whose editions the node received (section 6.1), with the
- *     highest message number shown of each, so that the messages which their next editions
+ *     highest message number read of each, so that the messages which their next editions
  *     repeat are not shown again (section 4.3);</li>
  * <li>for each room, the members whose USK lookup found no edition there, so that a restart
  *     does not look them up again (section 6.1, "First request");</li>
@@ -61,11 +61,14 @@ import freenet.support.SimpleFieldSet;
  *     if such an insert ends after the switch was requested.</li>
  * <li>Each edition received from a member is passed to
  *     {@link #recordMemberEdition(String, String, long, long)}, then the highest message number
- *     shown of it to {@link #recordShownMessage(String, String, long)}.</li>
+ *     read in it to {@link #recordHighestMessageRead(String, String, long)}.</li>
  * <li>A member which the node never read in a room is first looked up with a USK lookup
  *     (protocol, section 6.1), unless {@link #getNoEditionFoundTime(String, String)} says that
- *     an earlier lookup found nothing: the member never published in the room, and the engine
- *     requests its edition 0 instead. A lookup which finds nothing is passed to
+ *     an earlier lookup found nothing recently: the member never published in the room, and
+ *     the engine requests its edition 0 instead. The engine compares the time of that lookup
+ *     with a freshness bound of its own, such as the interval at which it redoes the lookups:
+ *     an older entry must not make it start from edition 0 when the member has since published
+ *     many editions. A lookup which finds nothing is passed to
  *     {@link #recordNoEditionFound(String, String, long)}.</li>
  * <li>Periodically: {@link #completeSwitchIfDue(long)} (every few seconds, during a switch),
  *     {@link #flushMembers()} (every {@link #MEMBERS_FLUSH_INTERVAL}) and
@@ -117,7 +120,7 @@ import freenet.support.SimpleFieldSet;
  * Room.&lt;r&gt;.Member.&lt;i&gt;.Identity=&lt;ID&gt;
  * Room.&lt;r&gt;.Member.&lt;i&gt;.Edition=&lt;n&gt;
  * Room.&lt;r&gt;.Member.&lt;i&gt;.Received=&lt;ms&gt;
- * Room.&lt;r&gt;.Member.&lt;i&gt;.HighestShownMessage=&lt;n&gt;
+ * Room.&lt;r&gt;.Member.&lt;i&gt;.HighestMessageRead=&lt;n&gt;
  * Room.&lt;r&gt;.NoEditionFound.&lt;i&gt;.Identity=&lt;ID&gt;
  * Room.&lt;r&gt;.NoEditionFound.&lt;i&gt;.Time=&lt;ms&gt;
  * End
@@ -134,7 +137,7 @@ import freenet.support.SimpleFieldSet;
  * {@code Version} changes only when an earlier version of Freechat would misread a file, since
  * it then refuses to start: see {@link UnsupportedFormatException}. Keys which an earlier
  * version can ignore are added as optional keys within the same version. The {@code Topic}
- * entries, {@code HighestShownMessage} and the {@code NoEditionFound} entries were added so:
+ * entries, {@code HighestMessageRead} and the {@code NoEditionFound} entries were added so:
  * the files written without them still load, and an earlier version which reads them ignores
  * them. What it loses then only costs a topic no longer repeated, repeated messages shown
  * again and USK lookups, never a counter.
@@ -674,7 +677,7 @@ public final class StateStore implements Closeable {
 			KnownMember updated = old == null ? received
 				: new KnownMember(Math.max(old.getLastEdition(), edition),
 					Math.max(old.getLastReceivedTime(), receivedTime),
-					old.getHighestShownMessage());
+					old.getHighestMessageRead());
 			if(!updated.equals(old)) {
 				roomMembers.put(identity, updated);
 				membersDirty = true;
@@ -689,18 +692,22 @@ public final class StateStore implements Closeable {
 	}
 
 	/**
-	 * Records that a message of a member was shown in a room, so that the node does not show it
+	 * Records that a message of a member was read in a room, so that the node does not show it
 	 * again when the next editions repeat it, even after a restart (protocol, section 4.3). The
-	 * number only grows: see {@link KnownMember#getHighestShownMessage()}. It is written by the
-	 * next {@link #flushMembers()}, and forgotten with the member by
+	 * number only grows: see {@link KnownMember#getHighestMessageRead()}, which also says what
+	 * happens if the numbering of the member restarts. It is written by the next
+	 * {@link #flushMembers()}, and forgotten with the member by
 	 * {@link #pruneKnownMembers(long)}.
 	 *
-	 * @param number The number of the message, or the highest of several shown at once.
-	 * @throws IllegalStateException If the member is not known in the room: the edition which
-	 *     held the message must be passed to
-	 *     {@link #recordMemberEdition(String, String, long, long)} first.
+	 * The number is kept on the member, so the edition which held the message must be passed to
+	 * {@link #recordMemberEdition(String, String, long, long)} first. If the member is not known
+	 * in the room, nothing is recorded: for example an edition too old to be recorded, which the
+	 * next prune would drop anyway.
+	 *
+	 * @param number The number of the message, or the highest of several read at once.
+	 * @return False if the member is not known in the room: nothing was recorded.
 	 */
-	public void recordShownMessage(String room, String identity, long number) {
+	public boolean recordHighestMessageRead(String room, String identity, long number) {
 		checkValue("room", room, false);
 		checkValue("identity", identity, false);
 		if(number < 0)
@@ -709,12 +716,13 @@ public final class StateStore implements Closeable {
 			Map<String, KnownMember> roomMembers = members.get(room);
 			KnownMember old = roomMembers == null ? null : roomMembers.get(identity);
 			if(old == null)
-				throw new IllegalStateException(identity + " is not known in " + room);
-			if(number <= old.getHighestShownMessage())
-				return;
-			roomMembers.put(identity, new KnownMember(old.getLastEdition(),
-				old.getLastReceivedTime(), number));
-			membersDirty = true;
+				return false;
+			if(number > old.getHighestMessageRead()) {
+				roomMembers.put(identity, new KnownMember(old.getLastEdition(),
+					old.getLastReceivedTime(), number));
+				membersDirty = true;
+			}
+			return true;
 		}
 	}
 
@@ -1230,9 +1238,9 @@ public final class StateStore implements Closeable {
 				fs.putSingle(prefix + "Identity", member.getKey());
 				fs.put(prefix + "Edition", member.getValue().getLastEdition());
 				fs.put(prefix + "Received", member.getValue().getLastReceivedTime());
-				if(member.getValue().getHighestShownMessage() != KnownMember.NO_MESSAGE)
-					fs.put(prefix + "HighestShownMessage",
-						member.getValue().getHighestShownMessage());
+				if(member.getValue().getHighestMessageRead() != KnownMember.NO_MESSAGE)
+					fs.put(prefix + "HighestMessageRead",
+						member.getValue().getHighestMessageRead());
 			}
 			Map<String, Long> lookups = noEditionFound.get(room);
 			if(lookups == null)
@@ -1258,10 +1266,10 @@ public final class StateStore implements Closeable {
 			TreeMap<String, KnownMember> roomMembers = new TreeMap<String, KnownMember>();
 			for(SimpleFieldSet member : getSubsets(room, "Member")) {
 				String identity = getValue(member, "Identity");
-				String shown = member.get("HighestShownMessage");
+				String read = member.get("HighestMessageRead");
 				KnownMember known = new KnownMember(getLong(member, "Edition"),
-					getLong(member, "Received"), shown == null ? KnownMember.NO_MESSAGE
-						: parseLong("HighestShownMessage", shown));
+					getLong(member, "Received"), read == null ? KnownMember.NO_MESSAGE
+						: parseLong("HighestMessageRead", read));
 				if(roomMembers.put(identity, known) != null)
 					throw new IOException("Twice the same member: " + identity);
 			}

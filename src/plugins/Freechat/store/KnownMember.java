@@ -8,18 +8,19 @@ package plugins.Freechat.store;
  * restart it can:
  * - poll the member as "known in the room" for 30 days (protocol, section 6.1);
  * - request the edition after the last one read, instead of a slower USK lookup;
- * - not show again the messages which the next editions of the member repeat (section 4.3).
+ * - drop the messages which the next editions of the member repeat, instead of showing them
+ *   again (section 4.3).
  *
  * Immutable.
  */
 public final class KnownMember {
 
-	/** Returned by {@link #getHighestShownMessage()} when no message of the member was shown. */
+	/** Returned by {@link #getHighestMessageRead()} when no message of the member was read. */
 	public static final long NO_MESSAGE = -1;
 
 	private final long lastEdition;
 	private final long lastReceivedTime;
-	private final long highestShownMessage;
+	private final long highestMessageRead;
 
 	/**
 	 * @param lastEdition The highest edition number of the member read in the room.
@@ -33,18 +34,18 @@ public final class KnownMember {
 	/**
 	 * @param lastEdition See {@link #KnownMember(long, long)}.
 	 * @param lastReceivedTime See {@link #KnownMember(long, long)}.
-	 * @param highestShownMessage The highest message number of the member shown in the room, or
+	 * @param highestMessageRead The highest message number of the member read in the room, or
 	 *     {@link #NO_MESSAGE}.
 	 */
-	public KnownMember(long lastEdition, long lastReceivedTime, long highestShownMessage) {
+	public KnownMember(long lastEdition, long lastReceivedTime, long highestMessageRead) {
 		if(lastEdition < 0)
 			throw new IllegalArgumentException("Negative edition: " + lastEdition);
-		if(highestShownMessage < NO_MESSAGE)
+		if(highestMessageRead < NO_MESSAGE)
 			throw new IllegalArgumentException("Negative message number: "
-				+ highestShownMessage);
+				+ highestMessageRead);
 		this.lastEdition = lastEdition;
 		this.lastReceivedTime = lastReceivedTime;
-		this.highestShownMessage = highestShownMessage;
+		this.highestMessageRead = highestMessageRead;
 	}
 
 	public long getLastEdition() {
@@ -56,10 +57,20 @@ public final class KnownMember {
 		return lastReceivedTime;
 	}
 
-	/** The highest message number of the member which the node showed in the room, or
-	 *  {@link #NO_MESSAGE}. A reader drops a message whose number is not above it. */
-	public long getHighestShownMessage() {
-		return highestShownMessage;
+	/**
+	 * The highest message number of the member which the node read in the room, or
+	 * {@link #NO_MESSAGE}. A reader drops a message whose number is not above it. It counts the
+	 * messages read, whether they were shown or not: those of an ignored member, or too old to
+	 * be shown, are read too.
+	 *
+	 * It never goes back. If the numbering of the member restarts, for example because its
+	 * node lost its state, the reader therefore drops the member's messages until their numbers
+	 * pass this one, or until the member is pruned (see
+	 * {@link StateStore#pruneKnownMembers(long)}). The protocol forbids such a restart
+	 * (section 4.3).
+	 */
+	public long getHighestMessageRead() {
+		return highestMessageRead;
 	}
 
 	@Override
@@ -68,17 +79,17 @@ public final class KnownMember {
 			return false;
 		KnownMember other = (KnownMember) o;
 		return lastEdition == other.lastEdition && lastReceivedTime == other.lastReceivedTime
-			&& highestShownMessage == other.highestShownMessage;
+			&& highestMessageRead == other.highestMessageRead;
 	}
 
 	@Override
 	public int hashCode() {
-		return (int) ((lastEdition * 31 + lastReceivedTime) * 31 + highestShownMessage);
+		return (int) ((lastEdition * 31 + lastReceivedTime) * 31 + highestMessageRead);
 	}
 
 	@Override
 	public String toString() {
 		return "KnownMember[lastEdition=" + lastEdition + ", lastReceivedTime="
-			+ lastReceivedTime + ", highestShownMessage=" + highestShownMessage + "]";
+			+ lastReceivedTime + ", highestMessageRead=" + highestMessageRead + "]";
 	}
 }
