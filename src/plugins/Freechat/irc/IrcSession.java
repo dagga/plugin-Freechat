@@ -787,8 +787,8 @@ final class IrcSession {
 			follow(message);
 			String text = clean(message.getText());
 			if(serverTime) {
-				String tags = "@time=" + SERVER_TIME_FORMAT.format(
-					Instant.ofEpochMilli(message.getTime())) + " ";
+				String tags = "@time=" + IrcLine.escapeTagValue(SERVER_TIME_FORMAT.format(
+					Instant.ofEpochMilli(message.getTime()))) + " ";
 				for(String line : IrcLine.formatText(prefixOf(message.getAuthor()), "PRIVMSG",
 						channel.name, text, message.isAction()))
 					send(tags + line);
