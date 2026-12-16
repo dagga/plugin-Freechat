@@ -21,7 +21,7 @@ import plugins.Freechat.chat.ChatDirectory;
 import plugins.Freechat.chat.ChatEngine;
 import plugins.Freechat.chat.ChatService;
 import plugins.Freechat.engine.SingleThreadExecutor;
-import plugins.Freechat.irc.IrcServer;
+import plugins.Freechat.store.SettingsFile;
 import plugins.Freechat.store.StateStore;
 import plugins.Freechat.transport.FredTransport;
 import plugins.Freechat.ui.web.WebInterface;
@@ -33,9 +33,9 @@ import plugins.Freechat.wot.WoTClient;
  * It creates the parts of Freechat, the state store, the transport over fred, the client of the
  * Web of Trust and the engine's thread, and starts the {@link ChatEngine}, which the user
  * interfaces use through {@link #getChatService()}. Then it adds the web pages to the node's web
- * interface, and starts the IRC server on the loopback address, port
- * {@link IrcServer#DEFAULT_PORT}, without a password: only the programs of this machine reach it.
- * The web pages tell whether it runs, see {@link IrcRunner}.
+ * interface, and starts the IRC server on the loopback address, without a password: only the
+ * programs of this machine reach it. The settings page of the web interface chooses its port, or
+ * turns it off, and the pages tell whether it runs: see {@link IrcRunner}.
  */
 public final class Freechat implements FredPlugin, FredPluginThreadless, FredPluginVersioned,
 		FredPluginRealVersioned {
@@ -102,9 +102,9 @@ public final class Freechat implements FredPlugin, FredPluginThreadless, FredPlu
 			unownedStore = null;
 			unownedExecutor = null;
 			chat.start();
-			IrcRunner ircRunner = new IrcRunner(chat, IrcServer.DEFAULT_PORT);
+			IrcRunner ircRunner = new IrcRunner(chat, new SettingsFile(directory));
 			irc = ircRunner;
-			WebInterface pages = new WebInterface(pr, chat, ircRunner);
+			WebInterface pages = new WebInterface(pr, chat, ircRunner, ircRunner);
 			web = pages;
 			pages.register();
 			// If its port cannot be opened, Freechat runs without it: the pages say why.

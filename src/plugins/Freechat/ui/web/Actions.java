@@ -125,8 +125,11 @@ final class Actions {
 		}
 	}
 
-	/** Compares in constant time, so that the time of the answer tells nothing of it. */
-	private boolean isFormPassword(String received) {
+	/**
+	 * Checks the form password of a POST, for the pages which handle their own forms too.
+	 * Compares in constant time, so that the time of the answer tells nothing of it.
+	 */
+	boolean isFormPassword(String received) {
 		if(received == null || received.isEmpty() || formPassword == null)
 			return false;
 		return MessageDigest.isEqual(received.getBytes(StandardCharsets.UTF_8),

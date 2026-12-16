@@ -66,6 +66,14 @@ public final class RoomListPageTest {
 	}
 
 	@Test
+	public void testIrcDisabledLinksToTheSettings() {
+		web.irc = IrcStatus.disabled();
+		String html = web.roomListPage();
+		assertTrue(html, html.contains("IRC server is off."));
+		assertTrue(html, html.contains("href=\"/Freechat/Settings\""));
+	}
+
+	@Test
 	public void testIrcStopped() {
 		web.irc = IrcStatus.stopped();
 		assertTrue(web.roomListPage().contains("IRC server does not run."));

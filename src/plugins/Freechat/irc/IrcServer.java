@@ -48,9 +48,6 @@ import plugins.Freechat.protocol.RoomName;
  */
 public final class IrcServer {
 
-	/** The usual port of IRC. */
-	public static final int DEFAULT_PORT = 6667;
-
 	/** Why the clients are closed when the plugin stops. */
 	static final String STOPPING = "Freechat is stopping";
 

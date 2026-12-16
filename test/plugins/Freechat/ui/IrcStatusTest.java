@@ -40,6 +40,15 @@ public final class IrcStatusTest {
 	}
 
 	@Test
+	public void testDisabled() {
+		IrcStatus status = IrcStatus.disabled();
+		assertEquals(IrcStatus.State.DISABLED, status.getState());
+		assertNull(status.getAddress());
+		assertEquals(0, status.getPort());
+		assertNull(status.getReason());
+	}
+
+	@Test
 	public void testInvalid() {
 		for(int port : new int[] { 0, 65536 }) {
 			try {

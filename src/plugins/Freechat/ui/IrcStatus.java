@@ -16,11 +16,14 @@ public final class IrcStatus {
 		RUNNING,
 		/** It could not open the port {@link #getPort()}, for the {@link #getReason()}. */
 		FAILED,
+		/** The user turned it off in the settings. */
+		DISABLED,
 		/** It is not started yet, or stopped. */
 		STOPPED
 	}
 
 	private static final IrcStatus STOPPED = new IrcStatus(State.STOPPED, null, 0, null);
+	private static final IrcStatus DISABLED = new IrcStatus(State.DISABLED, null, 0, null);
 
 	private final State state;
 	private final String address;
@@ -58,6 +61,10 @@ public final class IrcStatus {
 		return STOPPED;
 	}
 
+	public static IrcStatus disabled() {
+		return DISABLED;
+	}
+
 	private static int checkPort(int port) {
 		if(port < 1 || port > 65535)
 			throw new IllegalArgumentException("Invalid port: " + port);
@@ -73,7 +80,7 @@ public final class IrcStatus {
 		return address;
 	}
 
-	/** @return The port listened on, or which could not be opened; 0 if stopped. */
+	/** @return The port listened on, or which could not be opened; 0 otherwise. */
 	public int getPort() {
 		return port;
 	}
@@ -89,6 +96,8 @@ public final class IrcStatus {
 				return "IRC server listening on " + address + ":" + port;
 			case FAILED:
 				return "IRC server failed on port " + port + ": " + reason;
+			case DISABLED:
+				return "IRC server disabled";
 			default:
 				return "IRC server stopped";
 		}
