@@ -52,9 +52,10 @@ public interface ChatListener {
 	void memberLeft(long seq, RoomName room, ChatMember member, Departure departure);
 
 	/**
-	 * The name to show of a member changed: its nickname became known or changed, or another
-	 * member with a similar name made the service lengthen its ID part. For all rooms, like IRC's
-	 * NICK. Members of the user's own identities may be renamed too.
+	 * The name to show of a member changed: its nickname became known or changed, or a member
+	 * new to the service, whose ID starts alike, made the service lengthen its ID part, which
+	 * never gets shorter during a session. For all rooms, like IRC's NICK. Members of the user's
+	 * own identities may be renamed too.
 	 */
 	void memberRenamed(long seq, ChatMember previous, ChatMember member);
 
