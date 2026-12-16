@@ -78,6 +78,11 @@ public final class IrcServer {
 		int maxReplay = 100;
 		/** How long {@link IrcServer#stop()} waits for the threads. */
 		int stopWaitMillis = 5000;
+		/**
+		 * How long {@link IrcServer#stop(String)} lets the clients receive why they are closed,
+		 * before it closes them at once.
+		 */
+		int closeWaitMillis = 1000;
 	}
 
 	private final ChatService service;
@@ -154,13 +159,22 @@ public final class IrcServer {
 				+ ", which is not a loopback address: its traffic is not encrypted");
 		}
 		ServerSocket socket = new ServerSocket();
+		boolean started = false;
 		try {
 			socket.bind(new InetSocketAddress(bindAddress, port), 16);
-		} catch(IOException e) {
-			socket.close();
-			throw e;
+			serverSocket = socket;
+			startThreads();
+			started = true;
+		} finally {
+			if(!started)
+				undoStart(socket);
 		}
-		serverSocket = socket;
+		Logger.normal(this, "IRC server listening on " + bindAddress.getHostAddress() + ":"
+			+ getPort());
+	}
+
+	/** Listens to the service and starts the timer and the thread which accepts the clients. */
+	private void startThreads() {
 		service.addListener(listener);
 		timer = new ScheduledThreadPoolExecutor(1, new ThreadFactory() {
 			@Override public Thread newThread(Runnable runnable) {
@@ -184,8 +198,28 @@ public final class IrcServer {
 		}, "Freechat IRC server");
 		acceptor.setDaemon(true);
 		acceptor.start();
-		Logger.normal(this, "IRC server listening on " + bindAddress.getHostAddress() + ":"
-			+ getPort());
+	}
+
+	/**
+	 * Undoes a start which threw before its end, so that the port is free again: the acceptor,
+	 * started last, never runs then.
+	 */
+	private void undoStart(ServerSocket socket) {
+		if(timer != null)
+			timer.shutdownNow();
+		timer = null;
+		acceptor = null;
+		serverSocket = null;
+		try {
+			service.removeListener(listener);
+		} catch(RuntimeException e) {
+			Logger.error(this, "Cannot stop listening to the chat service", e);
+		}
+		try {
+			socket.close();
+		} catch(IOException e) {
+			// Closed anyway.
+		}
 	}
 
 	/**
@@ -193,6 +227,17 @@ public final class IrcServer {
 	 * Does nothing if it is stopped already. Never leaves the rooms.
 	 */
 	public void stop() {
+		stop(null);
+	}
+
+	/**
+	 * Closes the port, tells every client why it is closed with an ERROR line, waits at most
+	 * {@link Limits#closeWaitMillis} for them to receive it, then stops as {@link #stop()}.
+	 *
+	 * @param reason Why, such as "Freechat's IRC settings changed", or null to close the
+	 *     clients at once.
+	 */
+	public void stop(String reason) {
 		ServerSocket socket;
 		Thread acceptThread;
 		ScheduledThreadPoolExecutor timerThread;
@@ -206,7 +251,12 @@ public final class IrcServer {
 		}
 		if(timerThread != null)
 			timerThread.shutdownNow();
-		service.removeListener(listener);
+		try {
+			service.removeListener(listener);
+		} catch(RuntimeException e) {
+			// The port must close all the same.
+			Logger.error(this, "Cannot stop listening to the chat service", e);
+		}
 		if(socket != null) {
 			try {
 				socket.close();
@@ -215,10 +265,12 @@ public final class IrcServer {
 			}
 		}
 		List<IrcConnection> open = new ArrayList<IrcConnection>(connections);
+		boolean interrupted = false;
+		if(reason != null)
+			interrupted = closeWithReason(open, reason);
 		for(IrcConnection connection : open)
 			connection.closeNow(null);
 		long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(limits.stopWaitMillis);
-		boolean interrupted = false;
 		try {
 			if(acceptThread != null)
 				TimeUnit.NANOSECONDS.timedJoin(acceptThread, deadline - System.nanoTime());
@@ -232,6 +284,26 @@ public final class IrcServer {
 		if(interrupted)
 			Thread.currentThread().interrupt();
 		Logger.normal(this, "IRC server stopped");
+	}
+
+	/**
+	 * Asks the workers of the connections to tell their client why it is closed, and to close
+	 * it, after the lines queued before. Waits at most {@link Limits#closeWaitMillis} for them.
+	 *
+	 * @return Whether the thread was interrupted while it waited.
+	 */
+	private boolean closeWithReason(List<IrcConnection> open, final String reason) {
+		for(final IrcConnection connection : open)
+			connection.post(() -> connection.close(reason));
+		long deadline = System.nanoTime()
+			+ TimeUnit.MILLISECONDS.toNanos(limits.closeWaitMillis);
+		try {
+			for(IrcConnection connection : open)
+				connection.join(deadline);
+			return false;
+		} catch(InterruptedException e) {
+			return true;
+		}
 	}
 
 	/** @return The port listened on, the one chosen if 0 was given, or -1 before start(). */
