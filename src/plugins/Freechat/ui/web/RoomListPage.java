@@ -38,8 +38,9 @@ final class RoomListPage implements PageToadlet.Handler {
 	@Override public Page get(Form query) {
 		HTMLNode content = new HTMLNode("div", "id", "freechat");
 		String title = Text.get("Rooms.Title");
+		ChatStatus status = null;
 		try {
-			ChatStatus status = Calls.await(service.getStatus());
+			status = Calls.await(service.getStatus());
 			StatusBox.add(content, status, null);
 		} catch(Calls.Failure e) {
 			StatusBox.add(content, null, e);
@@ -55,15 +56,12 @@ final class RoomListPage implements PageToadlet.Handler {
 		}
 
 		HTMLNode rooms = Html.infobox(content, "infobox-normal", Text.get("Rooms.Joined"));
-		try {
-			List<RoomName> joined = Calls.await(service.getJoinedRooms());
-			if(joined.isEmpty())
-				rooms.addChild("p", Text.get("Rooms.None"));
-			else
-				joinedTable(rooms, joined);
-		} catch(Calls.Failure e) {
-			rooms.addChild("p", "class", "freechat-error", e.getMessage());
-		}
+		if(status == null)
+			rooms.addChild("p", "class", "freechat-error", Text.get("Rooms.Unknown"));
+		else if(status.getJoinedRooms().isEmpty())
+			rooms.addChild("p", Text.get("Rooms.None"));
+		else
+			joinedTable(rooms, status.getJoinedRooms());
 
 		HTMLNode join = Html.infobox(content, "infobox-normal", Text.get("Rooms.JoinHeader"));
 		HTMLNode form = Html.form(join, WebInterface.PATH, formPassword);
