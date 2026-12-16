@@ -32,6 +32,8 @@ import freenet.support.SimpleFieldSet;
  * <li>for each own identity and room: the next message number, which never goes back
  *     (section 4.3), the next edition number, the inserts in flight, the time of the last
  *     edition inserted, and the last messages published, which the next editions repeat;</li>
+ * <li>for each own identity and room joined: the topic which the identity set, which every
+ *     later edition repeats (section 5);</li>
  * <li>for each room, the members whose editions the node received (section 6.1);</li>
  * <li>the local ignore list, never published (section 2).</li>
  * </ul>
@@ -46,6 +48,8 @@ import freenet.support.SimpleFieldSet;
  *     identity's own latest edition in the room with a USK lookup, and pass it to
  *     {@link #raiseCounters(String, String, long, long)} before publishing.</li>
  * <li>A message sent gets its number from {@link #takeMessageNumber(String, String)}.</li>
+ * <li>A topic set is passed to {@link #setOwnTopic(String, String, String, long)}, and the
+ *     editions of the identity in the room repeat {@link #getOwnTopic(String, String)}.</li>
  * <li>Before each insert, {@link #beginInsert(String, String, long)} records it as in flight
  *     and gives its edition number. When it ends, {@link #recordEditionInserted} or
  *     {@link #recordInsertFailed(String, String, long)} records the outcome. A switch never
@@ -87,6 +91,10 @@ import freenet.support.SimpleFieldSet;
  * Publication.&lt;i&gt;.Message.&lt;j&gt;.Time=&lt;ms&gt;
  * Publication.&lt;i&gt;.Message.&lt;j&gt;.Text=&lt;text&gt;
  * Publication.&lt;i&gt;.Message.&lt;j&gt;.Action=true
+ * Topic.&lt;i&gt;.Identity=&lt;ID&gt;
+ * Topic.&lt;i&gt;.Room=&lt;room&gt;
+ * Topic.&lt;i&gt;.Text=&lt;text&gt;                      may be empty
+ * Topic.&lt;i&gt;.Time=&lt;ms&gt;
  * End
  * CRC32=&lt;checksum&gt;
  * </pre></li>
@@ -341,7 +349,9 @@ public final class StateStore implements Closeable {
 	/**
 	 * Removes a room from the rooms joined. Its message and edition numbers are kept: if the
 	 * user comes back, the numbering must go on, since the edition numbers of the room's USK
-	 * cannot be reused.
+	 * cannot be reused. The topics set in the room are dropped, those of every own identity:
+	 * the rooms joined belong to the user, so the room is left by all of them, and an identity
+	 * which comes back starts without a topic.
 	 *
 	 * @return False if the user was not in the room.
 	 */
@@ -350,8 +360,44 @@ public final class StateStore implements Closeable {
 			return false;
 		State next = state.copy();
 		next.rooms.remove(room);
+		next.topics.keySet().removeIf(key -> key.endsWith(KEY_SEPARATOR + room));
 		saveState(next);
 		return true;
+	}
+
+	// Own topics -----------------------------------------------------------------------------
+
+	/**
+	 * Records the topic which an own identity sets in a room, which every later edition of the
+	 * identity in the room repeats (protocol, section 5). It replaces the previous one, and is
+	 * written to the disk before this returns.
+	 *
+	 * It stays until the room is left, see {@link #leaveRoom(String)}. It belongs to the
+	 * identity: it stays across a switch, and the topic of another identity is another one.
+	 *
+	 * @param text See {@link OwnTopic#OwnTopic(String, long)}. Empty if the identity cleared the
+	 *     topic: its editions must still repeat that.
+	 * @param time When the identity set it, in milliseconds since 1970-01-01 UTC, unrounded.
+	 * @throws IllegalArgumentException If a value is not allowed.
+	 * @throws IllegalStateException If the user is not in the room.
+	 */
+	public synchronized void setOwnTopic(String identity, String room, String text, long time)
+			throws IOException {
+		String key = key(identity, room);
+		OwnTopic topic = new OwnTopic(text, time);
+		if(!state.rooms.contains(room))
+			throw new IllegalStateException("A topic in " + room + ", which is not joined");
+		if(topic.equals(state.topics.get(key)))
+			return;
+		State next = state.copy();
+		next.topics.put(key, topic);
+		saveState(next);
+	}
+
+	/** The topic which an own identity set in a room, or null if it set none since it joined
+	 *  the room, see {@link #setOwnTopic(String, String, String, long)}. */
+	public synchronized OwnTopic getOwnTopic(String identity, String room) {
+		return state.topics.get(key(identity, room));
 	}
 
 	// Publication ----------------------------------------------------------------------------
@@ -842,6 +888,8 @@ public final class StateStore implements Closeable {
 		/** By {@link StateStore#key(String, String)}. The values are never changed once in a
 		 *  map: they are copied, see {@link Publication#copy()}. */
 		final TreeMap<String, Publication> publications = new TreeMap<String, Publication>();
+		/** By {@link StateStore#key(String, String)}. */
+		final TreeMap<String, OwnTopic> topics = new TreeMap<String, OwnTopic>();
 
 		State copy() {
 			State copy = new State();
@@ -851,6 +899,7 @@ public final class StateStore implements Closeable {
 			copy.rooms.addAll(rooms);
 			copy.ignored.addAll(ignored);
 			copy.publications.putAll(publications);
+			copy.topics.putAll(topics);
 			return copy;
 		}
 	}
@@ -946,6 +995,15 @@ public final class StateStore implements Closeable {
 					fs.put(messagePrefix + "Action", true);
 			}
 		}
+		i = 0;
+		for(Map.Entry<String, OwnTopic> topic : state.topics.entrySet()) {
+			String prefix = "Topic." + i++ + ".";
+			int separator = topic.getKey().indexOf(KEY_SEPARATOR);
+			fs.putSingle(prefix + "Identity", topic.getKey().substring(0, separator));
+			fs.putSingle(prefix + "Room", topic.getKey().substring(separator + 1));
+			fs.putSingle(prefix + "Text", topic.getValue().getText());
+			fs.put(prefix + "Time", topic.getValue().getTime());
+		}
 		return fs;
 	}
 
@@ -1000,6 +1058,15 @@ public final class StateStore implements Closeable {
 					!= null)
 				throw new IOException("Twice the same publication: " + publication.identity
 					+ " in " + publication.room);
+		}
+		for(SimpleFieldSet entry : getSubsets(fs, "Topic")) {
+			String identity = getValue(entry, "Identity");
+			String room = getValue(entry, "Room");
+			if(!state.rooms.contains(room))
+				throw new IOException("A topic in " + room + ", which is not joined");
+			OwnTopic topic = new OwnTopic(getValue(entry, "Text", true), getTime(entry, "Time"));
+			if(state.topics.put(key(identity, room), topic) != null)
+				throw new IOException("Twice the same topic: " + identity + " in " + room);
 		}
 		return state;
 	}
@@ -1084,6 +1151,17 @@ public final class StateStore implements Closeable {
 	/** Counters and times are never negative. */
 	private static long getLong(SimpleFieldSet fs, String key) throws IOException {
 		return parseLong(key, getValue(fs, key));
+	}
+
+	/** A time between {@link #MIN_PLAUSIBLE_TIME} and {@link #MAX_PLAUSIBLE_TIME}. */
+	private static long getTime(SimpleFieldSet fs, String key) throws IOException {
+		long time = getLong(fs, key);
+		try {
+			checkTime(key, time);
+		} catch(IllegalArgumentException e) {
+			throw new IOException(e.getMessage(), e);
+		}
+		return time;
 	}
 
 	private static long getOptionalTime(SimpleFieldSet fs, String key) throws IOException {

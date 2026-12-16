@@ -358,6 +358,146 @@ public final class StateStoreTest {
 		assertEquals(1, reloaded.getNextEdition(ALICE, ROOM));
 	}
 
+	@Test
+	public void testOwnTopicIsKeptPerIdentityAndRoom() throws IOException {
+		StateStore store = openAsAlice();
+		store.joinRoom(ROOM);
+		store.joinRoom(OTHER_ROOM);
+		assertNull(store.getOwnTopic(ALICE, ROOM));
+		store.setOwnTopic(ALICE, ROOM, "build 1507 is out", T0);
+		assertEquals(new OwnTopic("build 1507 is out", T0), store.getOwnTopic(ALICE, ROOM));
+		assertNull(store.getOwnTopic(ALICE, OTHER_ROOM));
+		assertNull(store.getOwnTopic(BOB, ROOM));
+		// A later topic replaces it; an empty one clears the topic, which is still repeated.
+		store.setOwnTopic(ALICE, ROOM, "", T0 + MINUTE);
+		assertEquals(new OwnTopic("", T0 + MINUTE), store.getOwnTopic(ALICE, ROOM));
+		// Another identity has its own: a switch keeps Alice's for Alice only.
+		store.switchIdentity(BOB, new Random());
+		store.setOwnTopic(BOB, ROOM, "  a=b # \u00e9\ud83d\ude00", T0 + 2 * MINUTE);
+		store.setOwnTopic(ALICE, OTHER_ROOM, "other", T0);
+
+		StateStore reloaded = open();
+		assertEquals(new OwnTopic("", T0 + MINUTE), reloaded.getOwnTopic(ALICE, ROOM));
+		assertEquals(new OwnTopic("  a=b # \u00e9\ud83d\ude00", T0 + 2 * MINUTE),
+			reloaded.getOwnTopic(BOB, ROOM));
+		assertEquals(new OwnTopic("other", T0), reloaded.getOwnTopic(ALICE, OTHER_ROOM));
+		assertNull(reloaded.getOwnTopic(BOB, OTHER_ROOM));
+		// A topic is not a publication record: the counters must still be looked up.
+		assertFalse(reloaded.hasPublicationRecord(BOB, ROOM));
+	}
+
+	@Test
+	public void testLeavingARoomDropsItsTopics() throws IOException {
+		StateStore store = openAsAlice();
+		store.joinRoom(ROOM);
+		store.joinRoom(OTHER_ROOM);
+		store.setOwnTopic(ALICE, ROOM, "alice", T0);
+		store.setOwnTopic(BOB, ROOM, "bob", T0);
+		store.setOwnTopic(ALICE, OTHER_ROOM, "kept", T0);
+		store.takeMessageNumber(ALICE, ROOM);
+		assertTrue(store.leaveRoom(ROOM));
+		assertNull(store.getOwnTopic(ALICE, ROOM));
+		assertNull(store.getOwnTopic(BOB, ROOM));
+		assertEquals(new OwnTopic("kept", T0), store.getOwnTopic(ALICE, OTHER_ROOM));
+		StateStore reloaded = open();
+		assertNull(reloaded.getOwnTopic(ALICE, ROOM));
+		assertNull(reloaded.getOwnTopic(BOB, ROOM));
+		assertEquals(new OwnTopic("kept", T0), reloaded.getOwnTopic(ALICE, OTHER_ROOM));
+		assertEquals(1, reloaded.getNextMessageNumber(ALICE, ROOM));
+		// Back in the room, the identity starts without a topic.
+		reloaded.joinRoom(ROOM);
+		assertNull(reloaded.getOwnTopic(ALICE, ROOM));
+	}
+
+	@Test
+	public void testInvalidOwnTopicsAreRefused() throws IOException {
+		StateStore store = openAsAlice();
+		store.joinRoom(ROOM);
+		StringBuilder tooLong = new StringBuilder();
+		for(int i = 0; i < 67; i++)
+			tooLong.append('\u00e9'); // 134 bytes...
+		tooLong.append("\u65e5\u65e5\u65e5\u65e5\u65e5\u65e5\u65e5\u65e5\u65e5\u65e5"
+			+ "\u65e5\u65e5\u65e5\u65e5\u65e5\u65e5\u65e5\u65e5\u65e5\u65e5"
+			+ "\u65e5\u65e5x"); // ...plus 67: 201 bytes.
+		String limit = tooLong.substring(0, tooLong.length() - 1);
+		store.setOwnTopic(ALICE, ROOM, limit, T0);
+		assertEquals(limit, open().getOwnTopic(ALICE, ROOM).getText());
+		for(String bad : new String[] { tooLong.toString(), "a\nb", "a\rb", "tab\t",
+				"lone \ud83d surrogate", "\ude00", "\u007f" }) {
+			try {
+				store.setOwnTopic(ALICE, ROOM, bad, T0);
+				fail(bad);
+			} catch(IllegalArgumentException e) {
+				// Expected.
+			}
+		}
+		try {
+			store.setOwnTopic(ALICE, ROOM, null, T0);
+			fail();
+		} catch(IllegalArgumentException e) {
+			// Expected.
+		}
+		try {
+			store.setOwnTopic(ALICE, ROOM, "seconds", T0 / 1000);
+			fail();
+		} catch(IllegalArgumentException e) {
+			// Expected.
+		}
+		try {
+			store.setOwnTopic(ALICE, OTHER_ROOM, "not joined", T0);
+			fail();
+		} catch(IllegalStateException e) {
+			// Expected.
+		}
+		assertEquals(limit, store.getOwnTopic(ALICE, ROOM).getText());
+		assertNull(store.getOwnTopic(ALICE, OTHER_ROOM));
+	}
+
+	@Test
+	public void testInvalidOwnTopicsAreRefusedOnLoad() throws IOException {
+		StateStore store = openAsAlice();
+		store.joinRoom(ROOM);
+		store.setOwnTopic(ALICE, ROOM, "valid", T0);
+		StateFile main = new StateFile(directory, StateStore.STATE_FILE_NAME, true);
+		byte[] valid = Files.readAllBytes(stateFile().toPath());
+		byte[] backup = Files.readAllBytes(stateBackup().toPath());
+		StringBuilder tooLong = new StringBuilder();
+		for(int i = 0; i < 201; i++)
+			tooLong.append('x');
+		for(String[] change : new String[][] {
+				{ "Topic.0.Time", "-1" },
+				{ "Topic.0.Time", String.valueOf(T0 / 1000) },
+				{ "Topic.0.Time", "4102444800000" },
+				{ "Topic.0.Time", "soon" },
+				{ "Topic.0.Time", null },
+				{ "Topic.0.Text", tooLong.toString() },
+				{ "Topic.0.Text", "tab\t" },
+				{ "Topic.0.Text", null },
+				{ "Topic.0.Room", OTHER_ROOM },
+				{ "Topic.0.Room", "" },
+				{ "Topic.0.Identity", "" },
+				{ "Topic.1.Identity", ALICE } }) {
+			Files.write(stateFile().toPath(), valid);
+			SimpleFieldSet invalid = StateFile.parse(stateFile());
+			if(change[0].startsWith("Topic.1.")) {
+				// The same identity and room twice.
+				invalid.putOverwrite("Topic.1.Identity", ALICE);
+				invalid.putOverwrite("Topic.1.Room", ROOM);
+				invalid.putOverwrite("Topic.1.Text", "twice");
+				invalid.putOverwrite("Topic.1.Time", String.valueOf(T0));
+			} else if(change[1] == null) {
+				invalid.removeValue(change[0]);
+			} else {
+				invalid.putOverwrite(change[0], change[1]);
+			}
+			main.write(invalid);
+			Files.write(stateBackup().toPath(), backup);
+			// The main file is refused, and the backup gives the valid topic back.
+			assertEquals(change[0] + "=" + change[1], new OwnTopic("valid", T0),
+				open().getOwnTopic(ALICE, ROOM));
+		}
+	}
+
 	/** If the write fails, nothing changes in memory either: the number is not handed out, and
 	 *  the next call hands out the same one. */
 	@Test
