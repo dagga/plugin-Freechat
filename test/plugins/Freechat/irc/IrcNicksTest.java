@@ -10,13 +10,20 @@ import static org.junit.Assert.assertTrue;
 import org.junit.Test;
 
 import plugins.Freechat.chat.ChatMember;
+import plugins.Freechat.chat.DisplayNames;
 
 public final class IrcNicksTest {
 
 	private static final String ID = "LXR1bTbdCKsfTxzV5uXH9gNEXQbJTkT9gBhJRF1jq3oA";
 
+	/** The IRC nickname of a member with that WoT nickname, named as the service does. */
 	private static String nick(String nickname) {
-		return IrcNicks.nickname(new ChatMember(ID, nickname));
+		return IrcNicks.nickname(new ChatMember(ID, nickname,
+			DisplayNames.safeNickname(nickname) + "|LXR1"));
+	}
+
+	private static String display(String displayName) {
+		return IrcNicks.nickname(new ChatMember(ID, null, displayName));
 	}
 
 	@Test public void validatesNicknames() {
@@ -33,7 +40,7 @@ public final class IrcNicksTest {
 		assertFalse(IrcNicks.isValid("a@b"));
 		assertFalse(IrcNicks.isValid("#chan"));
 		assertFalse(IrcNicks.isValid(":x"));
-		assertFalse(IrcNicks.isValid("café"));
+		assertFalse(IrcNicks.isValid("caf\u00e9"));
 		assertFalse(IrcNicks.isValid("a~b"));
 		assertTrue(IrcNicks.isValid(repeat('a', IrcNicks.MAX_LENGTH)));
 		assertFalse(IrcNicks.isValid(repeat('a', IrcNicks.MAX_LENGTH + 1)));
@@ -41,7 +48,7 @@ public final class IrcNicksTest {
 
 	@Test public void foldsOnlyAsciiLetters() {
 		assertEquals("bob|lxr1[]\\~", IrcNicks.fold("BoB|LXR1[]\\~"));
-		assertEquals("É", IrcNicks.fold("É"));
+		assertEquals("\u00c9", IrcNicks.fold("\u00c9"));
 	}
 
 	@Test public void keepsAValidDisplayName() {
@@ -58,14 +65,14 @@ public final class IrcNicksTest {
 		assertEquals("a_b_c_|LXR1", nick("a b!c@"));
 		assertEquals("x_y|LXR1", nick("x|y"));
 		assertEquals("_____|LXR1", nick("\r\n\0\u0001:"));
-		assertEquals("___|LXR1", nick("ЖЖЖ")); // Cyrillic
-		assertEquals("_|LXR1", nick("😀")); // One code point, one replacement
+		assertEquals("___|LXR1", nick("\u0416\u0416\u0416")); // Cyrillic
+		assertEquals("_|LXR1", nick("\ud83d\ude00")); // One code point, one replacement
 	}
 
 	@Test public void removesAccents() {
-		assertEquals("Zoe|LXR1", nick("Zoë"));
-		assertEquals("cafe|LXR1", nick("café")); // Already decomposed
-		assertEquals("_|LXR1", nick("́")); // A lone accent
+		assertEquals("Zoe|LXR1", nick("Zo\u00eb"));
+		assertEquals("cafe|LXR1", nick("cafe\u0301")); // Already decomposed
+		assertEquals("_|LXR1", nick("\u0301")); // A lone accent
 	}
 
 	@Test public void fixesALeadingDigitOrHyphen() {
@@ -80,8 +87,7 @@ public final class IrcNicksTest {
 	}
 
 	@Test public void makesTheSuffixValid() {
-		assertEquals("bob|^bc-", IrcNicks.nickname(
-			new ChatMember("~bc-bTbdCKsfTxzV5uXH9gNEXQbJTkT9gBhJRF1jq3oA", "bob")));
+		assertEquals("bob|^bc-", display("bob|~bc-"));
 		assertEquals("^bc-", IrcNicks.suffixPart("~bc-"));
 		assertEquals("a_b", IrcNicks.suffixPart("a b"));
 		assertEquals("a_", IrcNicks.suffixPart("a|"));
@@ -90,14 +96,18 @@ public final class IrcNicksTest {
 			IrcNicks.suffixPart(repeat('x', 40)));
 	}
 
-	@Test public void usesTheLastSeparatorOfTheDisplayName() {
-		assertEquals("a_b|LXR1", nick("a|b"));
-		assertEquals("_", IrcNicks.nicknamePart("?"));
+	@Test public void mapsAnyDisplayName() {
+		assertEquals("_|LXR1", display("?|LXR1"));
+		assertEquals("a_b|LXR1", display("a|b|LXR1"));
+		assertEquals("bob|LXR1bTbd", display("bob|LXR1bTbd"));
+		assertEquals("bob", display("bob"));
+		assertEquals("_", display(""));
+		assertEquals("_|_", display("|"));
 	}
 
 	@Test public void alwaysGivesAValidNickname() {
-		String[] hostile = {null, "", " ", "|", "||", "9", "-", "\u0000", "\ud800", "á",
-			repeat('é', 200), "x\r\nQUIT", "#lobby", ":x", "@op", "+v", "~", "&"};
+		String[] hostile = {null, "", " ", "|", "||", "9", "-", "\u0000", "\ud800", "a\u0301",
+			repeat('\u00e9', 200), "x\r\nQUIT", "#lobby", ":x", "@op", "+v", "~", "&"};
 		for(String nickname : hostile) {
 			String result = nick(nickname);
 			assertTrue(nickname + " -> " + result, IrcNicks.isValid(result));

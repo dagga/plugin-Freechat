@@ -65,7 +65,7 @@ public final class IrcLineTest {
 
 	@Test public void upperCasesOnlyAscii() {
 		// The Turkish dotless i must not become an I: the locale does not matter.
-		assertEquals("PRıVMSG", IrcLine.parse("prıvmsg").getCommand());
+		assertEquals("PR\u0131VMSG", IrcLine.parse("pr\u0131vmsg").getCommand());
 		assertEquals("PRIVMSG", IrcLine.toUpperCase("PrivMsg"));
 	}
 
@@ -94,11 +94,11 @@ public final class IrcLineTest {
 	@Test public void cutsALongLineBetweenCharacters() {
 		StringBuilder text = new StringBuilder();
 		for(int i = 0; i < 300; i++)
-			text.append('é'); // 2 bytes each
+			text.append('\u00e9'); // 2 bytes each
 		String line = IrcLine.format("server", "NOTICE", "alice", text.toString());
 		assertTrue(TextRules.utf8Length(line) <= IrcLine.MAX_BYTES);
 		assertTrue(TextRules.utf8Length(line) >= IrcLine.MAX_BYTES - 1);
-		assertTrue(line.endsWith("é"));
+		assertTrue(line.endsWith("\u00e9"));
 	}
 
 	@Test public void formatTextKeepsAShortTextOnOneLine() {
@@ -116,7 +116,7 @@ public final class IrcLineTest {
 		String prefix = longPrefix();
 		StringBuilder text = new StringBuilder();
 		for(int i = 0; i < 133; i++)
-			text.append("€"); // 3 bytes each: 399 bytes
+			text.append("\u20ac"); // 3 bytes each: 399 bytes
 		text.append("x"); // 400 bytes, the longest message
 		for(boolean action : new boolean[] {false, true}) {
 			List<String> lines = IrcLine.formatText(prefix, "PRIVMSG", "#" + repeat('r', 32),

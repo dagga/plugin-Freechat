@@ -17,7 +17,8 @@ import plugins.Freechat.chat.ChatMember;
  * are the same letter.
  *
  * A member is shown by its {@link ChatMember#getDisplayName()}, {@code nick|LXR1}: the WoT
- * nickname, then {@code |} and the start of its identity ID, as the service gives it. See
+ * nickname, then {@code |} and the start of its identity ID, as the service gives it, unique
+ * and without spaces or control characters, but with any other character. See
  * {@link #nicknamePart} and {@link #suffixPart} for how each part is made valid, and
  * {@link NickRegistry} for the collisions which this may cause.
  */
@@ -87,7 +88,7 @@ public final class IrcNicks {
 
 	/**
 	 * Makes a WoT nickname fit before the {@code |}:
-	 * - accents are removed, for example {@code é} becomes {@code e};
+	 * - accents are removed, for example an acute e becomes e;
 	 * - every other character which a nickname cannot hold, {@code |} and spaces included,
 	 *   becomes {@code _}, one per character;
 	 * - a leading digit or {@code -}, which cannot start a nickname, gets a {@code _} before it;

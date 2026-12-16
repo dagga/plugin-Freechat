@@ -7,12 +7,13 @@ import java.util.HashMap;
 import java.util.Map;
 
 import plugins.Freechat.chat.ChatMember;
+import plugins.Freechat.chat.DisplayNames;
 
 /**
  * The IRC nicknames which one client sees: its own, and one per member, unique with the
  * {@code ascii} case mapping. Each client has its own, since the nickname it chose is local.
  *
- * The own nickname is the one the client chose with NICK. It stands for the user's active
+ * The own nickname is the one the client chose with NICK. It stands for the user's own
  * identity, whichever it is: the other members never see it, they see the identity's own
  * nickname. It is refused if a member has it already.
  *
@@ -20,10 +21,12 @@ import plugins.Freechat.chat.ChatMember;
  * {@code nick|LXR1}. The service makes display names unique, but two of them may still give
  * the same IRC nickname: IRC does not tell {@code LXR1} from {@code lxr1}, and the characters
  * which IRC refuses are all replaced with {@code _}. The client may also have chosen that
- * nickname for itself. The member which comes second then gets a counter: {@code nick|lxr1-2},
- * {@code nick|lxr1-3}... The first one keeps the plain form: the result depends only on the
- * order in which the client met the members, and a member keeps its nickname until it is
- * renamed.
+ * nickname for itself. The member which comes second then gets more characters of its ID, up
+ * to {@link IrcNicks#MAX_SUFFIX_PART}: {@code nick|lxr1b}, {@code nick|lxr1bT}... and, if that
+ * is not enough, which takes two IDs equal but for the case of their first 16 characters, a
+ * counter: {@code nick|lxr1bTbdCKsfTxzV-2}. The first one keeps the short form: the result
+ * depends only on the order in which the client met the members, and a member keeps its
+ * nickname until it is renamed. Two members never get the same nickname.
  *
  * A member is kept for as long as the client is connected: the members are limited by those
  * the Web of Trust accepts in the joined rooms. Not thread-safe.
@@ -122,10 +125,21 @@ public final class NickRegistry {
 		String base = IrcNicks.nickname(member);
 		if(isFree(base))
 			return base;
+		int separator = base.lastIndexOf(IrcNicks.SEPARATOR);
+		String nickname = separator >= 0 ? base.substring(0, separator) : base;
+		String id = member.getID();
+		String longest = base;
+		int end = Math.min(IrcNicks.MAX_SUFFIX_PART, id.length());
+		for(int length = DisplayNames.MIN_ID_CHARS; length <= end; length++) {
+			longest = nickname + IrcNicks.SEPARATOR
+				+ IrcNicks.suffixPart(id.substring(0, length));
+			if(isFree(longest))
+				return longest;
+		}
 		for(int counter = 2; ; counter++) {
 			String suffix = "-" + counter;
-			int keep = Math.min(base.length(), IrcNicks.MAX_LENGTH - suffix.length());
-			String nick = base.substring(0, keep) + suffix;
+			int keep = Math.min(longest.length(), IrcNicks.MAX_LENGTH - suffix.length());
+			String nick = longest.substring(0, keep) + suffix;
 			if(isFree(nick))
 				return nick;
 		}

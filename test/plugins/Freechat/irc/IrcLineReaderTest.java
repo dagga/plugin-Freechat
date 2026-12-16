@@ -47,11 +47,11 @@ public final class IrcLineReaderTest {
 
 	@Test public void decodesUtf8AndReplacesInvalidSequences() throws Exception {
 		ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-		bytes.write("PRIVMSG #a :café ".getBytes(StandardCharsets.UTF_8));
+		bytes.write("PRIVMSG #a :caf\u00e9 ".getBytes(StandardCharsets.UTF_8));
 		bytes.write(new byte[] {(byte) 0xff, (byte) 0xc3, 'x', '\n'});
 		bytes.write("PING ok\n".getBytes(StandardCharsets.UTF_8));
 		IrcLineReader reader = new IrcLineReader(new ByteArrayInputStream(bytes.toByteArray()));
-		assertEquals("PRIVMSG #a :café ��x", reader.readLine());
+		assertEquals("PRIVMSG #a :caf\u00e9 \ufffd\ufffdx", reader.readLine());
 		assertEquals("PING ok", reader.readLine());
 	}
 
