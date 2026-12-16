@@ -114,9 +114,13 @@ public final class IrcServer {
 
 	/**
 	 * @param bindAddress The address to listen on. Anything but a loopback address lets other
-	 *     machines read and write as the user: only with a password, and on a trusted network.
+	 *     machines read and write as the user, so it requires a password; and IRC is not
+	 *     encrypted: everything, the password included, goes in clear over the network. Only
+	 *     on a trusted network.
 	 * @param port The TCP port, or 0 for any free one, see {@link #getPort()}.
 	 * @param password The password which the clients must give with PASS, or null for none.
+	 * @throws IllegalArgumentException If the address is not a loopback one and there is no
+	 *     password.
 	 */
 	public IrcServer(ChatService service, InetAddress bindAddress, int port, String password) {
 		this(service, bindAddress, port, password, new Limits());
@@ -132,6 +136,10 @@ public final class IrcServer {
 		this.bindAddress = bindAddress;
 		this.port = port;
 		this.passwordDigest = password != null && !password.isEmpty() ? digest(password) : null;
+		if(passwordDigest == null && !bindAddress.isLoopbackAddress()) {
+			throw new IllegalArgumentException("Listening on " + bindAddress
+				+ ", which is not a loopback address, requires a password");
+		}
 		this.limits = limits;
 	}
 
@@ -146,12 +154,10 @@ public final class IrcServer {
 			throw new IllegalStateException("Started already");
 		if(!bindAddress.isLoopbackAddress()) {
 			Logger.warning(this, "The IRC server listens on " + bindAddress
-				+ ", which is not a loopback address"
-				+ (passwordDigest == null ? ", without a password" : ""));
+				+ ", which is not a loopback address: its traffic is not encrypted");
 		}
 		ServerSocket socket = new ServerSocket();
 		try {
-			socket.setReuseAddress(true);
 			socket.bind(new InetSocketAddress(bindAddress, port), 16);
 		} catch(IOException e) {
 			socket.close();
@@ -318,9 +324,16 @@ public final class IrcServer {
 			try {
 				client = socket.accept();
 			} catch(IOException e) {
-				if(!stopped)
-					Logger.error(this, "The IRC server cannot accept clients any more", e);
-				return;
+				if(stopped || socket.isClosed())
+					return;
+				// For example too many open files: it may pass.
+				Logger.error(this, "The IRC server could not accept a client", e);
+				try {
+					Thread.sleep(100);
+				} catch(InterruptedException interrupted) {
+					return;
+				}
+				continue;
 			}
 			try {
 				if(serviceStopped) {

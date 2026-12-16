@@ -706,6 +706,23 @@ public final class IrcServerTest {
 		client.register("alice");
 	}
 
+	@Test public void requiresAPasswordBeyondLoopback() throws IOException {
+		InetAddress any = InetAddress.getByName("0.0.0.0");
+		try {
+			new IrcServer(service, any, 0, null);
+			fail("No password required");
+		} catch(IllegalArgumentException e) {
+			// Expected.
+		}
+		try {
+			new IrcServer(service, any, 0, "");
+			fail("No password required");
+		} catch(IllegalArgumentException e) {
+			// Expected.
+		}
+		new IrcServer(service, any, 0, "secret"); // Not started.
+	}
+
 	@Test(expected = IllegalStateException.class)
 	public void startsOnce() throws IOException {
 		start();
