@@ -35,6 +35,7 @@ import plugins.Freechat.protocol.Presence;
 import plugins.Freechat.protocol.RoomName;
 import plugins.Freechat.protocol.TextRules;
 import plugins.Freechat.protocol.Topic;
+import plugins.Freechat.store.OwnTopic;
 import plugins.Freechat.store.PendingSwitch;
 import plugins.Freechat.store.PublishedMessage;
 import plugins.Freechat.store.StateStore;
@@ -121,7 +122,7 @@ import plugins.Freechat.wot.OwnIdentity;
  * If the store cannot write the outcome of an insert, it still marks the insert as in flight:
  * the outcome is kept and written again before the next insert of the identity in the room and
  * before a switch completes, with the same delays as a failed insert. A failure to number the
- * messages or to begin an insert is retried the same way.
+ * messages, to write the topic or to begin an insert is retried the same way.
  *
  * <h2>Counters at the first insert in a room</h2>
  * If {@link StateStore#hasPublicationRecord(String, String)} is false, the directory of
@@ -161,10 +162,27 @@ import plugins.Freechat.wot.OwnIdentity;
  * cannot write, the transport's termination cancels the requests anyway, and the store records
  * the inserts which were in flight as failed when it is loaded again.
  *
+ * <h2>The topic of the identity</h2>
+ * {@link #setTopic(RoomName, String)} writes the topic to the store with
+ * {@link StateStore#setOwnTopic(String, String, String, long)}, and the editions carry the topic
+ * as the store holds it, so that they repeat it after a restart too (section 5). It belongs to
+ * the identity: each room loads the topic of the identity which publishes, from
+ * {@link StateStore#getOwnTopic(String, String)}, at the start and whenever an identity starts
+ * publishing, after a switch or a switch back. A topic which the store failed to write is kept,
+ * and written again before the next insert of the identity in the room, which waits for it with
+ * the delays of a failed insert: an edition never carries a topic which a restart would lose. If
+ * the identity stops publishing or the publisher terminates before it is written, it is logged
+ * as lost.
+ *
+ * Leaving the room drops the topic in the store, as {@link StateStore#leaveRoom(String)} does.
+ * The {@code leaving} edition, and an edition with {@code Presence=here} which it may need
+ * first, still repeat it: they end the topic's life in the room. A join after the part, before
+ * or during the insert of the {@code leaving} edition, starts without a topic, as the store
+ * does: the topic in memory is cleared rather than written again.
+ *
  * <h2>Kept in memory only</h2>
- * The messages not published yet and the topic which the identity set are not written to the
- * store: after a restart, the queued messages are lost and the editions no longer repeat the
- * topic. The messages published, the counters and the joined rooms are in the store.
+ * The messages not published yet are not written to the store: after a restart, they are lost.
+ * The messages published, the counters, the joined rooms and the topic are in the store.
  */
 public final class Publisher {
 
@@ -337,10 +355,17 @@ public final class Publisher {
 			return false;
 		RoomState state = rooms.get(room);
 		if(state != null) {
-			if(state.isLeavingInsertStarted())
+			if(state.isLeavingInsertStarted()) {
+				// The room starts again after the leaving edition, from the store.
 				state.rejoin = true;
-			else
+			} else {
 				state.leaving = false;
+				// The part dropped the topic in the store, so it is dropped here too.
+				state.topic = null;
+				state.topicChanged = false;
+				if(state.queue.isEmpty())
+					state.messagesDue = NEVER;
+			}
 			reschedule(state);
 		} else if(publishing != null)
 			addRoom(room);
@@ -366,6 +391,16 @@ public final class Publisher {
 			return true;
 		}
 		state.rejoin = false;
+		if(state.unwrittenTopic != null) {
+			// The store dropped the topics of the room: the leaving edition still repeats it,
+			// with a time which never goes back, as the store would have kept it.
+			OwnTopic unwritten = state.unwrittenTopic;
+			long time = seconds(unwritten.getTime());
+			if(state.topic != null)
+				time = Math.max(time, state.topic.getTime());
+			state.topic = new Topic(unwritten.getText(), time);
+			state.unwrittenTopic = null;
+		}
 		if(!state.announced) {
 			dropRoom(state, FailureReason.ROOM_LEFT);
 			notifyPresence(room, OwnPresence.ABSENT);
@@ -415,9 +450,11 @@ public final class Publisher {
 
 	/**
 	 * Sets the topic of the identity in a room: it is inserted as a message would be, and every
-	 * later edition of the identity in the room repeats it, until the room is left or Freechat
-	 * restarts. It is sanitized and shortened to {@link TextRules#MAX_TOPIC_BYTES}. An empty
-	 * topic clears the room's topic (section 4.2).
+	 * later edition of the identity in the room repeats it until the room is left, after a
+	 * restart or a switch of identity and back too, since the store keeps it. It is sanitized
+	 * and shortened to {@link TextRules#MAX_TOPIC_BYTES}. An empty topic clears the room's topic
+	 * (section 4.2). If the store cannot write it, it is written again before the next insert in
+	 * the room, which waits for it: see the class description.
 	 *
 	 * @return False if the topic cannot be set, for the reasons of
 	 *     {@link #sendMessage(RoomName, String, boolean)}.
@@ -429,7 +466,8 @@ public final class Publisher {
 			return false;
 		long now = now();
 		String topic = TextRules.truncate(TextRules.sanitize(text), TextRules.MAX_TOPIC_BYTES);
-		state.topic = new Topic(topic, seconds(now));
+		state.unwrittenTopic = new OwnTopic(topic, now);
+		writeTopic(state);
 		state.topicChanged = true;
 		if(state.messagesDue == NEVER)
 			state.messagesDue = now + randomBetween(MIN_INSERT_DELAY, MAX_INSERT_DELAY);
@@ -493,6 +531,8 @@ public final class Publisher {
 		if(terminated)
 			return;
 		flushOutcomes(null, null);
+		for(RoomState state : rooms.values())
+			writeTopicOrLog(state);
 		terminated = true;
 		cancel(startupTimer);
 		cancel(switchTimer);
@@ -544,6 +584,8 @@ public final class Publisher {
 
 	private void addRoom(RoomName room) {
 		RoomState state = new RoomState(room);
+		// The topic of this identity only: never the one of the previous identity.
+		state.topic = toTopic(store.getOwnTopic(publishing, room.toString()));
 		rooms.put(room, state);
 		notifyPresence(room, OwnPresence.WAITING);
 		// After switching back, the identity's insert still in flight is taken over.
@@ -571,6 +613,7 @@ public final class Publisher {
 	private void stopPublishing() {
 		Set<String> joined = store.getRooms();
 		for(RoomState state : new ArrayList<RoomState>(rooms.values())) {
+			writeTopicOrLog(state);
 			failQueued(state, FailureReason.IDENTITY_SWITCHED);
 			cancelTimers(state);
 			if(state.inFlight != null)
@@ -671,7 +714,7 @@ public final class Publisher {
 
 	private void insert(RoomState state) {
 		String room = state.room.toString();
-		if(!flushOutcomes(publishing, room)) {
+		if(!flushOutcomes(publishing, room) || !writeTopic(state)) {
 			state.failures++;
 			backOff(state);
 			return;
@@ -1010,6 +1053,48 @@ public final class Publisher {
 				done = false;
 		}
 		return done;
+	}
+
+	// Topic -----------------------------------------------------------------------------------
+
+	/**
+	 * Writes the topic which the user set in the room, if the store did not write it yet, and
+	 * then takes the topic of the editions from the store, whose time never goes back.
+	 *
+	 * @return Whether no topic is left to write.
+	 */
+	private boolean writeTopic(RoomState state) {
+		OwnTopic unwritten = state.unwrittenTopic;
+		if(unwritten == null)
+			return true;
+		String room = state.room.toString();
+		try {
+			store.setOwnTopic(publishing, room, unwritten.getText(), unwritten.getTime());
+		} catch(IOException | IllegalStateException e) {
+			// IllegalStateException: the store does not have the room as joined, which only a
+			// bug can cause; failing here keeps the timers and the callers going.
+			Logger.error(this, "Cannot record the topic in " + room + ", it will be written"
+				+ " again", e);
+			return false;
+		}
+		state.unwrittenTopic = null;
+		state.topic = toTopic(store.getOwnTopic(publishing, room));
+		return true;
+	}
+
+	/** A last try to write the topic of the room, before the identity stops publishing. */
+	private void writeTopicOrLog(RoomState state) {
+		if(!writeTopic(state)) {
+			Logger.error(this, "The topic set in " + state.room + " by " + publishing
+				+ " could not be written: it is lost");
+			state.unwrittenTopic = null;
+		}
+	}
+
+	/** The topic as an edition carries it: {@code TopicTime} in seconds, rounded down to the
+	 *  minute by {@link Topic}. Null for null. */
+	private static Topic toTopic(OwnTopic topic) {
+		return topic == null ? null : new Topic(topic.getText(), seconds(topic.getTime()));
 	}
 
 	// Counter check ---------------------------------------------------------------------------
@@ -1441,8 +1526,12 @@ public final class Publisher {
 	private static final class RoomState {
 		final RoomName room;
 		final List<Queued> queue = new ArrayList<Queued>();
-		/** The topic which the identity set in the room, or null. */
+		/** The topic which the editions repeat, or null: the one of the identity in the room as
+		 *  the store holds it, or, once the room is left, the last one which it had there. */
 		Topic topic;
+		/** A topic which the user set and the store did not write yet, or null: the next insert
+		 *  in the room waits until it is written. */
+		OwnTopic unwrittenTopic;
 		/** Whether the topic changed since the last edition. */
 		boolean topicChanged = false;
 		/** Whether the edition which joins the room is still to insert. */
