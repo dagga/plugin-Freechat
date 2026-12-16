@@ -4,6 +4,7 @@
 
 - **Anonymity (#4):** the rules of section 7 are those proposed in #4, and are still under discussion.
 - **Discovery (#3):** the rules of section 6.1 are those chosen in #3, options 1 and 3.
+- **Private messages (#9):** a design draft is in `doc/private-messages.md`, summed up in section 9. Nothing of it applies yet.
 
 The figures marked *initial* come from the first latency measurement (epic #1, section 2). The next measurements (#5, #6) will confirm or change them.
 
@@ -262,3 +263,15 @@ With *p* members present, each publishing *m* editions per minute:
 - **Presence:** one edition per 10 min and per room, for the active identity, for as long as the node runs (section 7.1). Members who stay present all day also stay in the requests of the others.
 
 The load measurement (#6) will give the limit of members present per room, expected between a few dozen and about a hundred.
+
+## 9. Private messages
+
+**Draft, not decided:** the design is in `doc/private-messages.md`, for #9. In short:
+
+- a member who accepts private messages publishes an X25519 key as the WoT property `Freechat.PMKey`;
+- two members derive a pair secret from their keys, without any exchange, and from it a secret single-use KSK for each slot of each direction, with daily slot hints: third parties cannot tell who talks to whom;
+- each slot holds one encrypted block of 1024 bytes, keyed by a root chain that a ratchet moves forward for forward secrecy, with acknowledgements and recovery after an absence;
+- a first contact is announced by a `Knock` key in the room editions, random to everyone but its recipient. It starts a short probe, and the new contact stays an unacknowledged message request until the user accepts it. Section 4.2 would gain this key if the design is adopted;
+- the rules of section 7 apply: only the active identity reads and writes its channels, the delay at startup and the switch delay apply to both, and times are rounded to the minute.
+
+Until then, the IRC server refuses `PRIVMSG nick` with `531`, and the web interface refuses `/msg` and `/query`.
