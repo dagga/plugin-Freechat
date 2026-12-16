@@ -125,6 +125,8 @@ final class Nicknames {
 		entry.checked = executor.currentTimeMillis();
 		entry.failed = false;
 		queue.remove(id);
+		if(!entry.asking)
+			complete(id); // Those which waited in the queue: no request will answer them.
 		learner.learned(id, nickname);
 	}
 

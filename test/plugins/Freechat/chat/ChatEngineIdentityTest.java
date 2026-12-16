@@ -8,13 +8,22 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 
+import org.junit.Assume;
 import org.junit.Test;
 
+import plugins.Freechat.engine.ManualExecutor;
 import plugins.Freechat.engine.Publisher;
+import plugins.Freechat.store.PublishedMessage;
 import plugins.Freechat.store.StateStore;
+import plugins.Freechat.wot.OwnIdentity;
+import plugins.Freechat.wot.WoTException;
 
 /** The choice of the identity in use, at startup and by the user, and the switch. */
 public final class ChatEngineIdentityTest extends ChatEngineTestBase {
@@ -128,6 +137,103 @@ public final class ChatEngineIdentityTest extends ChatEngineTestBase {
 		assertEquals(Arrays.asList(
 			"status view alice, publishing alice, previous -, problems []"), recorder.take());
 		get(engine.sendMessage(ROOM, "back", false));
+	}
+
+	@Test public void aFirstChoiceDuringTheStartupDelayWaitsForIt() {
+		random.fraction = 1; // The longest delay at startup.
+		engine.start();
+		settle();
+		random.fraction = 0;
+		get(engine.setActiveIdentity(ALICE.id));
+		get(engine.join(ROOM));
+		get(engine.sendMessage(ROOM, "early", false));
+		advance(Publisher.MAX_STARTUP_DELAY - MINUTE);
+		assertTrue(transport.runningInserts().isEmpty());
+		answerCounterCheck(ALICE); // The publisher may check its counter meanwhile.
+		assertTrue(transport.runningInserts().isEmpty());
+		advance(MINUTE);
+		assertEquals("early", onlyInsert().decode().getMessages().get(0).getText());
+	}
+
+	/** The user chooses another identity before WoT gave the keys of the stored one, which
+	 *  published: that is a switch, with its delay. */
+	@Test public void aChoiceBeforeTheKeysOfTheStoredIdentityKeepsTheSwitchDelay()
+			throws Exception {
+		store.switchIdentity(ALICE.id, random);
+		store.joinRoom(ROOM.toString());
+		store.raiseCounters(ALICE.id, ROOM.toString(), 0, 0);
+		long edition = store.beginInsert(ALICE.id, ROOM.toString(), ManualExecutor.START);
+		store.recordEditionInserted(ALICE.id, ROOM.toString(), edition, ManualExecutor.START,
+			Collections.<PublishedMessage>emptyList());
+		directory.ownWaits = true;
+		engine.start();
+		settle();
+		directory.ownWaits = false;
+
+		ChatStatus status = get(engine.setActiveIdentity(BOB.id));
+		assertEquals("view bob, publishing -, previous alice, problems []", describe(status));
+		assertEquals(ManualExecutor.START + StateStore.MEMBER_EXPIRY, status.getSwitchTime());
+		advance(Publisher.MAX_STARTUP_DELAY + 10 * MINUTE);
+		assertTrue(transport.runningInserts().isEmpty());
+		// The late reply to the request at startup changes nothing.
+		directory.ownReplies.get(0).complete(new ArrayList<OwnIdentity>(directory.own));
+		settle();
+		assertTrue(get(engine.getStatus()).isSwitching());
+		assertEquals(BOB.id, store.getViewIdentity());
+	}
+
+	@Test public void addingTheContextMapsTheFailuresOfWoT() {
+		engine.start();
+		settle();
+		directory.contextFailure = WoTException.Kind.UNKNOWN_OWN_IDENTITY;
+		assertEquals(ChatException.Kind.UNKNOWN_IDENTITY,
+			failure(engine.addFreechatContext(CAROL.id)));
+		directory.contextFailure = WoTException.Kind.NOT_LOADED;
+		assertEquals(ChatException.Kind.WOT_UNAVAILABLE,
+			failure(engine.addFreechatContext(ALICE.id)));
+		directory.ownFails = true;
+		assertEquals(ChatException.Kind.WOT_UNAVAILABLE,
+			failure(engine.setActiveIdentity(ALICE.id)));
+		assertEquals(ChatException.Kind.WOT_UNAVAILABLE, failure(engine.getOwnIdentities()));
+	}
+
+	@Test public void anInvalidIdentityIDFailsTheFutureAndOnlyNullThrows() {
+		engine.start();
+		settle();
+		List<CompletableFuture<?>> futures = Arrays.<CompletableFuture<?>>asList(
+			engine.getMember("not an ID"), engine.ignore("not an ID"),
+			engine.unignore("not an ID"), engine.setActiveIdentity("not an ID"),
+			engine.addFreechatContext("not an ID"));
+		for(CompletableFuture<?> future : futures) {
+			try {
+				future.join();
+				throw new AssertionError("An invalid ID was taken");
+			} catch(CompletionException e) {
+				assertTrue(e.getCause() instanceof IllegalArgumentException);
+			}
+		}
+		try {
+			engine.getMember(null);
+			throw new AssertionError("A null ID was taken");
+		} catch(NullPointerException e) {
+			// As the interface says.
+		}
+	}
+
+	@Test public void aStoreWhichCannotBeWrittenFailsWithStorageFailure() {
+		startWithAlice();
+		assertTrue(storeDirectory.setWritable(false));
+		try {
+			Assume.assumeFalse("Running with rights to write anyway", storeDirectory.canWrite());
+			assertEquals(ChatException.Kind.STORAGE_FAILURE,
+				failure(engine.ignore(CAROL.id)));
+			assertFalse(get(engine.getStatus()).getIgnored().iterator().hasNext());
+			assertTrue(recorder.take().isEmpty());
+		} finally {
+			storeDirectory.setWritable(true);
+		}
+		get(engine.ignore(CAROL.id));
+		assertEquals(1, get(engine.getStatus()).getIgnored().size());
 	}
 
 	@Test public void theIdentityOfTheStoreStartsOnceWoTGivesItsKeys() throws Exception {

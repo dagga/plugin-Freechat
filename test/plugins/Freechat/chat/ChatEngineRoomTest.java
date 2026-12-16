@@ -4,6 +4,7 @@
 package plugins.Freechat.chat;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -26,6 +27,9 @@ import plugins.Freechat.wot.WoTException;
 
 /** What happens in a room: members, messages, topic, ignore list, views and names. */
 public final class ChatEngineRoomTest extends ChatEngineTestBase {
+
+	static final EngineFakes.Member EVE = new EngineFakes.Member("eve", 5);
+	static final EngineFakes.Member FRANK = new EngineFakes.Member("frank", 6);
 
 	/** ALICE in the room, present, CAROL and DAVE accepted members. */
 	private void startInRoom() {
@@ -134,6 +138,31 @@ public final class ChatEngineRoomTest extends ChatEngineTestBase {
 		get(engine.sendMessage(ROOM, "again", false));
 	}
 
+	/** As an IRC client's /cycle then NAMES: the calls are queued before the first runs. */
+	@Test public void aViewRightAfterARejoinIsOfTheNewMembership() {
+		startInRoom();
+		receive(CAROL, here(null, message(7, "hi all")));
+		assertEquals(1, get(engine.getRoomView(ROOM)).getMembers().size());
+		recorder.take();
+		engine.part(ROOM);
+		engine.join(ROOM);
+		// An edition of the previous membership, which the reader handles before it leaves.
+		transport.pendingFetches(CAROL.requestURI).get(0).fetched(here(null,
+			message(8, "too late")));
+		RoomView view = get(engine.getRoomView(ROOM));
+		assertEquals(Collections.emptyList(), view.getMembers());
+		assertEquals(Collections.emptyList(), view.getMessages());
+		assertEquals(Arrays.asList("roomLeft hyphanet", "roomJoined hyphanet"),
+			recorder.take());
+		// Once the reader joined again, it reads the room anew: the message of the previous
+		// membership is not given again.
+		receive(CAROL, here(null, message(9, "welcome back")));
+		assertEquals(Arrays.asList("joined hyphanet carol",
+			"added hyphanet carol welcome back RECEIVED"), recorder.take());
+		assertEquals(Arrays.asList("carol: welcome back RECEIVED"),
+			texts(get(engine.getRoomView(ROOM))));
+	}
+
 	@Test public void partingDuringTheStartupDelayFailsTheQueuedMessages() {
 		random.fraction = 1; // The longest delay at startup.
 		engine.start();
@@ -230,6 +259,45 @@ public final class ChatEngineRoomTest extends ChatEngineTestBase {
 		assertEquals(noise, again.getMessages().get(0).getID());
 	}
 
+	@Test public void getMemberOfAQueuedMemberCompletesWhenAListGivesItsNickname() {
+		startWithAlice();
+		CompletableFuture<ChatMember> eve = engine.getMember(EVE.id);
+		CompletableFuture<ChatMember> frank = engine.getMember(FRANK.id);
+		CompletableFuture<ChatMember> carol = engine.getMember(CAROL.id);
+		settle();
+		// Two requests at most: CAROL waits in the queue.
+		assertEquals(Arrays.asList(EVE.id, FRANK.id), directory.identityRequests);
+		assertFalse(carol.isDone());
+		acceptMembers(ALICE.id, CAROL);
+		assertEquals("carol", get(carol).getNickname());
+		directory.identityReplies.get(0).complete(EVE.identity(ALICE.id));
+		directory.identityReplies.get(1).complete(FRANK.identity(ALICE.id));
+		settle();
+		assertEquals("eve", get(eve).getNickname());
+		assertEquals("frank", get(frank).getNickname());
+		assertEquals(Arrays.asList(EVE.id, FRANK.id), directory.identityRequests);
+	}
+
+	@Test public void aNicknameShownIsAskedAgainOnceOld() {
+		startWithAlice();
+		// An ignored member is shown in every status.
+		get(engine.ignore(EVE.id));
+		assertEquals(Arrays.asList(EVE.id), directory.identityRequests);
+		directory.identityReplies.get(0).complete(EVE.identity(ALICE.id));
+		settle();
+		recorder.take();
+		get(engine.getStatus());
+		assertEquals(1, Collections.frequency(directory.identityRequests, EVE.id));
+
+		advance(Nicknames.REFRESH);
+		assertEquals("eve", name(get(engine.getStatus()).getIgnored().iterator().next()));
+		assertEquals(2, Collections.frequency(directory.identityRequests, EVE.id));
+		directory.identityReplies.get(directory.identityRequests.lastIndexOf(EVE.id))
+			.complete(EVE.identity(ALICE.id, "eve2"));
+		settle();
+		assertEquals(Arrays.asList("renamed eve eve2"), recorder.take());
+	}
+
 	@Test public void membersAreRenamedWhenWoTTellsTheirNicknames() {
 		startWithAlice();
 		// WoT has not fetched DAVE yet: its nickname is unknown.
@@ -286,6 +354,12 @@ public final class ChatEngineRoomTest extends ChatEngineTestBase {
 			@Override public void roomJoined(long seq, plugins.Freechat.protocol.RoomName r) {
 				super.roomJoined(seq, r);
 				throw new RuntimeException("Test: a listener which throws");
+			}
+
+			@Override public void ownPresenceChanged(long seq,
+					plugins.Freechat.protocol.RoomName r, RoomView.OwnPresence presence) {
+				super.ownPresenceChanged(seq, r, presence);
+				throw new AssertionError("Test: a listener which fails with an Error");
 			}
 		};
 		engine.addListener(thrower);
