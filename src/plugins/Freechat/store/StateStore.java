@@ -1,0 +1,1131 @@
+/* This code is part of Freenet. It is distributed under the GNU General
+ * Public License, version 2 (or at your option any later version). See
+ * http://www.gnu.org/ for further details of the GPL. */
+package plugins.Freechat.store;
+
+import java.io.Closeable;
+import java.io.File;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Random;
+import java.util.Set;
+import java.util.SortedMap;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.concurrent.TimeUnit;
+
+import freenet.support.Logger;
+import freenet.support.SimpleFieldSet;
+
+/**
+ * What Freechat remembers across restarts of the node. See doc/protocol.md for the rules which
+ * make each item necessary:
+ * <ul>
+ * <li>the own identity in use, and a pending switch from another one (section 7.2);</li>
+ * <li>the rooms which the user joined, so that the node rejoins them at startup (section 5);
+ *     they belong to the user rather than to an identity, so they stay across a switch;</li>
+ * <li>for each own identity and room: the next message number, which never goes back
+ *     (section 4.3), the next edition number, the inserts in flight, the time of the last
+ *     edition inserted, and the last messages published, which the next editions repeat;</li>
+ * <li>for each room, the members whose editions the node received (section 6.1);</li>
+ * <li>the local ignore list, never published (section 2).</li>
+ * </ul>
+ *
+ * <h2>Use by the engine</h2>
+ * <ol>
+ * <li>Only {@link #getPublishingIdentity()} may publish; it is null while a switch is pending.
+ *     The rooms are read with the trust view of {@link #getViewIdentity()}.</li>
+ * <li>If {@link #hasPublicationRecord(String, String)} is false for the identity and a room,
+ *     the counters start from 0, which is wrong if the identity already published there: for
+ *     example if the directory of Freechat was moved or wiped. The engine must then look up the
+ *     identity's own latest edition in the room with a USK lookup, and pass it to
+ *     {@link #raiseCounters(String, String, long, long)} before publishing.</li>
+ * <li>A message sent gets its number from {@link #takeMessageNumber(String, String)}.</li>
+ * <li>Before each insert, {@link #beginInsert(String, String, long)} records it as in flight
+ *     and gives its edition number. When it ends, {@link #recordEditionInserted} or
+ *     {@link #recordInsertFailed(String, String, long)} records the outcome. A switch never
+ *     completes while an insert of the previous identity is in flight, and its time moves later
+ *     if such an insert ends after the switch was requested.</li>
+ * <li>Each edition received from a member is passed to
+ *     {@link #recordMemberEdition(String, String, long, long)}.</li>
+ * <li>Periodically: {@link #completeSwitchIfDue(long)} (every few seconds, during a switch),
+ *     {@link #flushMembers()} (every {@link #MEMBERS_FLUSH_INTERVAL}) and
+ *     {@link #pruneKnownMembers(long)} (at startup and daily). {@link #close()} at shutdown.</li>
+ * </ol>
+ *
+ * <h2>Files</h2>
+ * The state is kept in two files of the directory given to the constructor, both written as
+ * {@link StateFile} describes (a {@link SimpleFieldSet} followed by a checksum line):
+ * <ul>
+ * <li>{@value #STATE_FILE_NAME}, in critical mode (backup copy, fsync, atomic renames):
+ *     everything but the known members. It is small and holds the counters which must never be
+ *     lost:
+ * <pre>
+ * Version=1
+ * Identity=&lt;ID&gt;                                the view identity
+ * PendingSwitch.Previous=&lt;ID&gt;
+ * PendingSwitch.EarliestPublishTime=&lt;ms&gt;
+ * SwitchDelay.Identity=&lt;ID&gt;                    the random delay last drawn, see
+ * SwitchDelay.InsertsStarted=&lt;n&gt;                {@link #switchIdentity(String, Random)}
+ * SwitchDelay.Delay=&lt;ms&gt;
+ * JoinedRoom.&lt;i&gt;=&lt;room&gt;
+ * IgnoredIdentity.&lt;i&gt;=&lt;ID&gt;
+ * Publication.&lt;i&gt;.Identity=&lt;ID&gt;
+ * Publication.&lt;i&gt;.Room=&lt;room&gt;
+ * Publication.&lt;i&gt;.NextMessageNumber=&lt;n&gt;
+ * Publication.&lt;i&gt;.NextEdition=&lt;n&gt;
+ * Publication.&lt;i&gt;.InsertsStarted=&lt;n&gt;
+ * Publication.&lt;i&gt;.LastEditionTime=&lt;ms&gt;
+ * Publication.&lt;i&gt;.LastFailureTime=&lt;ms&gt;
+ * Publication.&lt;i&gt;.InsertStartTime=&lt;ms&gt;        an insert in flight
+ * Publication.&lt;i&gt;.Message.&lt;j&gt;.Number=&lt;n&gt;
+ * Publication.&lt;i&gt;.Message.&lt;j&gt;.Time=&lt;ms&gt;
+ * Publication.&lt;i&gt;.Message.&lt;j&gt;.Text=&lt;text&gt;
+ * Publication.&lt;i&gt;.Message.&lt;j&gt;.Action=true
+ * End
+ * CRC32=&lt;checksum&gt;
+ * </pre></li>
+ * <li>{@value #MEMBERS_FILE_NAME}, in non-critical mode (one fsync, no backup): the known
+ *     members. It grows with the rooms and changes with every edition received, while losing it
+ *     only costs USK lookups, so it is kept in memory and written by {@link #flushMembers()}:
+ * <pre>
+ * Version=1
+ * Room.&lt;r&gt;.Name=&lt;room&gt;
+ * Room.&lt;r&gt;.Member.&lt;i&gt;.Identity=&lt;ID&gt;
+ * Room.&lt;r&gt;.Member.&lt;i&gt;.Edition=&lt;n&gt;
+ * Room.&lt;r&gt;.Member.&lt;i&gt;.Received=&lt;ms&gt;
+ * End
+ * CRC32=&lt;checksum&gt;
+ * </pre></li>
+ * </ul>
+ * Identity IDs and room names are values, never keys, so the store needs few assumptions about
+ * their characters: no line feed, no carriage return and no lone surrogate. Their validation
+ * belongs to the caller. Optional keys are absent when unset. All the times are in milliseconds
+ * since 1970-01-01 UTC, unrounded, by the clock of the node; a time which looks like seconds is
+ * refused.
+ *
+ * <h2>Writes and failures</h2>
+ * Every method which changes {@value #STATE_FILE_NAME} writes it before it returns, so that a
+ * value which it returned, such as a message number, can never be handed out again after a
+ * crash. These changes happen about once per edition, so they are not batched. If the write
+ * fails, the method throws an {@link IOException} and the state in memory stays as it was.
+ *
+ * <h2>Threads</h2>
+ * The methods on {@value #STATE_FILE_NAME} are synchronized on the store, including its writes:
+ * two changes can never be written in the wrong order. The known members have a lock of their
+ * own, and are written outside of it, so neither the state nor the members ever wait for a write
+ * of the members. The objects returned are immutable or copies.
+ */
+public final class StateStore implements Closeable {
+
+	/** A member who published nothing for this long is no longer present (protocol,
+	 *  section 6). A switch waits for it, so that the previous identity expired everywhere. */
+	public static final long MEMBER_EXPIRY = TimeUnit.MINUTES.toMillis(25);
+
+	/** The random delay added to a switch after the expiry of the previous identity is drawn
+	 *  from 0 to this, inclusive (protocol, section 7.2). */
+	public static final long MAX_SWITCH_DELAY = TimeUnit.MINUTES.toMillis(5);
+
+	/** A member is "known in the room" if an edition of it was received in the room within this
+	 *  time (protocol, section 6.1). Older entries are removed by
+	 *  {@link #pruneKnownMembers(long)}. */
+	public static final long KNOWN_MEMBER_RETENTION = TimeUnit.DAYS.toMillis(30);
+
+	/** How often the engine should call {@link #flushMembers()}: a crash loses at most this
+	 *  much of the known members, which only costs some USK lookups. */
+	public static final long MEMBERS_FLUSH_INTERVAL = TimeUnit.MINUTES.toMillis(5);
+
+	/** How many of the last messages published in a room are kept: an edition repeats the last
+	 *  2 messages of the previous editions (protocol, section 4.3). */
+	public static final int KEPT_MESSAGES = 2;
+
+	/** Returned for a time which was never recorded. */
+	public static final long NO_TIME = -1;
+
+	/** 2020-01-01 and 2100-01-01 UTC, in milliseconds. A time outside is a bug of the caller,
+	 *  most likely seconds or nanoseconds instead of milliseconds. */
+	static final long MIN_PLAUSIBLE_TIME = 1577836800000L;
+	static final long MAX_PLAUSIBLE_TIME = 4102444800000L;
+
+	static final String STATE_FILE_NAME = "state.sfs";
+	static final String MEMBERS_FILE_NAME = "members.sfs";
+	static final int FORMAT_VERSION = 1;
+
+	/** Separates the identity from the room in the keys of {@link State#publications}: neither
+	 *  can contain it, see {@link #checkValue(String, String, boolean)}. */
+	private static final char KEY_SEPARATOR = '\n';
+
+	/** Guarded by {@code this}. */
+	private final StateFile stateFile;
+
+	/** Replaced, never changed in place, so that a failed write leaves it as it was. Guarded by
+	 *  {@code this}. */
+	private State state;
+
+	private final Object membersLock = new Object();
+
+	/** Room name to identity ID to member. Guarded by {@link #membersLock}. */
+	private final TreeMap<String, TreeMap<String, KnownMember>> members =
+		new TreeMap<String, TreeMap<String, KnownMember>>();
+
+	/** Whether {@link #members} changed since it was last written. Guarded by
+	 *  {@link #membersLock}. */
+	private boolean membersDirty;
+
+	/** Serializes the writes of {@link #membersFile}, which it guards. */
+	private final Object membersWriteLock = new Object();
+
+	private final StateFile membersFile;
+
+	/**
+	 * Loads the state from a directory, which is created if needed.
+	 *
+	 * Inserts which were in flight when the node stopped are recorded as failed at the time of
+	 * loading: whether they reached the network is unknown, so a switch counts them as recent.
+	 *
+	 * @throws UnsupportedFormatException if a file was written by a later version of Freechat.
+	 *     It is left as it is.
+	 * @throws IOException if the directory cannot be created, or if {@value #STATE_FILE_NAME}
+	 *     and its backup exist but are both invalid. Starting from an empty state then would
+	 *     number the messages from 0 again, so the plugin must not start: the user can move the
+	 *     files away to start afresh. A damaged {@value #MEMBERS_FILE_NAME} is only logged.
+	 */
+	public StateStore(File directory) throws IOException {
+		this(directory, System.currentTimeMillis());
+	}
+
+	/** @param now The time of loading, in milliseconds since 1970-01-01 UTC. */
+	StateStore(File directory, long now) throws IOException {
+		if(!directory.isDirectory() && !directory.mkdirs() && !directory.isDirectory())
+			throw new IOException("Cannot create the directory " + directory);
+		stateFile = new StateFile(directory, STATE_FILE_NAME, true);
+		membersFile = new StateFile(directory, MEMBERS_FILE_NAME, false);
+
+		Map<String, TreeMap<String, KnownMember>> loadedMembers =
+			membersFile.read(StateStore::decodeMembers);
+		if(loadedMembers != null)
+			members.putAll(loadedMembers);
+
+		State loadedState = stateFile.read(StateStore::decodeState);
+		synchronized(this) {
+			state = loadedState != null ? loadedState : new State();
+			endInsertsInFlight(now);
+		}
+	}
+
+	// Identities and switch ------------------------------------------------------------------
+
+	/** The own identity which may publish, or null: none was chosen yet, or a switch is pending
+	 *  (protocol, section 7.2). */
+	public synchronized String getPublishingIdentity() {
+		return state.pendingSwitch == null ? state.identity : null;
+	}
+
+	/** The own identity in use, whose trust view the rooms are read with: the target of a
+	 *  pending switch, if any. Null if none was chosen yet. */
+	public synchronized String getViewIdentity() {
+		return state.identity;
+	}
+
+	/** The switch which waits for its time, or null. */
+	public synchronized PendingSwitch getPendingSwitch() {
+		return state.pendingSwitch;
+	}
+
+	/**
+	 * Requests that an own identity becomes the one in use (protocol, section 7.2). The previous
+	 * one stops publishing at once.
+	 *
+	 * <ul>
+	 * <li>If no identity was in use yet, or the one in use never started an insert, nothing has
+	 *     to expire: the identity may publish at once.</li>
+	 * <li>If a switch is pending and the identity is its previous one, the switch is cancelled:
+	 *     the previous identity publishes again.</li>
+	 * <li>If a switch is pending to another identity, its target changes but its time is kept:
+	 *     the previous identity is still the one which must expire.</li>
+	 * <li>Otherwise the switch is pending until the latest insert of the previous identity, in
+	 *     any room (completed, failed or in flight), plus {@link #MEMBER_EXPIRY}, plus a random
+	 *     delay of 0 to {@link #MAX_SWITCH_DELAY}. Call {@link #completeSwitchIfDue(long)} to
+	 *     complete it.</li>
+	 * </ul>
+	 *
+	 * The random delay is stored with the number of inserts the previous identity had started,
+	 * and drawn again only if it started another one since: cancelling and requesting the switch
+	 * again cannot shorten it.
+	 *
+	 * @param identity The ID of the own identity.
+	 * @param random The source of the random delay. A secure one, since it hides the moment of
+	 *     the switch.
+	 * @return The pending switch, or null if there is none: the identity may publish.
+	 */
+	public synchronized PendingSwitch switchIdentity(String identity, Random random)
+			throws IOException {
+		checkValue("identity", identity, false);
+		State next = state.copy();
+		String current = state.identity;
+		PendingSwitch pending = state.pendingSwitch;
+		if(current == null) {
+			next.identity = identity;
+		} else if(pending != null) {
+			if(identity.equals(pending.getPreviousIdentity())) {
+				next.identity = identity;
+				next.pendingSwitch = null;
+			} else if(!identity.equals(current)) {
+				next.identity = identity;
+				next.pendingSwitch = pending.withTarget(identity);
+			}
+		} else if(!identity.equals(current)) {
+			next.identity = identity;
+			long insertsStarted = getInsertsStarted(state, current);
+			if(insertsStarted > 0) {
+				SwitchDelay delay = state.switchDelay;
+				if(delay == null || !delay.identity.equals(current)
+						|| delay.insertsStarted != insertsStarted) {
+					delay = new SwitchDelay(current, insertsStarted,
+						random.nextInt((int) MAX_SWITCH_DELAY + 1));
+					next.switchDelay = delay;
+				}
+				next.pendingSwitch = new PendingSwitch(current, identity,
+					getLatestInsertTime(state, current) + MEMBER_EXPIRY + delay.delay);
+			}
+		}
+		if(!Objects.equals(next.identity, state.identity)
+				|| !Objects.equals(next.pendingSwitch, state.pendingSwitch)
+				|| next.switchDelay != state.switchDelay)
+			saveState(next);
+		return state.pendingSwitch;
+	}
+
+	/**
+	 * Ends the pending switch if its time has come and no insert of the previous identity is in
+	 * flight: the target may then publish.
+	 *
+	 * @param now In milliseconds since 1970-01-01 UTC.
+	 * @return True if the switch ended.
+	 */
+	public synchronized boolean completeSwitchIfDue(long now) throws IOException {
+		checkTime("now", now);
+		PendingSwitch pending = state.pendingSwitch;
+		if(pending == null || !pending.isDue(now)
+				|| hasInsertInFlight(state, pending.getPreviousIdentity()))
+			return false;
+		State next = state.copy();
+		next.pendingSwitch = null;
+		saveState(next);
+		return true;
+	}
+
+	// Rooms joined ---------------------------------------------------------------------------
+
+	/** The rooms which the user is in, sorted. */
+	public synchronized Set<String> getRooms() {
+		return Collections.unmodifiableSet(new TreeSet<String>(state.rooms));
+	}
+
+	/** @return False if the user was already in the room. */
+	public synchronized boolean joinRoom(String room) throws IOException {
+		checkValue("room", room, false);
+		if(state.rooms.contains(room))
+			return false;
+		State next = state.copy();
+		next.rooms.add(room);
+		saveState(next);
+		return true;
+	}
+
+	/**
+	 * Removes a room from the rooms joined. Its message and edition numbers are kept: if the
+	 * user comes back, the numbering must go on, since the edition numbers of the room's USK
+	 * cannot be reused.
+	 *
+	 * @return False if the user was not in the room.
+	 */
+	public synchronized boolean leaveRoom(String room) throws IOException {
+		if(!state.rooms.contains(room))
+			return false;
+		State next = state.copy();
+		next.rooms.remove(room);
+		saveState(next);
+		return true;
+	}
+
+	// Publication ----------------------------------------------------------------------------
+
+	/**
+	 * Whether anything was recorded for an own identity in a room. If not, the counters start
+	 * from 0, and the engine must first check with a USK lookup that the identity did not
+	 * publish there before, see {@link #raiseCounters(String, String, long, long)}.
+	 */
+	public synchronized boolean hasPublicationRecord(String identity, String room) {
+		return state.publications.containsKey(key(identity, room));
+	}
+
+	/**
+	 * Raises the counters of an own identity in a room to at least the given values, and never
+	 * lowers them. For a room without a record (see
+	 * {@link #hasPublicationRecord(String, String)}): after a USK lookup finds the identity's own
+	 * latest edition <i>e</i> in the room, whose highest message number is <i>m</i>, the engine
+	 * passes <i>e</i> + 1 and <i>m</i> + 1.
+	 *
+	 * @return True if a counter was raised.
+	 */
+	public synchronized boolean raiseCounters(String identity, String room,
+			long minimumNextEdition, long minimumNextMessageNumber) throws IOException {
+		if(minimumNextEdition < 0 || minimumNextMessageNumber < 0)
+			throw new IllegalArgumentException("Negative counter");
+		Publication publication = getPublication(state, identity, room).copy();
+		boolean exists = hasPublicationRecord(identity, room);
+		if(exists && publication.nextEdition >= minimumNextEdition
+				&& publication.nextMessageNumber >= minimumNextMessageNumber)
+			return false;
+		publication.nextEdition = Math.max(publication.nextEdition, minimumNextEdition);
+		publication.nextMessageNumber = Math.max(publication.nextMessageNumber,
+			minimumNextMessageNumber);
+		State next = state.copy();
+		next.publications.put(key(identity, room), publication);
+		saveState(next);
+		return true;
+	}
+
+	/**
+	 * Hands out the number of a new message of an own identity in a room. The next number is
+	 * written to the disk before this returns, so the number is never handed out twice, even
+	 * after a crash (protocol, section 4.3). A number whose message is never published leaves a
+	 * gap, which readers tolerate.
+	 *
+	 * @throws IllegalStateException if the identity may not publish, see
+	 *     {@link #getPublishingIdentity()}.
+	 */
+	public synchronized long takeMessageNumber(String identity, String room)
+			throws IOException {
+		checkMayPublish(identity);
+		Publication publication = getPublication(state, identity, room).copy();
+		long number = publication.nextMessageNumber;
+		publication.nextMessageNumber = number + 1;
+		State next = state.copy();
+		next.publications.put(key(identity, room), publication);
+		saveState(next);
+		return number;
+	}
+
+	/**
+	 * Records that an insert of an own identity in a room starts. It is written to the disk
+	 * before this returns, so that a switch accounts for it even if the node crashes during the
+	 * insert. Its outcome must be given to {@link #recordEditionInserted} or
+	 * {@link #recordInsertFailed(String, String, long)}.
+	 *
+	 * @param time In milliseconds since 1970-01-01 UTC.
+	 * @return The edition number to insert.
+	 * @throws IllegalStateException if the identity may not publish, see
+	 *     {@link #getPublishingIdentity()}, or if an insert is already in flight in the room:
+	 *     there is one at a time per identity and room.
+	 */
+	public synchronized long beginInsert(String identity, String room, long time)
+			throws IOException {
+		checkMayPublish(identity);
+		checkTime("time", time);
+		Publication publication = getPublication(state, identity, room).copy();
+		if(publication.insertStartTime != NO_TIME)
+			throw new IllegalStateException("An insert of " + identity + " in " + room
+				+ " is already in flight");
+		publication.insertStartTime = time;
+		publication.insertsStarted++;
+		State next = state.copy();
+		next.publications.put(key(identity, room), publication);
+		saveState(next);
+		return publication.nextEdition;
+	}
+
+	/** Whether an insert of an own identity in a room is in flight, see
+	 *  {@link #beginInsert(String, String, long)}. */
+	public synchronized boolean isInsertInFlight(String identity, String room) {
+		return getPublication(state, identity, room).insertStartTime != NO_TIME;
+	}
+
+	/**
+	 * Records that an edition was inserted, and ends the insert in flight in the room.
+	 *
+	 * The counters only grow: the next edition becomes at least {@code edition + 1}, and the next
+	 * message number at least one more than the highest number among the messages. Recording an
+	 * older edition again therefore changes nothing but the messages kept.
+	 *
+	 * It is accepted for an identity which may no longer publish: an insert which was in flight
+	 * when a switch was requested. The pending switch then moves later if needed.
+	 *
+	 * If the node crashes between the end of the insert and this call, the same edition number
+	 * is inserted again after the restart, and the insert fails with a collision: the transport
+	 * then has to record that edition and use the next one.
+	 *
+	 * @param edition The edition number of the insert.
+	 * @param time When the insert completed, unrounded, in milliseconds since 1970-01-01 UTC:
+	 *     the member is present from then on, and expires {@link #MEMBER_EXPIRY} later.
+	 * @param newMessages The messages published for the first time in this edition, if any. The
+	 *     repeated ones need not be given again.
+	 */
+	public synchronized void recordEditionInserted(String identity, String room, long edition,
+			long time, List<PublishedMessage> newMessages) throws IOException {
+		checkValue("identity", identity, false);
+		checkValue("room", room, false);
+		checkTime("time", time);
+		if(edition < 0)
+			throw new IllegalArgumentException("Negative edition: " + edition);
+		Publication publication = getPublication(state, identity, room).copy();
+
+		TreeMap<Long, PublishedMessage> messages = new TreeMap<Long, PublishedMessage>();
+		for(PublishedMessage message : publication.lastMessages)
+			messages.put(message.getNumber(), message);
+		for(PublishedMessage message : newMessages)
+			messages.put(message.getNumber(), message);
+		while(messages.size() > KEPT_MESSAGES)
+			messages.pollFirstEntry();
+		if(!messages.isEmpty())
+			publication.nextMessageNumber = Math.max(publication.nextMessageNumber,
+				messages.lastKey() + 1);
+		publication.lastMessages =
+			Collections.unmodifiableList(new ArrayList<PublishedMessage>(messages.values()));
+		publication.nextEdition = Math.max(publication.nextEdition, edition + 1);
+		publication.lastEditionTime = Math.max(publication.lastEditionTime, time);
+		if(publication.insertStartTime != NO_TIME)
+			publication.insertStartTime = NO_TIME;
+		else
+			publication.insertsStarted++; // An insert without beginInsert(): count it anyway.
+
+		State next = state.copy();
+		next.publications.put(key(identity, room), publication);
+		postponeSwitch(next, identity, time);
+		saveState(next);
+	}
+
+	/**
+	 * Records that the insert in flight of an own identity in a room failed. Whether some of it
+	 * reached the network is unknown, so a pending switch counts it as an edition of that time.
+	 * The edition number is not used up: the next insert tries it again.
+	 *
+	 * @param time When it failed, in milliseconds since 1970-01-01 UTC.
+	 */
+	public synchronized void recordInsertFailed(String identity, String room, long time)
+			throws IOException {
+		checkTime("time", time);
+		Publication publication = getPublication(state, identity, room).copy();
+		publication.insertStartTime = NO_TIME;
+		publication.lastFailureTime = Math.max(publication.lastFailureTime, time);
+		State next = state.copy();
+		next.publications.put(key(identity, room), publication);
+		postponeSwitch(next, identity, time);
+		saveState(next);
+	}
+
+	/** The number which {@link #takeMessageNumber(String, String)} will return next. */
+	public synchronized long getNextMessageNumber(String identity, String room) {
+		return getPublication(state, identity, room).nextMessageNumber;
+	}
+
+	/** The number of the next edition to insert for an own identity in a room: one more than the
+	 *  highest recorded by {@link #recordEditionInserted} or raised by
+	 *  {@link #raiseCounters(String, String, long, long)}. */
+	public synchronized long getNextEdition(String identity, String room) {
+		return getPublication(state, identity, room).nextEdition;
+	}
+
+	/** The time of the latest edition recorded for an own identity in a room, or
+	 *  {@link #NO_TIME}. */
+	public synchronized long getLastEditionTime(String identity, String room) {
+		return getPublication(state, identity, room).lastEditionTime;
+	}
+
+	/** The time of the latest edition recorded for an own identity in any room, or
+	 *  {@link #NO_TIME}. */
+	public synchronized long getLastEditionTime(String identity) {
+		long latest = NO_TIME;
+		for(Publication publication : getPublications(state, identity))
+			latest = Math.max(latest, publication.lastEditionTime);
+		return latest;
+	}
+
+	/** The last messages published by an own identity in a room, at most
+	 *  {@link #KEPT_MESSAGES}, in the order of their numbers. */
+	public synchronized List<PublishedMessage> getLastMessages(String identity, String room) {
+		return getPublication(state, identity, room).lastMessages;
+	}
+
+	// Known members --------------------------------------------------------------------------
+
+	/** The member as known in a room, or null if no edition of it was received there (or it was
+	 *  pruned). */
+	public KnownMember getKnownMember(String room, String identity) {
+		synchronized(membersLock) {
+			Map<String, KnownMember> roomMembers = members.get(room);
+			return roomMembers == null ? null : roomMembers.get(identity);
+		}
+	}
+
+	/** The members known in a room, by identity ID. It may hold entries older than
+	 *  {@link #KNOWN_MEMBER_RETENTION} until the next {@link #pruneKnownMembers(long)}. */
+	public Map<String, KnownMember> getKnownMembers(String room) {
+		synchronized(membersLock) {
+			Map<String, KnownMember> roomMembers = members.get(room);
+			return roomMembers == null ? Collections.<String, KnownMember>emptyMap()
+				: Collections.unmodifiableMap(new TreeMap<String, KnownMember>(roomMembers));
+		}
+	}
+
+	/**
+	 * Records that an edition of a member was received in a room. Both the edition and the time
+	 * only grow: receiving an older edition, for example to fill a gap (protocol, section 4.3),
+	 * does not make the node request it again. It is written by the next
+	 * {@link #flushMembers()}.
+	 *
+	 * @param receivedTime In milliseconds since 1970-01-01 UTC, by the clock of the node.
+	 */
+	public void recordMemberEdition(String room, String identity, long edition,
+			long receivedTime) {
+		checkValue("room", room, false);
+		checkValue("identity", identity, false);
+		checkTime("receivedTime", receivedTime);
+		KnownMember received = new KnownMember(edition, receivedTime);
+		synchronized(membersLock) {
+			TreeMap<String, KnownMember> roomMembers = members.get(room);
+			if(roomMembers == null) {
+				roomMembers = new TreeMap<String, KnownMember>();
+				members.put(room, roomMembers);
+			}
+			KnownMember old = roomMembers.get(identity);
+			KnownMember updated = old == null ? received
+				: new KnownMember(Math.max(old.getLastEdition(), edition),
+					Math.max(old.getLastReceivedTime(), receivedTime));
+			if(!updated.equals(old)) {
+				roomMembers.put(identity, updated);
+				membersDirty = true;
+			}
+		}
+	}
+
+	/**
+	 * Forgets the members from whom no edition was received in a room for more than
+	 * {@link #KNOWN_MEMBER_RETENTION}: they are no longer "known in the room" (protocol,
+	 * section 6.1). It is written by the next {@link #flushMembers()}.
+	 *
+	 * @param now In milliseconds since 1970-01-01 UTC.
+	 * @return The number of entries removed.
+	 */
+	public int pruneKnownMembers(long now) {
+		checkTime("now", now);
+		long limit = now - KNOWN_MEMBER_RETENTION;
+		int removed = 0;
+		synchronized(membersLock) {
+			Iterator<TreeMap<String, KnownMember>> rooms = members.values().iterator();
+			while(rooms.hasNext()) {
+				TreeMap<String, KnownMember> roomMembers = rooms.next();
+				Iterator<KnownMember> entries = roomMembers.values().iterator();
+				while(entries.hasNext()) {
+					if(entries.next().getLastReceivedTime() < limit) {
+						entries.remove();
+						removed++;
+					}
+				}
+				if(roomMembers.isEmpty())
+					rooms.remove();
+			}
+			if(removed > 0)
+				membersDirty = true;
+		}
+		return removed;
+	}
+
+	/**
+	 * Writes the known members if they changed. The engine calls it every
+	 * {@link #MEMBERS_FLUSH_INTERVAL}; {@link #close()} calls it too. The members can be read
+	 * and changed while it writes.
+	 *
+	 * @return True if something was written.
+	 * @throws IOException if the write failed. The changes stay to be written by the next call.
+	 */
+	public boolean flushMembers() throws IOException {
+		synchronized(membersWriteLock) {
+			SimpleFieldSet snapshot;
+			synchronized(membersLock) {
+				if(!membersDirty)
+					return false;
+				snapshot = encodeMembers(members);
+				membersDirty = false;
+			}
+			try {
+				membersFile.write(snapshot);
+			} catch(IOException e) {
+				synchronized(membersLock) {
+					membersDirty = true;
+				}
+				throw e;
+			}
+			return true;
+		}
+	}
+
+	/** Writes what is not written yet, that is the known members. The store can still be used
+	 *  afterwards. */
+	@Override
+	public void close() throws IOException {
+		flushMembers();
+	}
+
+	// Ignore list ----------------------------------------------------------------------------
+
+	/** The identities which the user ignores, sorted. The list is local: it is never
+	 *  published. */
+	public synchronized Set<String> getIgnoredIdentities() {
+		return Collections.unmodifiableSet(new TreeSet<String>(state.ignored));
+	}
+
+	public synchronized boolean isIgnored(String identity) {
+		return state.ignored.contains(identity);
+	}
+
+	/** @return False if the identity was already ignored. */
+	public synchronized boolean ignore(String identity) throws IOException {
+		checkValue("identity", identity, false);
+		if(state.ignored.contains(identity))
+			return false;
+		State next = state.copy();
+		next.ignored.add(identity);
+		saveState(next);
+		return true;
+	}
+
+	/** @return False if the identity was not ignored. */
+	public synchronized boolean unignore(String identity) throws IOException {
+		if(!state.ignored.contains(identity))
+			return false;
+		State next = state.copy();
+		next.ignored.remove(identity);
+		saveState(next);
+		return true;
+	}
+
+	// Internals ------------------------------------------------------------------------------
+
+	/**
+	 * Checks that a string can be stored as a value of a {@link SimpleFieldSet}: a line feed or
+	 * a carriage return would split its line, and a lone surrogate would be written as '?'. The
+	 * real validation of identity IDs, room names and texts is done by the protocol code, before
+	 * they reach the store.
+	 */
+	static void checkValue(String what, String value, boolean allowEmpty) {
+		if(value == null)
+			throw new NullPointerException("The " + what + " is null");
+		if(!allowEmpty && value.isEmpty())
+			throw new IllegalArgumentException("The " + what + " is empty");
+		for(int i = 0; i < value.length(); i++) {
+			char c = value.charAt(i);
+			if(c == '\n' || c == '\r')
+				throw new IllegalArgumentException("The " + what + " contains a line break");
+			if(Character.isHighSurrogate(c) && i + 1 < value.length()
+					&& Character.isLowSurrogate(value.charAt(i + 1))) {
+				i++;
+			} else if(Character.isSurrogate(c)) {
+				throw new IllegalArgumentException("The " + what + " contains a lone surrogate");
+			}
+		}
+	}
+
+	/** Refuses a time which is not in milliseconds, see {@link #MIN_PLAUSIBLE_TIME}. */
+	static void checkTime(String what, long time) {
+		if(time < MIN_PLAUSIBLE_TIME || time >= MAX_PLAUSIBLE_TIME)
+			throw new IllegalArgumentException("The " + what + " is not a time in milliseconds "
+				+ "since 1970: " + time);
+	}
+
+	/** Must be called with the lock held. */
+	private void checkMayPublish(String identity) {
+		checkValue("identity", identity, false);
+		if(!identity.equals(getPublishingIdentity()))
+			throw new IllegalStateException(identity + " may not publish: the publishing "
+				+ "identity is " + getPublishingIdentity());
+	}
+
+	/** Must be called with the lock held. */
+	private void saveState(State next) throws IOException {
+		stateFile.write(encodeState(next));
+		state = next;
+	}
+
+	/** Records the inserts which were in flight when the node stopped as failed now. Must be
+	 *  called with the lock held. */
+	private void endInsertsInFlight(long now) throws IOException {
+		State next = state.copy();
+		boolean changed = false;
+		for(Publication publication : state.publications.values()) {
+			if(publication.insertStartTime == NO_TIME)
+				continue;
+			Logger.warning(this, "The insert of " + publication.identity + " in "
+				+ publication.room + " was in flight when the node stopped.");
+			Publication ended = publication.copy();
+			ended.insertStartTime = NO_TIME;
+			ended.lastFailureTime = Math.max(ended.lastFailureTime, now);
+			next.publications.put(key(ended.identity, ended.room), ended);
+			postponeSwitch(next, ended.identity, now);
+			changed = true;
+		}
+		if(changed)
+			saveState(next);
+	}
+
+	/** If the identity is the previous one of the pending switch, makes the switch wait for the
+	 *  expiry of an insert which ended at that time. */
+	private static void postponeSwitch(State next, String identity, long time) {
+		PendingSwitch pending = next.pendingSwitch;
+		if(pending == null || !identity.equals(pending.getPreviousIdentity()))
+			return;
+		long earliest = time + MEMBER_EXPIRY + next.switchDelay.delay;
+		if(earliest > pending.getEarliestPublishTime())
+			next.pendingSwitch = pending.withEarliestPublishTime(earliest);
+	}
+
+	private static String key(String identity, String room) {
+		checkValue("identity", identity, false);
+		checkValue("room", room, false);
+		return identity + KEY_SEPARATOR + room;
+	}
+
+	private static Publication getPublication(State state, String identity, String room) {
+		Publication publication = state.publications.get(key(identity, room));
+		return publication != null ? publication : new Publication(identity, room);
+	}
+
+	private static Iterable<Publication> getPublications(State state, String identity) {
+		checkValue("identity", identity, false);
+		// The keys of an identity are those between "identity\n" and "identity\u000b".
+		SortedMap<String, Publication> ofIdentity = state.publications.subMap(
+			identity + KEY_SEPARATOR, identity + (char) (KEY_SEPARATOR + 1));
+		return ofIdentity.values();
+	}
+
+	private static long getInsertsStarted(State state, String identity) {
+		long started = 0;
+		for(Publication publication : getPublications(state, identity))
+			started += publication.insertsStarted;
+		return started;
+	}
+
+	/** The latest time at which an insert of the identity may have reached the network:
+	 *  completed, failed, or started and still in flight. */
+	private static long getLatestInsertTime(State state, String identity) {
+		long latest = NO_TIME;
+		for(Publication publication : getPublications(state, identity)) {
+			latest = Math.max(latest, publication.lastEditionTime);
+			latest = Math.max(latest, publication.lastFailureTime);
+			latest = Math.max(latest, publication.insertStartTime);
+		}
+		return latest;
+	}
+
+	private static boolean hasInsertInFlight(State state, String identity) {
+		for(Publication publication : getPublications(state, identity)) {
+			if(publication.insertStartTime != NO_TIME)
+				return true;
+		}
+		return false;
+	}
+
+	/** The part of the state written to {@value #STATE_FILE_NAME}. Copied before a change: see
+	 *  {@link StateStore#state}. */
+	private static final class State {
+		String identity;
+		PendingSwitch pendingSwitch;
+		SwitchDelay switchDelay;
+		final TreeSet<String> rooms = new TreeSet<String>();
+		final TreeSet<String> ignored = new TreeSet<String>();
+		/** By {@link StateStore#key(String, String)}. The values are never changed once in a
+		 *  map: they are copied, see {@link Publication#copy()}. */
+		final TreeMap<String, Publication> publications = new TreeMap<String, Publication>();
+
+		State copy() {
+			State copy = new State();
+			copy.identity = identity;
+			copy.pendingSwitch = pendingSwitch;
+			copy.switchDelay = switchDelay;
+			copy.rooms.addAll(rooms);
+			copy.ignored.addAll(ignored);
+			copy.publications.putAll(publications);
+			return copy;
+		}
+	}
+
+	/** The random delay drawn for a switch away from an identity, kept for as long as the
+	 *  identity starts no other insert. Immutable. */
+	private static final class SwitchDelay {
+		final String identity;
+		/** The total of {@link Publication#insertsStarted} of the identity at the draw. */
+		final long insertsStarted;
+		final long delay;
+
+		SwitchDelay(String identity, long insertsStarted, long delay) {
+			this.identity = identity;
+			this.insertsStarted = insertsStarted;
+			this.delay = delay;
+		}
+	}
+
+	/** What an own identity publishes in a room. */
+	private static final class Publication {
+		final String identity;
+		final String room;
+		long nextMessageNumber;
+		long nextEdition;
+		/** Counts the inserts started, to know whether a switch delay may be drawn again. */
+		long insertsStarted;
+		long lastEditionTime = NO_TIME;
+		long lastFailureTime = NO_TIME;
+		/** When the insert in flight started, or {@link StateStore#NO_TIME}. */
+		long insertStartTime = NO_TIME;
+		/** Unmodifiable, sorted by number. */
+		List<PublishedMessage> lastMessages = Collections.emptyList();
+
+		Publication(String identity, String room) {
+			this.identity = identity;
+			this.room = room;
+		}
+
+		Publication copy() {
+			Publication copy = new Publication(identity, room);
+			copy.nextMessageNumber = nextMessageNumber;
+			copy.nextEdition = nextEdition;
+			copy.insertsStarted = insertsStarted;
+			copy.lastEditionTime = lastEditionTime;
+			copy.lastFailureTime = lastFailureTime;
+			copy.insertStartTime = insertStartTime;
+			copy.lastMessages = lastMessages;
+			return copy;
+		}
+	}
+
+	// Encoding -------------------------------------------------------------------------------
+
+	private static SimpleFieldSet encodeState(State state) {
+		SimpleFieldSet fs = new SimpleFieldSet(true);
+		fs.put("Version", FORMAT_VERSION);
+		fs.putSingle("Identity", state.identity);
+		if(state.pendingSwitch != null) {
+			fs.putSingle("PendingSwitch.Previous", state.pendingSwitch.getPreviousIdentity());
+			fs.put("PendingSwitch.EarliestPublishTime",
+				state.pendingSwitch.getEarliestPublishTime());
+		}
+		if(state.switchDelay != null) {
+			fs.putSingle("SwitchDelay.Identity", state.switchDelay.identity);
+			fs.put("SwitchDelay.InsertsStarted", state.switchDelay.insertsStarted);
+			fs.put("SwitchDelay.Delay", state.switchDelay.delay);
+		}
+		int i = 0;
+		for(String room : state.rooms)
+			fs.putSingle("JoinedRoom." + i++, room);
+		i = 0;
+		for(String identity : state.ignored)
+			fs.putSingle("IgnoredIdentity." + i++, identity);
+		i = 0;
+		for(Publication publication : state.publications.values()) {
+			String prefix = "Publication." + i++ + ".";
+			fs.putSingle(prefix + "Identity", publication.identity);
+			fs.putSingle(prefix + "Room", publication.room);
+			fs.put(prefix + "NextMessageNumber", publication.nextMessageNumber);
+			fs.put(prefix + "NextEdition", publication.nextEdition);
+			fs.put(prefix + "InsertsStarted", publication.insertsStarted);
+			putTime(fs, prefix + "LastEditionTime", publication.lastEditionTime);
+			putTime(fs, prefix + "LastFailureTime", publication.lastFailureTime);
+			putTime(fs, prefix + "InsertStartTime", publication.insertStartTime);
+			int j = 0;
+			for(PublishedMessage message : publication.lastMessages) {
+				String messagePrefix = prefix + "Message." + j++ + ".";
+				fs.put(messagePrefix + "Number", message.getNumber());
+				fs.put(messagePrefix + "Time", message.getTime());
+				fs.putSingle(messagePrefix + "Text", message.getText());
+				if(message.isAction())
+					fs.put(messagePrefix + "Action", true);
+			}
+		}
+		return fs;
+	}
+
+	private static void putTime(SimpleFieldSet fs, String key, long time) {
+		if(time != NO_TIME)
+			fs.put(key, time);
+	}
+
+	private static State decodeState(SimpleFieldSet fs) throws IOException {
+		checkVersion(fs);
+		State state = new State();
+		state.identity = getOptionalValue(fs, "Identity");
+		if(fs.subset("SwitchDelay") != null) {
+			long delay = getLong(fs, "SwitchDelay.Delay");
+			if(delay > MAX_SWITCH_DELAY)
+				throw new IOException("Invalid SwitchDelay.Delay: " + delay);
+			state.switchDelay = new SwitchDelay(getValue(fs, "SwitchDelay.Identity"),
+				getLong(fs, "SwitchDelay.InsertsStarted"), delay);
+		}
+		if(fs.subset("PendingSwitch") != null) {
+			if(state.identity == null)
+				throw new IOException("A switch is pending but no identity is in use");
+			state.pendingSwitch = new PendingSwitch(getValue(fs, "PendingSwitch.Previous"),
+				state.identity, getLong(fs, "PendingSwitch.EarliestPublishTime"));
+			if(state.switchDelay == null || !state.switchDelay.identity.equals(
+					state.pendingSwitch.getPreviousIdentity()))
+				throw new IOException("A switch is pending without its delay");
+		}
+		state.rooms.addAll(getValues(fs, "JoinedRoom"));
+		state.ignored.addAll(getValues(fs, "IgnoredIdentity"));
+		for(SimpleFieldSet entry : getSubsets(fs, "Publication")) {
+			Publication publication = new Publication(getValue(entry, "Identity"),
+				getValue(entry, "Room"));
+			publication.nextMessageNumber = getLong(entry, "NextMessageNumber");
+			publication.nextEdition = getLong(entry, "NextEdition");
+			publication.insertsStarted = getLong(entry, "InsertsStarted");
+			publication.lastEditionTime = getOptionalTime(entry, "LastEditionTime");
+			publication.lastFailureTime = getOptionalTime(entry, "LastFailureTime");
+			publication.insertStartTime = getOptionalTime(entry, "InsertStartTime");
+			List<PublishedMessage> messages = new ArrayList<PublishedMessage>();
+			for(SimpleFieldSet message : getSubsets(entry, "Message")) {
+				messages.add(new PublishedMessage(getLong(message, "Number"),
+					getLong(message, "Time"), getValue(message, "Text", true),
+					Boolean.parseBoolean(getOptionalValue(message, "Action"))));
+			}
+			Collections.sort(messages, (a, b) -> Long.compare(a.getNumber(), b.getNumber()));
+			if(!messages.isEmpty() && publication.nextMessageNumber
+					<= messages.get(messages.size() - 1).getNumber())
+				throw new IOException("NextMessageNumber is not above the messages kept");
+			publication.lastMessages = Collections.unmodifiableList(messages);
+			if(state.publications.put(key(publication.identity, publication.room), publication)
+					!= null)
+				throw new IOException("Twice the same publication: " + publication.identity
+					+ " in " + publication.room);
+		}
+		return state;
+	}
+
+	private static SimpleFieldSet encodeMembers(
+			Map<String, TreeMap<String, KnownMember>> members) {
+		SimpleFieldSet fs = new SimpleFieldSet(true);
+		fs.put("Version", FORMAT_VERSION);
+		int r = 0;
+		for(Map.Entry<String, TreeMap<String, KnownMember>> room : members.entrySet()) {
+			String roomPrefix = "Room." + r++ + ".";
+			fs.putSingle(roomPrefix + "Name", room.getKey());
+			int i = 0;
+			for(Map.Entry<String, KnownMember> member : room.getValue().entrySet()) {
+				String prefix = roomPrefix + "Member." + i++ + ".";
+				fs.putSingle(prefix + "Identity", member.getKey());
+				fs.put(prefix + "Edition", member.getValue().getLastEdition());
+				fs.put(prefix + "Received", member.getValue().getLastReceivedTime());
+			}
+		}
+		return fs;
+	}
+
+	private static Map<String, TreeMap<String, KnownMember>> decodeMembers(SimpleFieldSet fs)
+			throws IOException {
+		checkVersion(fs);
+		Map<String, TreeMap<String, KnownMember>> members =
+			new TreeMap<String, TreeMap<String, KnownMember>>();
+		for(SimpleFieldSet room : getSubsets(fs, "Room")) {
+			TreeMap<String, KnownMember> roomMembers = new TreeMap<String, KnownMember>();
+			for(SimpleFieldSet member : getSubsets(room, "Member")) {
+				roomMembers.put(getValue(member, "Identity"),
+					new KnownMember(getLong(member, "Edition"), getLong(member, "Received")));
+			}
+			if(members.put(getValue(room, "Name"), roomMembers) != null)
+				throw new IOException("Twice the same room: " + getValue(room, "Name"));
+		}
+		return members;
+	}
+
+	/** A file of a later, unknown format is refused rather than overwritten: a downgrade of
+	 *  Freechat must not lose the counters. */
+	private static void checkVersion(SimpleFieldSet fs) throws IOException {
+		String version = fs.get("Version");
+		int parsed;
+		try {
+			parsed = Integer.parseInt(version);
+		} catch(NumberFormatException e) {
+			throw new IOException("Invalid format version: " + version);
+		}
+		if(parsed > FORMAT_VERSION)
+			throw new UnsupportedFormatException("Format version " + parsed + " is of a later "
+				+ "version of Freechat: this one knows up to " + FORMAT_VERSION);
+		if(parsed != FORMAT_VERSION)
+			throw new IOException("Invalid format version: " + version);
+	}
+
+	private static String getOptionalValue(SimpleFieldSet fs, String key) throws IOException {
+		String value = fs.get(key);
+		if(value != null) {
+			try {
+				checkValue(key, value, false);
+			} catch(IllegalArgumentException e) {
+				throw new IOException("Invalid " + key, e);
+			}
+		}
+		return value;
+	}
+
+	private static String getValue(SimpleFieldSet fs, String key) throws IOException {
+		return getValue(fs, key, false);
+	}
+
+	private static String getValue(SimpleFieldSet fs, String key, boolean allowEmpty)
+			throws IOException {
+		String value = fs.get(key);
+		if(value == null || (!allowEmpty && value.isEmpty()))
+			throw new IOException("Missing " + key);
+		return value;
+	}
+
+	/** Counters and times are never negative. */
+	private static long getLong(SimpleFieldSet fs, String key) throws IOException {
+		return parseLong(key, getValue(fs, key));
+	}
+
+	private static long getOptionalTime(SimpleFieldSet fs, String key) throws IOException {
+		String value = fs.get(key);
+		return value == null ? NO_TIME : parseLong(key, value);
+	}
+
+	private static long parseLong(String key, String value) throws IOException {
+		long parsed;
+		try {
+			parsed = Long.parseLong(value);
+		} catch(NumberFormatException e) {
+			throw new IOException("Invalid " + key + ": " + value);
+		}
+		if(parsed < 0)
+			throw new IOException("Negative " + key + ": " + value);
+		return parsed;
+	}
+
+	/** The values of the keys {@code prefix.<i>}. */
+	private static List<String> getValues(SimpleFieldSet fs, String prefix) throws IOException {
+		SimpleFieldSet subset = fs.subset(prefix);
+		if(subset == null)
+			return Collections.emptyList();
+		List<String> values = new ArrayList<String>();
+		for(String value : subset.directKeyValues().values()) {
+			if(value.isEmpty())
+				throw new IOException("Empty value in " + prefix);
+			values.add(value);
+		}
+		return values;
+	}
+
+	/** The subsets {@code prefix.<i>}, in no particular order. */
+	private static List<SimpleFieldSet> getSubsets(SimpleFieldSet fs, String prefix) {
+		SimpleFieldSet subset = fs.subset(prefix);
+		if(subset == null)
+			return Collections.emptyList();
+		String[] names = subset.namesOfDirectSubsets();
+		List<SimpleFieldSet> subsets = new ArrayList<SimpleFieldSet>(names.length);
+		for(String name : names)
+			subsets.add(subset.subset(name));
+		return subsets;
+	}
+}
