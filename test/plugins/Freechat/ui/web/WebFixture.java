@@ -33,6 +33,13 @@ class WebFixture {
 	final Actions actions = new Actions(service, log, PASSWORD);
 	final RoomPage roomPage = new RoomPage(service, log, actions, PASSWORD);
 	final RoomListPage roomListPage = new RoomListPage(service, log, actions, PASSWORD);
+	final IdentityPage identityPage = new IdentityPage(service, log, actions, PASSWORD,
+		new EventLog.Clock() {
+			@Override public long now() {
+				return now;
+			}
+		});
+	final IgnoredPage ignoredPage = new IgnoredPage(service, log, actions, PASSWORD);
 
 	WebFixture() {
 		service.addListener(log);
@@ -69,6 +76,28 @@ class WebFixture {
 	/** @return The HTML of the page of the lobby. */
 	String lobbyPage() {
 		return roomPage.get(form(WebInterface.ROOM, "lobby")).getContent().generate();
+	}
+
+	/** Posts a form with the right form password. */
+	Reply post(String... pairs) {
+		String[] all = new String[pairs.length + 2];
+		all[0] = WebInterface.FORM_PASSWORD;
+		all[1] = PASSWORD;
+		System.arraycopy(pairs, 0, all, 2, pairs.length);
+		return actions.post(form(all));
+	}
+
+	String identityPage() {
+		return identityPage.get(form()).getContent().generate();
+	}
+
+	String ignoredPage() {
+		return ignoredPage.get(form()).getContent().generate();
+	}
+
+	/** @return The page of the ignored members, with the members which the target matches. */
+	String ignoredPage(String target) {
+		return ignoredPage.get(form(Actions.TARGET, target)).getContent().generate();
 	}
 
 	String roomListPage() {

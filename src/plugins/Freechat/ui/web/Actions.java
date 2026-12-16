@@ -39,6 +39,25 @@ final class Actions {
 	static final String JOIN = "join";
 	/** Leave the room of the field {@link WebInterface#ROOM}. */
 	static final String PART = "part";
+	/** Choose the identity of the field {@link #IDENTITY}: use it, or switch to it. */
+	static final String USE = "use";
+	/** Add the Freechat context to the identity of the field {@link #IDENTITY}. */
+	static final String ENABLE = "enable";
+	/** Ignore the member which the field {@link #TARGET} names. */
+	static final String IGNORE = "ignore";
+	/** Stop ignoring the member of the field {@link #IDENTITY}. */
+	static final String UNIGNORE = "unignore";
+	/** The field of an identity ID. */
+	static final String IDENTITY = "identity";
+	/** The field of a member as the user names it. */
+	static final String TARGET = "target";
+	/** The field which confirms a switch of identity, "1" if checked. */
+	static final String CONFIRM = "confirm";
+	/**
+	 * The field of the "Go back" buttons, "1": the choice goes back to the identity of before a
+	 * switch, which may be over since the page was shown.
+	 */
+	static final String BACK = "back";
 	/** The field of the input line. */
 	static final String LINE = "line";
 	/** The field which keeps the automatic reload of the room page, "1" if on. */
@@ -68,6 +87,22 @@ final class Actions {
 		if(!isFormPassword(form.get(WebInterface.FORM_PASSWORD)))
 			return Reply.forbidden();
 		String action = form.get(ACTION);
+		switch(action) {
+			case USE:
+				use(form.get(IDENTITY), "1".equals(form.get(CONFIRM)),
+					"1".equals(form.get(BACK)));
+				return Reply.seeOther(WebInterface.IDENTITY_PATH);
+			case ENABLE:
+				enable(form.get(IDENTITY));
+				return Reply.seeOther(WebInterface.IDENTITY_PATH);
+			case IGNORE:
+				return ignoreFromList(form.get(TARGET));
+			case UNIGNORE:
+				unignoreFromList(form.get(IDENTITY));
+				return Reply.seeOther(WebInterface.IGNORED_PATH);
+			default:
+				break;
+		}
 		boolean auto = "1".equals(form.get(AUTO));
 		RoomName room;
 		try {
@@ -263,23 +298,148 @@ final class Actions {
 
 	private void ignore(RoomName room, String target, ChatStatus status) {
 		try {
-			RoomView view = Calls.await(service.getRoomView(room));
-			List<ChatMember> candidates = new ArrayList<ChatMember>(view.getMembers());
-			for(ChatMessage message : view.getMessages()) {
-				if(!message.isOwn())
-					candidates.add(message.getAuthor());
-			}
+			List<ChatMember> candidates = new ArrayList<ChatMember>();
+			addCandidates(candidates, Calls.await(service.getRoomView(room)));
 			ChatMember member = match(room, target, candidates);
-			if(member == null)
-				return;
-			if(isOwn(member, status)) {
-				log.addError(room, Text.get("Error.IgnoreSelf"));
-				return;
-			}
-			Calls.await(service.ignore(member.getID()));
-			log.addInfo(room, Text.get("Info.Ignored", "member", Html.name(member)));
+			if(member != null)
+				ignore(room, member, status);
 		} catch(Calls.Failure e) {
 			log.addError(room, e.getMessage());
+		}
+	}
+
+	/** The members a user may mean in a room: those present, and the authors of messages. */
+	private static void addCandidates(List<ChatMember> candidates, RoomView view) {
+		candidates.addAll(view.getMembers());
+		for(ChatMessage message : view.getMessages()) {
+			if(!message.isOwn())
+				candidates.add(message.getAuthor());
+		}
+	}
+
+	/**
+	 * Ignores a member, unless it is one of the user's own identities, and tells it in the log
+	 * of the room, or the status window for null.
+	 *
+	 * @param status The status, or null if unknown.
+	 */
+	private void ignore(RoomName room, ChatMember member, ChatStatus status)
+			throws Calls.Failure {
+		if(isOwn(member, status)) {
+			log.addError(room, Text.get("Error.IgnoreSelf"));
+			return;
+		}
+		Calls.await(service.ignore(member.getID()));
+		// The page of the ignored members has no input line for /unignore.
+		log.addInfo(room, Text.get(room != null ? "Info.Ignored" : "Info.IgnoredFromList",
+			"member", Html.name(member)));
+	}
+
+	/**
+	 * @return The members whom the user may mean on the page of the ignored members: those
+	 *     present in the joined rooms, and the authors of their messages.
+	 */
+	List<ChatMember> candidates(ChatStatus status) {
+		List<ChatMember> candidates = new ArrayList<ChatMember>();
+		for(RoomName room : status.getJoinedRooms()) {
+			try {
+				addCandidates(candidates, Calls.await(service.getRoomView(room)));
+			} catch(Calls.Failure e) {
+				// Left meanwhile: its members are not candidates.
+			}
+		}
+		return candidates;
+	}
+
+	/**
+	 * The form of the page of the ignored members: a member of any joined room, or an ID. It
+	 * ignores at once only the member named exactly, by its name as shown or its whole ID. A
+	 * nickname or the start of an ID may name somebody else than the user thinks: the page then
+	 * shows the members which match, each with a button which gives its whole ID.
+	 */
+	private Reply ignoreFromList(String target) {
+		Reply back = Reply.seeOther(WebInterface.IGNORED_PATH);
+		target = target.trim();
+		if(target.isEmpty())
+			return back;
+		try {
+			ChatStatus status = Calls.await(service.getStatus());
+			List<ChatMember> found = MemberMatcher.find(target, candidates(status));
+			if(found.isEmpty()) {
+				log.addError(null, Text.get("Error.NoMember", "target", target));
+			} else if(found.size() == 1 && MemberMatcher.isExact(target, found.get(0))) {
+				ignore(null, found.get(0), status);
+			} else {
+				return Reply.seeOther(IgnoredPage.matchesLocation(target));
+			}
+		} catch(Calls.Failure e) {
+			log.addError(null, e.getMessage());
+		}
+		return back;
+	}
+
+	private void unignoreFromList(String id) {
+		try {
+			ChatMember member = Calls.await(service.getMember(id));
+			Calls.await(service.unignore(id));
+			log.addInfo(null, Text.get("Info.Unignored", "member", Html.name(member)));
+		} catch(Calls.Failure e) {
+			log.addError(null, e.getMessage());
+		}
+	}
+
+	/**
+	 * Chooses the identity with which the user chats. A switch from another identity needs the
+	 * confirmation of the user, who was told what it implies: going back to the previous
+	 * identity during a switch cancels it, and needs none.
+	 */
+	private void use(String id, boolean confirmed, boolean back) {
+		try {
+			ChatStatus status = Calls.await(service.getStatus());
+			ChatMember member = Calls.await(service.getMember(id));
+			if(member.equals(status.getViewIdentity())) {
+				log.addInfo(null, Text.get("Info.AlreadyInUse", "member", Html.name(member)));
+				return;
+			}
+			if(back && isSwitch(status, id)) {
+				// A page shown during a switch which ended since: going back would be a new
+				// switch, which needs its own confirmation.
+				log.addError(null, Text.get("Error.SwitchOver", "member", Html.name(member)));
+				return;
+			}
+			if(isSwitch(status, id) && !confirmed) {
+				log.addError(null, Text.get("Error.ConfirmSwitch"));
+				return;
+			}
+			ChatStatus after = Calls.await(service.setActiveIdentity(id));
+			if(after.isSwitching()) {
+				log.addInfo(null, Text.get("Info.Switching", "member", Html.name(member),
+					"time", Html.format("HH:mm", after.getSwitchTime())));
+			} else {
+				log.addInfo(null, Text.get("Info.InUse", "member", Html.name(member)));
+			}
+		} catch(Calls.Failure e) {
+			log.addError(null, e.getMessage());
+		}
+	}
+
+	/**
+	 * @return Whether choosing the identity starts a switch, as far as the status tells: if
+	 *     an identity is in use, unless the choice goes back to the previous one.
+	 */
+	static boolean isSwitch(ChatStatus status, String id) {
+		if(status.getViewIdentity() == null)
+			return false;
+		return !(status.isSwitching() && status.getPreviousIdentity().getID().equals(id));
+	}
+
+	private void enable(String id) {
+		try {
+			Calls.await(service.addFreechatContext(id));
+			ChatMember member = Calls.await(service.getMember(id));
+			log.addInfo(null, Text.get("Info.Enabled", "member", Html.name(member)));
+		} catch(Calls.Failure e) {
+			log.addError(null, e.getMessage());
 		}
 	}
 
