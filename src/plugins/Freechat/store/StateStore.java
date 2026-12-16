@@ -407,6 +407,11 @@ public final class StateStore implements Closeable {
 	 * It stays until the room is left, see {@link #leaveRoom(String)}. It belongs to the
 	 * identity: it stays across a switch, and the topic of another identity is another one.
 	 *
+	 * Its time never goes back: if the clock of the node moved back, the new topic keeps the
+	 * time of the previous one. The readers keep the topic with the latest {@code TopicTime},
+	 * and the one received last among equal times (protocol, section 6), so an earlier time
+	 * would make them ignore the new topic.
+	 *
 	 * @param text See {@link OwnTopic#OwnTopic(String, long)}. Empty if the identity cleared the
 	 *     topic: its editions must still repeat that.
 	 * @param time When the identity set it, in milliseconds since 1970-01-01 UTC, unrounded.
@@ -419,6 +424,9 @@ public final class StateStore implements Closeable {
 		OwnTopic topic = new OwnTopic(text, time);
 		if(!state.rooms.contains(room))
 			throw new IllegalStateException("A topic in " + room + ", which is not joined");
+		OwnTopic previous = state.topics.get(key);
+		if(previous != null && previous.getTime() > time)
+			topic = new OwnTopic(text, previous.getTime());
 		if(topic.equals(state.topics.get(key)))
 			return;
 		State next = state.copy();
@@ -1198,14 +1206,29 @@ public final class StateStore implements Closeable {
 				throw new IOException("Twice the same publication: " + publication.identity
 					+ " in " + publication.room);
 		}
+		// A topic which breaks a rule of the protocol, or of a room no longer joined, is only
+		// dropped: it is cosmetic, and must not make the counters impossible to load. The next
+		// write leaves it out.
+		Set<String> topicKeys = new TreeSet<String>();
 		for(SimpleFieldSet entry : getSubsets(fs, "Topic")) {
 			String identity = getValue(entry, "Identity");
 			String room = getValue(entry, "Room");
-			if(!state.rooms.contains(room))
-				throw new IOException("A topic in " + room + ", which is not joined");
-			OwnTopic topic = new OwnTopic(getValue(entry, "Text", true), getTime(entry, "Time"));
-			if(state.topics.put(key(identity, room), topic) != null)
+			String text = getValue(entry, "Text", true);
+			long time = getLong(entry, "Time");
+			String key = key(identity, room);
+			if(!topicKeys.add(key))
 				throw new IOException("Twice the same topic: " + identity + " in " + room);
+			if(!state.rooms.contains(room)) {
+				Logger.warning(StateStore.class, "Dropping the topic of " + identity + " in "
+					+ room + ", which is not joined.");
+				continue;
+			}
+			try {
+				state.topics.put(key, new OwnTopic(text, time));
+			} catch(IllegalArgumentException e) {
+				Logger.warning(StateStore.class, "Dropping the invalid topic of " + identity
+					+ " in " + room + ": " + e.getMessage());
+			}
 		}
 		return state;
 	}

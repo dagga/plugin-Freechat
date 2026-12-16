@@ -453,49 +453,116 @@ public final class StateStoreTest {
 		assertNull(store.getOwnTopic(ALICE, OTHER_ROOM));
 	}
 
+	/** Writes the state file with a change, and the given backup: a refused main file falls
+	 *  back to it. A null value removes the key. */
+	private void writeStateWith(byte[] valid, byte[] backup, String[]... changes)
+			throws IOException {
+		Files.write(stateFile().toPath(), valid);
+		SimpleFieldSet changed = StateFile.parse(stateFile());
+		for(String[] change : changes) {
+			if(change[1] == null)
+				changed.removeValue(change[0]);
+			else
+				changed.putOverwrite(change[0], change[1]);
+		}
+		new StateFile(directory, StateStore.STATE_FILE_NAME, true).write(changed);
+		Files.write(stateBackup().toPath(), backup);
+	}
+
+	/** A topic which breaks a rule of the protocol, or of a room not joined, is cosmetic: it is
+	 *  dropped, and the counters still load. */
 	@Test
-	public void testInvalidOwnTopicsAreRefusedOnLoad() throws IOException {
+	public void testInvalidOwnTopicsAreDroppedOnLoad() throws IOException {
 		StateStore store = openAsAlice();
 		store.joinRoom(ROOM);
 		store.setOwnTopic(ALICE, ROOM, "valid", T0);
-		StateFile main = new StateFile(directory, StateStore.STATE_FILE_NAME, true);
+		store.setOwnTopic(BOB, ROOM, "other", T0);
+		store.takeMessageNumber(ALICE, ROOM);
 		byte[] valid = Files.readAllBytes(stateFile().toPath());
 		byte[] backup = Files.readAllBytes(stateBackup().toPath());
 		StringBuilder tooLong = new StringBuilder();
 		for(int i = 0; i < 201; i++)
 			tooLong.append('x');
 		for(String[] change : new String[][] {
-				{ "Topic.0.Time", "-1" },
 				{ "Topic.0.Time", String.valueOf(T0 / 1000) },
 				{ "Topic.0.Time", "4102444800000" },
-				{ "Topic.0.Time", "soon" },
-				{ "Topic.0.Time", null },
 				{ "Topic.0.Text", tooLong.toString() },
 				{ "Topic.0.Text", "tab\t" },
+				{ "Topic.0.Room", OTHER_ROOM } }) {
+			writeStateWith(valid, backup, change);
+			StateStore reloaded = open();
+			String what = change[0] + "=" + change[1];
+			assertNull(what, reloaded.getOwnTopic(ALICE, ROOM));
+			assertEquals(what, new OwnTopic("other", T0), reloaded.getOwnTopic(BOB, ROOM));
+			assertEquals(what, 1, reloaded.getNextMessageNumber(ALICE, ROOM));
+			assertEquals(what, 0, countCorruptFiles(StateStore.STATE_FILE_NAME));
+			// The next write leaves it out.
+			reloaded.takeMessageNumber(ALICE, ROOM);
+			assertNull(what, open().getOwnTopic(ALICE, ROOM));
+		}
+	}
+
+	/** A topic entry which cannot be read at all makes the file invalid, as elsewhere. */
+	@Test
+	public void testBrokenOwnTopicsAreRefusedOnLoad() throws IOException {
+		StateStore store = openAsAlice();
+		store.joinRoom(ROOM);
+		store.setOwnTopic(ALICE, ROOM, "valid", T0);
+		byte[] valid = Files.readAllBytes(stateFile().toPath());
+		byte[] backup = Files.readAllBytes(stateBackup().toPath());
+		int corrupt = 0;
+		for(String[] change : new String[][] {
+				{ "Topic.0.Time", "-1" },
+				{ "Topic.0.Time", "soon" },
+				{ "Topic.0.Time", null },
 				{ "Topic.0.Text", null },
-				{ "Topic.0.Room", OTHER_ROOM },
 				{ "Topic.0.Room", "" },
-				{ "Topic.0.Identity", "" },
-				{ "Topic.1.Identity", ALICE } }) {
-			Files.write(stateFile().toPath(), valid);
-			SimpleFieldSet invalid = StateFile.parse(stateFile());
-			if(change[0].startsWith("Topic.1.")) {
-				// The same identity and room twice.
-				invalid.putOverwrite("Topic.1.Identity", ALICE);
-				invalid.putOverwrite("Topic.1.Room", ROOM);
-				invalid.putOverwrite("Topic.1.Text", "twice");
-				invalid.putOverwrite("Topic.1.Time", String.valueOf(T0));
-			} else if(change[1] == null) {
-				invalid.removeValue(change[0]);
-			} else {
-				invalid.putOverwrite(change[0], change[1]);
-			}
-			main.write(invalid);
-			Files.write(stateBackup().toPath(), backup);
+				{ "Topic.0.Identity", "" } }) {
+			writeStateWith(valid, backup, change);
 			// The main file is refused, and the backup gives the valid topic back.
 			assertEquals(change[0] + "=" + change[1], new OwnTopic("valid", T0),
 				open().getOwnTopic(ALICE, ROOM));
+			assertEquals(++corrupt, countCorruptFiles(StateStore.STATE_FILE_NAME));
 		}
+	}
+
+	/** Two topics of the same identity and room: neither is chosen, whatever the order in
+	 *  which they are read. */
+	@Test
+	public void testTwiceTheSameOwnTopicIsRefusedOnLoad() throws IOException {
+		StateStore store = openAsAlice();
+		store.joinRoom(ROOM);
+		store.setOwnTopic(ALICE, ROOM, "backup", T0);
+		byte[] valid = Files.readAllBytes(stateFile().toPath());
+		byte[] backup = Files.readAllBytes(stateBackup().toPath());
+		writeStateWith(valid, backup,
+			new String[] { "Topic.0.Text", "first" },
+			new String[] { "Topic.1.Identity", ALICE },
+			new String[] { "Topic.1.Room", ROOM },
+			new String[] { "Topic.1.Text", "second" },
+			new String[] { "Topic.1.Time", String.valueOf(T0) });
+		assertEquals(new OwnTopic("backup", T0), open().getOwnTopic(ALICE, ROOM));
+		assertEquals(1, countCorruptFiles(StateStore.STATE_FILE_NAME));
+	}
+
+	/** Readers keep the topic with the latest time: a new topic must not get an earlier one. */
+	@Test
+	public void testOwnTopicTimeNeverGoesBack() throws IOException {
+		StateStore store = openAsAlice();
+		store.joinRoom(ROOM);
+		store.setOwnTopic(ALICE, ROOM, "first", T0 + MINUTE);
+		// The clock of the node moved back.
+		store.setOwnTopic(ALICE, ROOM, "second", T0);
+		assertEquals(new OwnTopic("second", T0 + MINUTE), store.getOwnTopic(ALICE, ROOM));
+		assertEquals(new OwnTopic("second", T0 + MINUTE), open().getOwnTopic(ALICE, ROOM));
+		store.setOwnTopic(ALICE, ROOM, "third", T0 + 2 * MINUTE);
+		assertEquals(new OwnTopic("third", T0 + 2 * MINUTE), open().getOwnTopic(ALICE, ROOM));
+		// The time of another identity, or of another room, does not count.
+		store.joinRoom(OTHER_ROOM);
+		store.setOwnTopic(BOB, ROOM, "bob", T0);
+		store.setOwnTopic(ALICE, OTHER_ROOM, "other", T0);
+		assertEquals(T0, store.getOwnTopic(BOB, ROOM).getTime());
+		assertEquals(T0, store.getOwnTopic(ALICE, OTHER_ROOM).getTime());
 	}
 
 	/** If the write fails, nothing changes in memory either: the number is not handed out, and
