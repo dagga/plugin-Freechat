@@ -11,8 +11,8 @@ import plugins.Freechat.transport.Cancellable;
 /**
  * An {@link EngineExecutor} for the tests: nothing runs until the test calls {@link #runReady()}
  * or {@link #advance(long)}, on the test's thread. Its clock starts at a fixed time and moves only
- * with {@link #advance(long)}: jobs take no time. Jobs due at the same time run in the order they
- * were given, as in {@link SingleThreadExecutor}.
+ * with {@link #advance(long)} and {@link #moveClock(long)}: jobs take no time. Jobs due at the
+ * same time run in the order they were given, as in {@link SingleThreadExecutor}.
  */
 public final class ManualExecutor implements EngineExecutor {
 
@@ -38,6 +38,8 @@ public final class ManualExecutor implements EngineExecutor {
 
 	private final List<Job> jobs = new ArrayList<Job>();
 	private long now = START;
+	/** Added to the time which {@link #currentTimeMillis()} gives, see {@link #moveClock(long)}. */
+	private long clockOffset = 0;
 	private long nextOrder = 0;
 	private boolean shutdown = false;
 	private boolean running = false;
@@ -63,7 +65,13 @@ public final class ManualExecutor implements EngineExecutor {
 	}
 
 	@Override public long currentTimeMillis() {
-		return now;
+		return now + clockOffset;
+	}
+
+	/** Moves the clock forward or back, as when the user sets the clock of the computer. The
+	 *  jobs keep their delays: they run when {@link #advance(long)} reaches them. */
+	public void moveClock(long millis) {
+		clockOffset += millis;
 	}
 
 	/** @return Whether this is called from a job, which runs within advance(). */
