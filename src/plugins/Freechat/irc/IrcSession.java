@@ -72,9 +72,12 @@ import plugins.Freechat.protocol.TextRules;
  * client's own time of reception is closer.
  *
  * <h3>Events</h3>
- * The events of a room whose view is coming are kept, then those which the view does not
- * include, by their seq, are applied after it. The other ones of a room the client is not in
- * are ignored: the view, asked for later, includes them.
+ * At registration the client gets the state of the service, {@link ChatStatus}: its identity,
+ * its rooms and the members it ignores. The events which came meanwhile are kept, then those
+ * which the state does not include, by their seq, are applied after it. In the same way, the
+ * events of a room whose view is coming are kept, then applied after the view if it does not
+ * include them. The other events of a room the client is not in are ignored: the view, asked
+ * for later, includes them.
  */
 final class IrcSession {
 
@@ -132,6 +135,9 @@ final class IrcSession {
 
 	/** The most own messages waiting to come back from the service, see {@link #sent}. */
 	private static final int MAX_SENT = 256;
+
+	/** The most own messages whose state is followed, see {@link #ownMessages}. */
+	private static final int MAX_OWN_MESSAGES = 1000;
 
 	private static final DateTimeFormatter SERVER_TIME_FORMAT =
 		DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC);
@@ -200,8 +206,18 @@ final class IrcSession {
 	private final Map<RoomName, List<Deferred>> opening = new TreeMap<RoomName, List<Deferred>>();
 	/** The members the user ignores, or null until the service told. */
 	private Set<ChatMember> ignored;
+	/**
+	 * The events which came before the first state of the service, with their seqs; null once
+	 * it came.
+	 */
+	private List<Deferred> beforeStatus = new ArrayList<Deferred>();
 	/** The messages which this client wrote, oldest first, see {@link Sent}. */
 	private final ArrayDeque<Sent> sent = new ArrayDeque<Sent>();
+	/**
+	 * The IDs of the user's own messages which this client was shown and which may still
+	 * change state, oldest first: the updates of the others are ignored.
+	 */
+	private final Set<Long> ownMessages = new LinkedHashSet<Long>();
 
 	IrcSession(IrcConnection connection, ChatService service, String password,
 			IrcServer.Limits limits) {
@@ -364,9 +380,9 @@ final class IrcSession {
 		} else if(sub.equals("LS")) {
 			if(!registered)
 				capNegotiating = true;
-			send(IrcLine.format(SERVER, "CAP", me(), "LS", join(CAPABILITIES, " ")));
+			send(IrcLine.formatTrailing(SERVER, "CAP", me(), "LS", join(CAPABILITIES, " ")));
 		} else if(sub.equals("LIST")) {
-			send(IrcLine.format(SERVER, "CAP", me(), "LIST", join(capabilities, " ") + " "));
+			send(IrcLine.formatTrailing(SERVER, "CAP", me(), "LIST", join(capabilities, " ")));
 		} else if(sub.equals("REQ")) {
 			if(!registered)
 				capNegotiating = true;
@@ -378,7 +394,7 @@ final class IrcSession {
 					known = false;
 			}
 			if(!known || requested.isEmpty()) {
-				send(IrcLine.format(SERVER, "CAP", me(), "NAK", requested + " "));
+				send(IrcLine.formatTrailing(SERVER, "CAP", me(), "NAK", requested));
 				return;
 			}
 			for(String capability : requested.split(" +")) {
@@ -387,7 +403,7 @@ final class IrcSession {
 				else
 					capabilities.add(capability);
 			}
-			send(IrcLine.format(SERVER, "CAP", me(), "ACK", requested + " "));
+			send(IrcLine.formatTrailing(SERVER, "CAP", me(), "ACK", requested));
 		} else if(sub.equals("END")) {
 			capNegotiating = false;
 			tryRegister();
@@ -475,29 +491,44 @@ final class IrcSession {
 			numeric("372", "- " + line);
 		numeric("376", "End of /MOTD command.");
 
-		// An event may have told them first: it is newer then.
 		whenDone(service.getStatus(), new Result<ChatStatus>() {
 			@Override public void done(ChatStatus result, Throwable failure) {
-				if(result != null && status == null)
-					statusChanged(0, result);
+				if(failure != null)
+					connection.close("Freechat is not available: " + describe(failure));
+				else
+					started(result);
 			}
 		});
-		whenDone(service.getIgnored(), new Result<Set<ChatMember>>() {
-			@Override public void done(Set<ChatMember> result, Throwable failure) {
-				if(result != null && ignored == null)
-					ignored = result;
-			}
-		});
-		whenDone(service.getJoinedRooms(), new Result<List<RoomName>>() {
-			@Override public void done(List<RoomName> rooms, Throwable failure) {
-				if(failure != null) {
-					notice("Cannot list the rooms: " + describe(failure));
-					return;
-				}
-				for(RoomName room : rooms)
-					open(room);
-			}
-		});
+	}
+
+	/**
+	 * Shows the state of Freechat which the service gave at registration and puts the client
+	 * in the user's rooms, then applies the events which the state does not include.
+	 */
+	private void started(ChatStatus first) {
+		List<Deferred> events = beforeStatus;
+		beforeStatus = null;
+		statusChanged(first.getEventSeq(), first);
+		ignored = first.getIgnored();
+		for(RoomName room : first.getJoinedRooms())
+			open(room);
+		for(Deferred deferred : events) {
+			if(deferred.seq > first.getEventSeq())
+				deferred.event.run();
+		}
+	}
+
+	/**
+	 * Applies an event of the service, or keeps it until the first state comes, see
+	 * {@link #started}.
+	 */
+	void event(long seq, Runnable event) {
+		if(beforeStatus == null)
+			event.run();
+		else if(beforeStatus.size() >= limits.maxQueuedJobs)
+			connection.close("Too many events");
+		else
+			beforeStatus.add(new Deferred(seq, event));
 	}
 
 	// The service's futures
@@ -753,6 +784,7 @@ final class IrcSession {
 		int start = Math.max(0, messages.size() - limits.maxReplay);
 		boolean serverTime = capabilities.contains(SERVER_TIME);
 		for(ChatMessage message : messages.subList(start, messages.size())) {
+			follow(message);
 			String text = clean(message.getText());
 			if(serverTime) {
 				String tags = "@time=" + SERVER_TIME_FORMAT.format(
@@ -1119,6 +1151,7 @@ final class IrcSession {
 		Channel channel = channels.get(message.getRoom());
 		if(channel == null)
 			return;
+		follow(message);
 		if(message.isOwn() && !capabilities.contains(ECHO_MESSAGE) && takeSent(message))
 			return;
 		String prefix = message.isOwn() ? ownPrefix() : prefixOf(message.getAuthor());
@@ -1126,9 +1159,26 @@ final class IrcSession {
 			message.isAction()));
 	}
 
-	/** Also after the room was left: the outcome of the last messages is still told. */
+	/**
+	 * Also after the room was left: the outcome of the last messages is still told. An update
+	 * of a message which this client was not shown is ignored.
+	 */
 	void messageUpdated(long seq, ChatMessage message) {
+		if(message.getState() == ChatMessage.State.QUEUED || !ownMessages.remove(message.getID()))
+			return;
 		noticeFailure(message);
+	}
+
+	/** Follows the state of one of the user's messages which is shown, until it is final. */
+	private void follow(ChatMessage message) {
+		if(message.getState() != ChatMessage.State.QUEUED)
+			return;
+		ownMessages.add(message.getID());
+		if(ownMessages.size() > MAX_OWN_MESSAGES) {
+			Iterator<Long> oldest = ownMessages.iterator();
+			oldest.next();
+			oldest.remove();
+		}
 	}
 
 	void topicChanged(final long seq, final RoomName room, final ChatTopic topic) {
@@ -1172,7 +1222,6 @@ final class IrcSession {
 			notice(channel.name, "You are now present in " + channel.name + ".");
 	}
 
-	/** @param seq 0 for the status asked at registration. */
 	void statusChanged(long seq, ChatStatus newStatus) {
 		ChatStatus previous = status;
 		status = newStatus;

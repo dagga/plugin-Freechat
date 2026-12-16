@@ -238,7 +238,7 @@ public final class IrcServerTest {
 		client.expectClosed();
 		// Presence is tied to the node: a QUIT parts nothing.
 		assertEquals(1, countCalls("part(lobby)"));
-		assertTrue(service.getJoinedRooms().join().contains(LOBBY));
+		assertTrue(service.getStatus().join().getJoinedRooms().contains(LOBBY));
 	}
 
 	private int countCalls(String call) {

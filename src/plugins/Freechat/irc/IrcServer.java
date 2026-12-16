@@ -272,59 +272,59 @@ public final class IrcServer {
 	 */
 	private final class Dispatcher implements ChatListener {
 
-		private void post(final EventJob job) {
+		private void post(final long seq, final EventJob job) {
 			for(IrcConnection connection : connections) {
 				if(!connection.isRegistered())
 					continue;
 				final IrcSession session = connection.getSession();
-				connection.post(() -> job.run(session));
+				connection.post(() -> session.event(seq, () -> job.run(session)));
 			}
 		}
 
 		@Override public void memberJoined(long seq, RoomName room, ChatMember member) {
-			post(session -> session.memberJoined(seq, room, member));
+			post(seq, session -> session.memberJoined(seq, room, member));
 		}
 
 		@Override public void memberLeft(long seq, RoomName room, ChatMember member,
 				Departure departure) {
-			post(session -> session.memberLeft(seq, room, member, departure));
+			post(seq, session -> session.memberLeft(seq, room, member, departure));
 		}
 
 		@Override public void memberRenamed(long seq, ChatMember previous, ChatMember member) {
-			post(session -> session.memberRenamed(seq, previous, member));
+			post(seq, session -> session.memberRenamed(seq, previous, member));
 		}
 
 		@Override public void messageAdded(long seq, ChatMessage message) {
-			post(session -> session.messageAdded(seq, message));
+			post(seq, session -> session.messageAdded(seq, message));
 		}
 
 		@Override public void messageUpdated(long seq, ChatMessage message) {
-			post(session -> session.messageUpdated(seq, message));
+			post(seq, session -> session.messageUpdated(seq, message));
 		}
 
 		@Override public void topicChanged(long seq, RoomName room, ChatTopic topic) {
-			post(session -> session.topicChanged(seq, room, topic));
+			post(seq, session -> session.topicChanged(seq, room, topic));
 		}
 
 		@Override public void roomJoined(long seq, RoomName room) {
-			post(session -> session.roomJoined(seq, room));
+			post(seq, session -> session.roomJoined(seq, room));
 		}
 
 		@Override public void roomLeft(long seq, RoomName room) {
-			post(session -> session.roomLeft(seq, room));
+			post(seq, session -> session.roomLeft(seq, room));
 		}
 
 		@Override public void ownPresenceChanged(long seq, RoomName room,
 				RoomView.OwnPresence presence) {
-			post(session -> session.ownPresenceChanged(seq, room, presence));
+			post(seq, session -> session.ownPresenceChanged(seq, room, presence));
 		}
 
 		@Override public void statusChanged(long seq, ChatStatus status) {
-			post(session -> session.statusChanged(seq, status));
+			post(seq, session -> session.statusChanged(seq, status));
 		}
 
 		@Override public void ignoreListChanged(long seq, Set<ChatMember> ignored) {
-			post(session -> session.ignoreListChanged(seq, ignored));
+			post(seq, session -> session.ignoreListChanged(seq, ignored));
 		}
 
 		/** Closes every connection, registered or not, and refuses the next ones. */
