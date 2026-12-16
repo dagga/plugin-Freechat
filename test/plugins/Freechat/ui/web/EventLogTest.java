@@ -30,7 +30,7 @@ public final class EventLogTest {
 		for(int i = 1; i < notices.size(); i++)
 			assertTrue(notices.get(i - 1).getSeq() < notices.get(i).getSeq());
 		assertEquals("bob|BOB1 cleared the topic",
-			LogLines.text(notices.get(notices.size() - 2), web.lobby));
+			RoomPageTest.text(LogLines.text(notices.get(notices.size() - 2), web.lobby)));
 	}
 
 	@Test
