@@ -18,15 +18,16 @@ import plugins.Freechat.chat.DisplayNames;
  * nickname. It is refused if a member has it already.
  *
  * A member gets {@link IrcNicks#nickname(ChatMember)}, its display name made valid, such as
- * {@code nick|LXR1}. The service makes display names unique, but two of them may still give
- * the same IRC nickname: IRC does not tell {@code LXR1} from {@code lxr1}, and the characters
- * which IRC refuses are all replaced with {@code _}. The client may also have chosen that
- * nickname for itself. The member which comes second then gets more characters of its ID, up
- * to {@link IrcNicks#MAX_SUFFIX_PART}: {@code nick|lxr1b}, {@code nick|lxr1bT}... and, if that
- * is not enough, which takes two IDs equal but for the case of their first 16 characters, a
- * counter: {@code nick|lxr1bTbdCKsfTxzV-2}. The first one keeps the short form: the result
- * depends only on the order in which the client met the members, and a member keeps its
- * nickname until it is renamed. Two members never get the same nickname.
+ * {@code nick|LXR1}. The service makes the ID part of the display names unique among all the
+ * members, after folding case and look-alike characters, so two members cannot get the same
+ * IRC nickname that way. What remains is a safety net, chiefly for the client's own nickname,
+ * which may be anything: if a nickname is taken, under the {@code ascii} case mapping, the
+ * member gets more characters of its ID than its display name shows, never fewer, up to
+ * {@link IrcNicks#MAX_SUFFIX_PART}: {@code nick|LXR1b}, {@code nick|LXR1bT}... and, if that is
+ * not enough, a counter in brackets, which no ID contains: {@code nick|LXR1bTbdCKsfTxzV[2]}.
+ * The first one keeps the plain form: the result depends on the order in which the client
+ * met the members, and a member keeps its nickname until it is renamed. Two members never get
+ * the same nickname.
  *
  * A member is kept for as long as the client is connected: the members are limited by those
  * the Web of Trust accepts in the joined rooms. Not thread-safe.
@@ -127,17 +128,21 @@ public final class NickRegistry {
 			return base;
 		int separator = base.lastIndexOf(IrcNicks.SEPARATOR);
 		String nickname = separator >= 0 ? base.substring(0, separator) : base;
+		// More of the ID than the display name shows, never less: a shorter start of an ID is
+		// easier to imitate with an identity made for it.
+		int shown = separator >= 0 ? base.length() - separator - 1 : 0;
 		String id = member.getID();
 		String longest = base;
 		int end = Math.min(IrcNicks.MAX_SUFFIX_PART, id.length());
-		for(int length = DisplayNames.MIN_ID_CHARS; length <= end; length++) {
+		for(int length = Math.max(shown + 1, DisplayNames.MIN_ID_CHARS); length <= end;
+				length++) {
 			longest = nickname + IrcNicks.SEPARATOR
 				+ IrcNicks.suffixPart(id.substring(0, length));
 			if(isFree(longest))
 				return longest;
 		}
 		for(int counter = 2; ; counter++) {
-			String suffix = "-" + counter;
+			String suffix = "[" + counter + "]";
 			int keep = Math.min(longest.length(), IrcNicks.MAX_LENGTH - suffix.length());
 			String nick = longest.substring(0, keep) + suffix;
 			if(isFree(nick))

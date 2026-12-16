@@ -86,6 +86,38 @@ public final class IrcLineTest {
 			assertNoBreak(formatted);
 	}
 
+	@Test public void removesEveryControlCharacter() {
+		// A CTCP inside a text, a colour, bold and DEL: none of them may reach a client.
+		String hostile = "\u0001DCC SEND x\u0001 \u000304red\u0002 \u007f\t!";
+		assertEquals(":p NOTICE #a :DCC SEND x 04red !",
+			IrcLine.format("p", "NOTICE", "#a", hostile));
+		assertEquals("CMD a_b c", IrcLine.format(null, "CMD", "a\u0001_b", "c\u0007"));
+		assertEquals(Arrays.asList(":p PRIVMSG #a :DCC SEND x 04red !"),
+			IrcLine.formatText("p", "PRIVMSG", "#a", hostile, false));
+		// An action keeps its own delimiters, and only them.
+		assertEquals(Arrays.asList(":p PRIVMSG #a :\u0001ACTION DCC SEND x 04red !\u0001"),
+			IrcLine.formatText("p", "PRIVMSG", "#a", hostile, true));
+	}
+
+	@Test public void boundsThePrefix() {
+		String prefix = repeat('p', 1000);
+		String line = IrcLine.format(prefix, "PRIVMSG", "#lobby", "text");
+		assertEquals(":" + repeat('p', IrcLine.MAX_PREFIX_BYTES) + " PRIVMSG #lobby text", line);
+		List<String> lines = IrcLine.formatText(prefix, "PRIVMSG", "#lobby", repeat('t', 400),
+			true);
+		for(String l : lines) {
+			assertTrue(l.contains(" PRIVMSG #lobby :\u0001ACTION "));
+			assertTrue(l.endsWith("\u0001"));
+			assertTrue(TextRules.utf8Length(l) <= IrcLine.MAX_BYTES);
+		}
+	}
+
+	@Test public void escapesTagValues() {
+		assertEquals("2026-01-01T00:00:00.000Z",
+			IrcLine.escapeTagValue("2026-01-01T00:00:00.000Z"));
+		assertEquals("a\\:b\\sc\\\\d\\re\\nf", IrcLine.escapeTagValue("a;b c\\d\re\nf\0"));
+	}
+
 	@Test public void makesMiddleParametersSafe() {
 		assertEquals("CMD a_b * _x last", IrcLine.format(null, "CMD", "a b", "", ":x", "last"));
 		assertEquals("CMD * :", IrcLine.format(null, "CMD", null, null));

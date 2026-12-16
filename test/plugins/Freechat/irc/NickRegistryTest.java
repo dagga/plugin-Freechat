@@ -19,11 +19,49 @@ public final class NickRegistryTest {
 	private static final String REST = "bTbdCKsfTxzV5uXH9gNEXQbJTkT9gBhJRF1jq3oA";
 	private final NickRegistry registry = new NickRegistry("alice");
 
-	/** A member named as the service does when no other member has a similar name. */
+	/**
+	 * A member with a synthetic display name: always 4 characters of its ID, as the service
+	 * gives when no other member has a similar ID. The service would lengthen the names of the
+	 * colliding members which most tests here make: they exercise the registry's safety net.
+	 * See {@link #named} for members named by the real {@link DisplayNames}.
+	 */
 	private static ChatMember member(String idStart, String nickname) {
 		String id = idStart + REST;
 		return new ChatMember(id, nickname,
 			DisplayNames.safeNickname(nickname) + "|" + id.substring(0, 4));
+	}
+
+	/** Members named together by the service's {@link DisplayNames}, as it names them. */
+	private static ChatMember[] named(String[] ids, String[] nicknames) {
+		DisplayNames names = new DisplayNames();
+		for(int i = 0; i < ids.length; i++)
+			names.put(ids[i], nicknames[i]);
+		ChatMember[] members = new ChatMember[ids.length];
+		for(int i = 0; i < ids.length; i++)
+			members[i] = new ChatMember(ids[i], nicknames[i], names.get(ids[i]));
+		return members;
+	}
+
+	@Test public void realDisplayNamesNeverCollide() {
+		// The service lengthens IDs which differ only by case or by look-alike characters.
+		// Here they are alike for 5 characters once folded, then differ.
+		String rest = REST.substring(2);
+		ChatMember[] members = named(new String[] {"LXR1bT" + rest, "lxr1bX" + rest,
+			"LXRlbY" + rest}, new String[] {"bob", "bob", "Bob"});
+		assertEquals("bob|LXR1bT", members[0].getDisplayName());
+		assertEquals("bob|lxr1bX", members[1].getDisplayName());
+		for(ChatMember member : members)
+			assertEquals(IrcNicks.nickname(member), registry.nickOf(member));
+	}
+
+	@Test public void neverShowsLessOfTheIdThanTheDisplayName() {
+		ChatMember[] members = named(new String[] {"LXR1a" + REST, "LXR1b" + REST},
+			new String[] {"bob", "bob"});
+		assertEquals("bob|LXR1a", members[0].getDisplayName());
+		NickRegistry own = new NickRegistry("bob|LXR1a");
+		// Taken by the client: one more character, not the shorter "bob|LXR1".
+		assertEquals("bob|LXR1ab", own.nickOf(members[0]));
+		assertEquals("bob|LXR1b", own.nickOf(members[1]));
 	}
 
 	@Test public void givesEachMemberItsDisplayName() {
@@ -55,12 +93,14 @@ public final class NickRegistryTest {
 		assertEquals("caf_|LXR1", registry.nickOf(member("LXR1y", "caf\u0416")));
 	}
 
-	@Test public void isDeterministic() {
+	@Test public void theFirstMemberMetKeepsThePlainNickname() {
+		ChatMember upper = member("LXR1", "x");
+		ChatMember lower = member("lxr1", "x");
+		assertEquals("x|LXR1", registry.nickOf(upper));
+		assertEquals("x|lxr1b", registry.nickOf(lower));
 		NickRegistry other = new NickRegistry("alice");
-		String[] ids = {"LXR1", "lxr1", "LXr1", "abcd", "ABCD"};
-		for(String id : ids) {
-			assertEquals(registry.nickOf(member(id, "x")), other.nickOf(member(id, "x")));
-		}
+		assertEquals("x|lxr1", other.nickOf(lower));
+		assertEquals("x|LXR1b", other.nickOf(upper));
 	}
 
 	@Test public void addsACounterOnceTheLongestIdPartCollides() {
@@ -73,7 +113,7 @@ public final class NickRegistryTest {
 			assertEquals(prefix + start.substring(0, 4 + i), nick);
 		}
 		String last = registry.nickOf(member(start + "z", longName));
-		assertEquals(prefix + start + "-2", last);
+		assertEquals(prefix + start + "[2]", last);
 		assertTrue(IrcNicks.isValid(last));
 		assertTrue(last.length() <= IrcNicks.MAX_LENGTH);
 	}
@@ -99,8 +139,12 @@ public final class NickRegistryTest {
 		assertTrue(registry.setOwnNick("Alice2"));
 		assertEquals("Alice2", registry.getOwnNick());
 		assertTrue(registry.isOwnNick("alice2"));
-		// The old own nickname is free again.
-		assertEquals("alice|LXR2", registry.nickOf(member("LXR2", "alice")));
+	}
+
+	@Test public void freesTheOldOwnNickname() {
+		NickRegistry own = new NickRegistry("bob|LXR1");
+		assertTrue(own.setOwnNick("carol"));
+		assertEquals("bob|LXR1", own.nickOf(member("LXR1", "bob")));
 	}
 
 	@Test(expected = IllegalArgumentException.class)
