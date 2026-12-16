@@ -5,10 +5,18 @@ package plugins.Freechat.chat;
 
 /**
  * A member as the user interfaces show it: its WoT identity ID, its nickname, and the name to
- * show, in the spirit of IRC: {@code nick|LXR1}. Nicknames are not unique, so the name to show
- * adds the start of the ID; the service lengthens that start where two members would otherwise
- * show the same name, see {@link DisplayNames}, and tells the interfaces with
- * {@link ChatListener#memberRenamed}.
+ * show, in the spirit of IRC: {@code nick|LXR1}. Nicknames are not unique, and anyone may take
+ * any nickname, so the name to show adds the start of the ID, which is unique among all the
+ * members the service knows, whatever their nicknames: the service lengthens it where two IDs
+ * start alike, as they are seen, see {@link DisplayNames}, and tells the interfaces with
+ * {@link ChatListener#memberRenamed}. A member is told apart by the ID part; the nickname only
+ * decorates.
+ *
+ * The service makes invisible and control characters of nicknames visible, but leaves
+ * right-to-left letters and characters which look like others (confusables) to the interfaces:
+ * the web pages isolate each name, with {@code <bdi>} or {@code dir=auto}, so that it cannot
+ * reorder the text around it; the IRC server maps names to ASCII nicks injectively, so that two
+ * names never give the same nick.
  *
  * Two ChatMembers are equal if they have the same ID: interfaces key their maps by ID, and a
  * renamed member stays the same member. Immutable.
@@ -22,7 +30,8 @@ public final class ChatMember {
 	/**
 	 * @param id The WoT identity ID, not null.
 	 * @param nickname The WoT nickname, or null while it is not known.
-	 * @param displayName The name to show, unique among the members the service knows.
+	 * @param displayName The name to show, whose ID part is unique among the members the service
+	 *     knows.
 	 */
 	public ChatMember(String id, String nickname, String displayName) {
 		if(id == null || id.length() < DisplayNames.MIN_ID_CHARS || displayName == null)
@@ -43,9 +52,10 @@ public final class ChatMember {
 
 	/**
 	 * @return The name to show, e.g. {@code alice|LXR1}, or {@code ?|LXR1} while the nickname is
-	 *     unknown. It contains no control character, no space and no {@code |} but the one
-	 *     before the ID; each interface still escapes or maps what it cannot show, e.g. into an
-	 *     IRC nick.
+	 *     unknown. It contains none of the characters which {@link DisplayNames#safeNickname}
+	 *     replaces: no control, format or known invisible character, no space and no
+	 *     {@code |} but the one before the ID part, which never gets shorter during a session;
+	 *     each interface still escapes or maps what it cannot show, e.g. into an IRC nick.
 	 */
 	public String getDisplayName() {
 		return displayName;

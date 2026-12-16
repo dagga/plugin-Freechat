@@ -333,7 +333,8 @@ final class Actions {
 
 	private void unignore(RoomName room, String target) {
 		try {
-			ChatMember member = match(room, target, Calls.await(service.getIgnored()));
+			ChatMember member = match(room, target,
+				Calls.await(service.getStatus()).getIgnored());
 			if(member == null)
 				return;
 			Calls.await(service.unignore(member.getID()));
