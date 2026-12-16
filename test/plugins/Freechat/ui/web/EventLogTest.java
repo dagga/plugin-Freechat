@@ -1,0 +1,116 @@
+/* This code is part of Freenet. It is distributed under the GNU General
+ * Public License, version 2 (or at your option any later version). See
+ * http://www.gnu.org/ for further details of the GPL. */
+package plugins.Freechat.ui.web;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
+import java.util.List;
+
+import org.junit.Test;
+
+import plugins.Freechat.chat.ChatListener;
+import plugins.Freechat.chat.ChatMember;
+import plugins.Freechat.chat.ChatTopic;
+import plugins.Freechat.chat.RoomView;
+
+public final class EventLogTest {
+
+	private final WebFixture web = new WebFixture().inLobby();
+
+	@Test
+	public void testNoticesOfTheEventsWithTheirSeqs() {
+		web.service.simulateMemberJoined(web.lobby, WebFixture.BOB, "bob");
+		web.service.simulateTopic(web.lobby, WebFixture.BOB, "");
+		web.service.simulateMemberLeft(web.lobby, WebFixture.BOB, ChatListener.Departure.LEFT);
+		List<Notice> notices = web.log.getNotices(web.lobby);
+		assertEquals(Notice.Type.PRESENCE, notices.get(notices.size() - 4).getType());
+		assertEquals(Notice.Type.JOINED, notices.get(notices.size() - 3).getType());
+		assertEquals(Notice.Type.TOPIC, notices.get(notices.size() - 2).getType());
+		assertEquals(Notice.Type.LEFT, notices.get(notices.size() - 1).getType());
+		for(int i = 1; i < notices.size(); i++)
+			assertTrue(notices.get(i - 1).getSeq() < notices.get(i).getSeq());
+		assertEquals("bob|BOB1 cleared the topic",
+			RoomPageTest.text(LogLines.text(notices.get(notices.size() - 2), web.lobby)));
+	}
+
+	@Test
+	public void testBoundedPerRoom() {
+		for(int i = 0; i < EventLog.MAX_NOTICES + 10; i++)
+			web.log.addInfo(web.lobby, "line " + i);
+		List<Notice> notices = web.log.getNotices(web.lobby);
+		assertEquals(EventLog.MAX_NOTICES, notices.size());
+		assertEquals("line " + (EventLog.MAX_NOTICES + 9),
+			notices.get(notices.size() - 1).getText());
+		assertTrue(notices.get(0).isLocal());
+	}
+
+	@Test
+	public void testRoomLeftForgetsItsLogAndRejoinStartsAgain() {
+		web.log.addError(web.lobby, "an error");
+		web.service.part(web.lobby);
+		assertTrue(web.log.getNotices(web.lobby).isEmpty());
+		// The leaving edition is out: no log shows it.
+		web.service.simulateOwnPresence(web.lobby, RoomView.OwnPresence.ABSENT);
+		assertTrue(web.log.getNotices(web.lobby).isEmpty());
+		web.service.join(web.lobby);
+		List<Notice> notices = web.log.getNotices(web.lobby);
+		assertEquals(1, notices.size());
+		assertEquals(RoomView.OwnPresence.WAITING, notices.get(0).getPresence());
+	}
+
+	@Test
+	public void testRejoinWhileLeaving() {
+		web.service.part(web.lobby);
+		web.service.join(web.lobby);
+		assertTrue(web.log.getNotices(web.lobby).isEmpty());
+		web.service.simulateOwnPresence(web.lobby, RoomView.OwnPresence.ABSENT);
+		List<Notice> notices = web.log.getNotices(web.lobby);
+		assertEquals(2, notices.size());
+		assertEquals(RoomView.OwnPresence.ABSENT, notices.get(0).getPresence());
+		assertEquals(RoomView.OwnPresence.WAITING, notices.get(1).getPresence());
+	}
+
+	@Test
+	public void testStatusWindow() {
+		web.log.addInfo(null, "hello");
+		assertEquals("hello", web.log.getNotices(null).get(0).getText());
+		assertTrue(web.log.getNotices(web.lobby).size() > 0);
+	}
+
+	@Test
+	public void testTopicBroughtBackByAnIgnoreIsNotAChange() {
+		web.service.simulateMemberJoined(web.lobby, WebFixture.BOB, "bob");
+		web.service.simulateMemberJoined(web.lobby, WebFixture.EVE, "eve");
+		web.service.simulateTopic(web.lobby, WebFixture.BOB, "Release 0.2");
+		web.service.simulateTopic(web.lobby, WebFixture.EVE, "Spam");
+		web.service.ignore(WebFixture.EVE);
+		List<Notice> notices = web.log.getNotices(web.lobby);
+		Notice last = notices.get(notices.size() - 1);
+		assertEquals(Notice.Type.TOPIC_NOW, last.getType());
+		assertEquals("The topic is now: Release 0.2 (set by bob|BOB1)",
+			RoomPageTest.text(LogLines.text(last, web.lobby)));
+
+		String text = RoomPageTest.text(web.lobbyPage());
+		assertTrue(text, text.contains("bob|BOB1 changed the topic to: Release 0.2"));
+		assertTrue(text, text.contains("The topic is now: Release 0.2 (set by bob|BOB1)"));
+		// The notices of an ignored member are hidden, as its messages.
+		assertFalse(text, text.contains("eve|EVE1 joined"));
+		assertFalse(text, text.contains("Spam"));
+	}
+
+	@Test
+	public void testOlderTopicIsNotAChange() {
+		ChatMember bob = new ChatMember(WebFixture.BOB, "bob", "bob|BOB1");
+		web.log.topicChanged(100, web.lobby, new ChatTopic(web.lobby, "new", bob, 2000));
+		web.log.topicChanged(101, web.lobby, new ChatTopic(web.lobby, "old", bob, 1000));
+		web.log.topicChanged(102, web.lobby, null);
+		List<Notice> notices = web.log.getNotices(web.lobby);
+		assertEquals(Notice.Type.TOPIC, notices.get(notices.size() - 3).getType());
+		assertEquals(Notice.Type.TOPIC_NOW, notices.get(notices.size() - 2).getType());
+		assertEquals("There is no topic now.", LogLines.text(notices.get(notices.size() - 1),
+			web.lobby));
+	}
+}

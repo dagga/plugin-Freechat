@@ -1,0 +1,143 @@
+/* This code is part of Freenet. It is distributed under the GNU General
+ * Public License, version 2 (or at your option any later version). See
+ * http://www.gnu.org/ for further details of the GPL. */
+
+/* The style of Freechat's pages, on top of the node's theme: the layout of an IRC client. The
+ * colours are mostly left to the theme. */
+
+#freechat-room {
+	display: flex;
+	height: 70vh;
+	min-height: 20em;
+	border: 1px solid rgba(128, 128, 128, 0.4);
+}
+
+#freechat-rooms, #freechat-members {
+	flex: 0 0 13em;
+	overflow: auto;
+	padding: 0.3em 0.5em;
+}
+
+#freechat-rooms {
+	border-right: 1px solid rgba(128, 128, 128, 0.4);
+}
+
+#freechat-members {
+	border-left: 1px solid rgba(128, 128, 128, 0.4);
+}
+
+#freechat-rooms ul, #freechat-members ul {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+}
+
+#freechat-rooms li, #freechat-members li {
+	overflow-wrap: anywhere;
+	word-wrap: break-word;
+}
+
+.freechat-current {
+	font-weight: bold;
+}
+
+#freechat-main {
+	flex: 1 1 auto;
+	display: flex;
+	flex-direction: column;
+	min-width: 0;
+}
+
+#freechat-topic, #freechat-presence {
+	padding: 0.3em 0.5em;
+	border-bottom: 1px solid rgba(128, 128, 128, 0.4);
+	overflow-wrap: anywhere;
+	word-wrap: break-word;
+}
+
+#freechat-presence {
+	border-bottom: none;
+	border-top: 1px solid rgba(128, 128, 128, 0.4);
+	font-size: smaller;
+}
+
+/* A reversed column which holds one block starts scrolled to its end, the latest lines, even
+ * without a script. */
+#freechat-log {
+	flex: 1 1 auto;
+	overflow-y: auto;
+	display: flex;
+	flex-direction: column-reverse;
+	padding: 0.3em 0.5em;
+	font-family: monospace;
+}
+
+.freechat-line {
+	overflow-wrap: anywhere;
+	word-wrap: break-word;
+}
+
+/* The spaces of a text as written, but not those which the page puts between its tags. */
+.freechat-text, .freechat-topic-text {
+	white-space: pre-wrap;
+}
+
+/* Nicknames and texts come from other members: a direction override must not reach beyond
+ * them. */
+.freechat-nick, .freechat-text, .freechat-topic-text {
+	unicode-bidi: isolate;
+}
+
+.freechat-time, .freechat-notice {
+	opacity: 0.7;
+}
+
+.freechat-own .freechat-nick {
+	font-weight: bold;
+}
+
+.freechat-queued {
+	opacity: 0.5;
+}
+
+.freechat-failed .freechat-state {
+	color: #c00;
+}
+
+.freechat-uncertain .freechat-state {
+	color: #b60;
+}
+
+.freechat-state {
+	font-size: smaller;
+}
+
+.freechat-error {
+	color: #c00;
+}
+
+#freechat-input {
+	display: flex;
+	border-top: 1px solid rgba(128, 128, 128, 0.4);
+	margin: 0;
+	padding: 0.3em;
+}
+
+#freechat-input input[type=text] {
+	flex: 1 1 auto;
+	min-width: 0;
+}
+
+@media (max-width: 40em) {
+	#freechat-room {
+		flex-direction: column;
+		height: auto;
+	}
+	#freechat-log {
+		height: 60vh;
+	}
+	#freechat-rooms, #freechat-members {
+		flex: 0 0 auto;
+		border: none;
+	}
+}

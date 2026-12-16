@@ -1,0 +1,77 @@
+/* This code is part of Freenet. It is distributed under the GNU General
+ * Public License, version 2 (or at your option any later version). See
+ * http://www.gnu.org/ for further details of the GPL. */
+package plugins.Freechat.ui.web;
+
+import java.util.HashMap;
+import java.util.Map;
+
+import plugins.Freechat.chat.FakeChatService;
+import plugins.Freechat.chat.RoomView;
+import plugins.Freechat.protocol.RoomName;
+
+/**
+ * The pages of the web interface on a {@link FakeChatService}, without a node: what the tests
+ * get and post, as the browser would.
+ */
+class WebFixture {
+
+	static final String PASSWORD = "secretFormPassword";
+	static final String OWN = MemberMatcherTest.id("OWN1");
+	static final String OTHER_OWN = MemberMatcherTest.id("OTH1");
+	static final String BOB = MemberMatcherTest.id("BOB1");
+	static final String EVE = MemberMatcherTest.id("EVE1");
+
+	final FakeChatService service = new FakeChatService();
+	final RoomName lobby = RoomName.parse("lobby");
+	long now = 1767225600000L + 60000; // 2026-01-01 00:01 UTC
+	final EventLog log = new EventLog(new EventLog.Clock() {
+		@Override public long now() {
+			return now;
+		}
+	});
+	final Actions actions = new Actions(service, log, PASSWORD);
+	final RoomPage roomPage = new RoomPage(service, log, actions, PASSWORD);
+	final RoomListPage roomListPage = new RoomListPage(service, log, actions, PASSWORD);
+
+	WebFixture() {
+		service.addListener(log);
+		service.addOwnIdentity(OWN, "me", true);
+		service.addOwnIdentity(OTHER_OWN, "other", true);
+	}
+
+	/** The user chose an identity and joined the lobby, where it is present. */
+	WebFixture inLobby() {
+		service.simulatePublishingIdentity(OWN);
+		service.join(lobby);
+		service.simulateOwnPresence(lobby, RoomView.OwnPresence.PRESENT);
+		return this;
+	}
+
+	static Form form(String... pairs) {
+		final Map<String, String> fields = new HashMap<String, String>();
+		for(int i = 0; i < pairs.length; i += 2)
+			fields.put(pairs[i], pairs[i + 1]);
+		return new Form() {
+			@Override public String get(String name) {
+				String value = fields.get(name);
+				return value != null ? value : "";
+			}
+		};
+	}
+
+	/** Posts the input line of the lobby with the right form password. */
+	Reply say(String line) {
+		return actions.post(form(WebInterface.FORM_PASSWORD, PASSWORD, Actions.ACTION, Actions.SAY,
+			WebInterface.ROOM, "lobby", Actions.LINE, line));
+	}
+
+	/** @return The HTML of the page of the lobby. */
+	String lobbyPage() {
+		return roomPage.get(form(WebInterface.ROOM, "lobby")).getContent().generate();
+	}
+
+	String roomListPage() {
+		return roomListPage.get(form()).getContent().generate();
+	}
+}
