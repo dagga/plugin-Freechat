@@ -169,6 +169,12 @@ public final class StateStore implements Closeable {
 	 *  {@link #pruneKnownMembers(long)}. */
 	public static final long KNOWN_MEMBER_RETENTION = TimeUnit.DAYS.toMillis(30);
 
+	/** A USK lookup which found no edition of a member in a room is forgotten after this time
+	 *  by {@link #pruneKnownMembers(long)}. Shorter than {@link #KNOWN_MEMBER_RETENTION}: the
+	 *  engine renews the entries which it still needs with a new lookup, so that the members
+	 *  file does not keep the identities which never published, in every room, for a month. */
+	public static final long NO_EDITION_RETENTION = TimeUnit.DAYS.toMillis(7);
+
 	/** How often the engine should call {@link #flushMembers()}: a crash loses at most this
 	 *  much of the known members, which only costs some USK lookups. */
 	public static final long MEMBERS_FLUSH_INTERVAL = TimeUnit.MINUTES.toMillis(5);
@@ -741,12 +747,17 @@ public final class StateStore implements Closeable {
 	 * {@link #getNoEditionFoundTime(String, String)}. It is written by the next
 	 * {@link #flushMembers()}.
 	 *
+	 * The member may have published since. The store keeps the entry for up to
+	 * {@link #NO_EDITION_RETENTION}, which is no freshness guarantee: the engine compares the
+	 * time with a bound of its own, and does the whole lookup again if the entry is older, as
+	 * it would without it.
+	 *
 	 * The time only grows. It is ignored if the member is known in the room (an edition of it
 	 * was received there), and forgotten when an edition is, see
 	 * {@link #recordMemberEdition(String, String, long, long)}.
 	 *
 	 * @param time When the lookup ended, in milliseconds since 1970-01-01 UTC, by the clock of
-	 *     the node. {@link #pruneKnownMembers(long)} forgets it {@link #KNOWN_MEMBER_RETENTION}
+	 *     the node. {@link #pruneKnownMembers(long)} forgets it {@link #NO_EDITION_RETENTION}
 	 *     later, unless a later lookup finds nothing again.
 	 */
 	public void recordNoEditionFound(String room, String identity, long time) {
@@ -784,10 +795,10 @@ public final class StateStore implements Closeable {
 	/**
 	 * Forgets the members from whom no edition was received in a room for more than
 	 * {@link #KNOWN_MEMBER_RETENTION}: they are no longer "known in the room" (protocol,
-	 * section 6.1). Their highest message number shown goes with them. It forgets as well the
+	 * section 6.1). Their highest message number read goes with them. It forgets as well the
 	 * lookups which found no edition, see {@link #recordNoEditionFound(String, String, long)},
-	 * whose time is older than {@link #KNOWN_MEMBER_RETENTION}: the time of the last lookup
-	 * which found nothing is the one which counts. It is written by the next
+	 * whose time is older than {@link #NO_EDITION_RETENTION}: the time of the last lookup which
+	 * found nothing is the one which counts. It is written by the next
 	 * {@link #flushMembers()}.
 	 *
 	 * @param now In milliseconds since 1970-01-01 UTC.
@@ -797,13 +808,14 @@ public final class StateStore implements Closeable {
 		checkTime("now", now);
 		long limit = now - KNOWN_MEMBER_RETENTION;
 		int removed = 0;
+		long lookupLimit = now - NO_EDITION_RETENTION;
 		synchronized(membersLock) {
 			Iterator<TreeMap<String, Long>> lookupRooms = noEditionFound.values().iterator();
 			while(lookupRooms.hasNext()) {
 				TreeMap<String, Long> lookups = lookupRooms.next();
 				Iterator<Long> times = lookups.values().iterator();
 				while(times.hasNext()) {
-					if(times.next() < limit) {
+					if(times.next() < lookupLimit) {
 						times.remove();
 						removed++;
 					}
@@ -1299,9 +1311,11 @@ public final class StateStore implements Closeable {
 			TreeMap<String, Long> lookups = new TreeMap<String, Long>();
 			for(SimpleFieldSet lookup : getSubsets(room, "NoEditionFound")) {
 				String identity = getValue(lookup, "Identity");
-				if(roomMembers.containsKey(identity)
-						|| lookups.put(identity, getTime(lookup, "Time")) != null)
-					throw new IOException("Twice the same member: " + identity);
+				if(roomMembers.containsKey(identity))
+					throw new IOException("A lookup found no edition of a known member: "
+						+ identity);
+				if(lookups.put(identity, getTime(lookup, "Time")) != null)
+					throw new IOException("Twice the same lookup: " + identity);
 			}
 			if(!roomMembers.isEmpty())
 				decoded.members.put(name, roomMembers);

@@ -1185,18 +1185,19 @@ public final class StateStoreTest {
 		assertTrue(reloaded.getKnownMembers(OTHER_ROOM).isEmpty());
 	}
 
-	/** The time of the last lookup which found nothing counts, with the same retention as the
-	 *  known members. */
+	/** The time of the last lookup which found nothing counts, with a retention shorter than
+	 *  the one of the known members. */
 	@Test
-	public void testPruningForgetsTheLookupsWhichFoundNothingAfter30Days() throws IOException {
+	public void testPruningForgetsTheLookupsWhichFoundNothingAfter7Days() throws IOException {
+		assertEquals(7 * DAY, StateStore.NO_EDITION_RETENTION);
 		StateStore store = open();
 		long now = T0 + 40 * DAY;
-		store.recordNoEditionFound(ROOM, BOB, now - 31 * DAY);
-		store.recordNoEditionFound(ROOM, CAROL, now - 30 * DAY);
-		store.recordNoEditionFound("old-room", BOB, now - 35 * DAY);
+		store.recordNoEditionFound(ROOM, BOB, now - 8 * DAY);
+		store.recordNoEditionFound(ROOM, CAROL, now - 7 * DAY);
+		store.recordNoEditionFound("old-room", BOB, now - 7 * DAY - 1);
 		store.recordMemberEdition(ROOM, ALICE, 1, now - 32 * DAY);
 		// A later lookup which finds nothing again renews it.
-		store.recordNoEditionFound(OTHER_ROOM, BOB, now - 35 * DAY);
+		store.recordNoEditionFound(OTHER_ROOM, BOB, now - 10 * DAY);
 		store.recordNoEditionFound(OTHER_ROOM, BOB, now - DAY);
 		store.close();
 
@@ -1205,7 +1206,7 @@ public final class StateStoreTest {
 		assertTrue(store.flushMembers());
 		StateStore reloaded = open();
 		assertEquals(StateStore.NO_TIME, reloaded.getNoEditionFoundTime(ROOM, BOB));
-		assertEquals(now - 30 * DAY, reloaded.getNoEditionFoundTime(ROOM, CAROL));
+		assertEquals(now - 7 * DAY, reloaded.getNoEditionFoundTime(ROOM, CAROL));
 		assertEquals(now - DAY, reloaded.getNoEditionFoundTime(OTHER_ROOM, BOB));
 		assertEquals(StateStore.NO_TIME, reloaded.getNoEditionFoundTime("old-room", BOB));
 		assertNull(reloaded.getKnownMember(ROOM, ALICE));
@@ -1292,8 +1293,35 @@ public final class StateStoreTest {
 		assertEquals(T0, reloaded.getNoEditionFoundTime(ROOM, CAROL));
 	}
 
-	/** The optional keys are absent when unset, and an older version which ignores them still
-	 *  finds the keys it knows. */
+	/** An earlier version of Freechat which read a room with only NoEditionFound entries keeps
+	 *  it as a room without members, and writes its name alone. */
+	@Test
+	public void testMembersFileWithARoomWithoutEntriesLoads() throws IOException {
+		assertTrue(directory.mkdirs());
+		SimpleFieldSet members = new SimpleFieldSet(true);
+		members.put("Version", 1);
+		members.putSingle("Room.0.Name", OTHER_ROOM);
+		members.putSingle("Room.1.Name", ROOM);
+		members.putSingle("Room.1.Member.0.Identity", BOB);
+		members.put("Room.1.Member.0.Edition", 7);
+		members.put("Room.1.Member.0.Received", T0);
+		new StateFile(directory, StateStore.MEMBERS_FILE_NAME, false).write(members);
+		StateStore store = open();
+		assertEquals(0, countCorruptFiles(StateStore.MEMBERS_FILE_NAME));
+		assertTrue(store.getKnownMembers(OTHER_ROOM).isEmpty());
+		assertEquals(new KnownMember(7, T0), store.getKnownMember(ROOM, BOB));
+		// The empty room is not written again.
+		store.recordMemberEdition(ROOM, BOB, 8, T0);
+		store.close();
+		String content = new String(Files.readAllBytes(membersFile().toPath()),
+			StandardCharsets.UTF_8);
+		assertFalse(content, content.contains(OTHER_ROOM));
+		assertEquals(new KnownMember(8, T0), open().getKnownMember(ROOM, BOB));
+	}
+
+	/** The layout of the members file: the optional keys are absent when unset, and every
+	 *  member keeps the keys Identity, Edition and Received, which an earlier version of
+	 *  Freechat requires. */
 	@Test
 	public void testMembersFileFormatIsReadable() throws IOException {
 		StateStore store = open();
