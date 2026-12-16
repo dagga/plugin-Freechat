@@ -4,6 +4,7 @@
 package plugins.Freechat.engine;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -64,5 +65,33 @@ public final class ManualExecutorTest {
 		executor.advance(100);
 		assertEquals("[kept@10]", log.toString());
 		assertEquals(0, executor.pendingCount());
+	}
+
+	@Test public void knowsWhetherAJobRuns() {
+		final List<Boolean> seen = new ArrayList<Boolean>();
+		executor.execute(new Runnable() {
+			@Override public void run() {
+				seen.add(executor.isEngineThread());
+			}
+		});
+		assertFalse(executor.isEngineThread());
+		executor.runReady();
+		assertEquals("[true]", seen.toString());
+	}
+
+	@Test(expected = IllegalStateException.class) public void refusesToAdvanceFromAJob() {
+		executor.execute(new Runnable() {
+			@Override public void run() {
+				executor.runReady();
+			}
+		});
+		executor.runReady();
+	}
+
+	@Test public void aHugeDelayNeverFallsDue() {
+		executor.schedule(record("never"), Long.MAX_VALUE);
+		executor.advance(365L * 24 * 3600 * 1000);
+		assertEquals("[]", log.toString());
+		assertEquals(1, executor.pendingCount());
 	}
 }
