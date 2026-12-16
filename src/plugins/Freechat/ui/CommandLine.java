@@ -17,7 +17,7 @@ import plugins.Freechat.protocol.RoomName;
  * <li>{@code /join #room} or {@code /join room}: join a room, see {@link RoomName#parse(String)};
  *     </li>
  * <li>{@code /part} or {@code /part #room}: leave the current room, or the given one;</li>
- * <li>{@code /me text}: an action;</li>
+ * <li>{@code /me text}: an action, which may be empty, as in IRC;</li>
  * <li>{@code /topic text}: set the topic of the current room, {@code /topic} alone clears it;
  *     </li>
  * <li>{@code /ignore nick|LXR1} or {@code /ignore LXR1}: ignore a member, given by its name as
@@ -35,7 +35,7 @@ public final class CommandLine {
 		NONE,
 		/** Send {@link #getText()} as a message. */
 		MESSAGE,
-		/** Send {@link #getText()} as an action, IRC {@code /me}. */
+		/** Send {@link #getText()}, which may be empty, as an action, IRC {@code /me}. */
 		ACTION,
 		/** Join {@link #getRoom()}. */
 		JOIN,
@@ -104,8 +104,7 @@ public final class CommandLine {
 
 		switch(command) {
 			case "me":
-				return argument.isEmpty() ? error(command, Error.MISSING_ARGUMENT, "")
-					: new CommandLine(Kind.ACTION, command, argument, null, null);
+				return new CommandLine(Kind.ACTION, command, argument, null, null);
 			case "topic":
 				return new CommandLine(Kind.TOPIC, command, argument, null, null);
 			case "join":

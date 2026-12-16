@@ -47,8 +47,10 @@ public final class CommandLineTest {
 		assertEquals("me", line.getCommand());
 		assertEquals(Kind.ACTION, CommandLine.parse("/ME   waves").getKind());
 		assertEquals("waves", CommandLine.parse("/ME   waves").getText());
-		assertError(Error.MISSING_ARGUMENT, CommandLine.parse("/me"));
-		assertError(Error.MISSING_ARGUMENT, CommandLine.parse("/me   "));
+		// An empty action is sent, as the service and IRC allow.
+		assertEquals(Kind.ACTION, CommandLine.parse("/me").getKind());
+		assertEquals("", CommandLine.parse("/me").getText());
+		assertEquals("", CommandLine.parse("/me   ").getText());
 	}
 
 	@Test
