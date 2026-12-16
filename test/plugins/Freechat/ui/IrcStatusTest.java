@@ -49,6 +49,20 @@ public final class IrcStatusTest {
 	}
 
 	@Test
+	public void testSettingsProblem() {
+		IrcStatus running = IrcStatus.running("127.0.0.1", 6667);
+		assertNull(running.getSettingsProblem());
+		IrcStatus status = running.withSettingsProblem("damaged");
+		assertEquals("damaged", status.getSettingsProblem());
+		assertEquals(IrcStatus.State.RUNNING, status.getState());
+		assertEquals("127.0.0.1", status.getAddress());
+		assertEquals(6667, status.getPort());
+		assertEquals("damaged", IrcStatus.disabled().withSettingsProblem("damaged")
+			.getSettingsProblem());
+		assertNull(IrcStatus.disabled().getSettingsProblem());
+	}
+
+	@Test
 	public void testInvalid() {
 		for(int port : new int[] { 0, 65536 }) {
 			try {

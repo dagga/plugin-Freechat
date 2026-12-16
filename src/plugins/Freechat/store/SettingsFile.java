@@ -8,6 +8,7 @@ import java.io.IOException;
 
 import freenet.support.Logger;
 import freenet.support.SimpleFieldSet;
+import plugins.Freechat.ui.IrcSettings;
 
 /**
  * The settings which the user chooses on the settings page, in the file {@value #FILE_NAME} of
@@ -20,9 +21,10 @@ import freenet.support.SimpleFieldSet;
  * CRC32=&lt;checksum&gt;
  * </pre>
  * Every key but {@code Version} is optional: a missing one keeps its default, so that later
- * versions can add settings within the same version, as {@link StateStore} does. A file which is
- * missing, damaged or of a later version gives the defaults: losing the settings only costs
- * choosing them again, never a message.
+ * versions can add settings within the same version, as {@link StateStore} does. A missing file
+ * gives the defaults. A file which is damaged or of a later version cannot be read: the caller
+ * then uses the defaults, and tells the user, since losing the settings may turn the IRC server
+ * on again. It never costs a message.
  *
  * Thread-safe.
  */
@@ -42,19 +44,26 @@ public final class SettingsFile {
 	}
 
 	/**
-	 * @return The settings of the IRC server, or {@link IrcSettings#DEFAULT} if none were saved,
-	 *     or if they cannot be read, which is logged.
+	 * @return The settings of the IRC server, or {@link IrcSettings#DEFAULT} if none were saved.
+	 * @throws IOException If the file exists but cannot be read: damaged, which sets it aside
+	 *     (see {@link StateFile#read(StateFile.Decoder)}), or of a later version, which keeps it as
+	 *     it is until the settings are saved again. It is logged.
 	 */
-	public synchronized IrcSettings readIrc() {
+	public synchronized IrcSettings readIrc() throws IOException {
+		boolean exists = file.getFile().exists();
+		IrcSettings settings;
 		try {
-			IrcSettings settings = file.read(SettingsFile::decodeIrc);
-			return settings != null ? settings : IrcSettings.DEFAULT;
+			settings = file.read(SettingsFile::decodeIrc);
 		} catch(IOException e) {
-			// Of a later version: kept as it is until the user saves the settings again.
-			Logger.error(this, "Freechat cannot read its settings in " + file.getFile()
-				+ ", it uses the defaults: " + e, e);
-			return IrcSettings.DEFAULT;
+			Logger.error(this, "Freechat cannot read its settings in " + file.getFile() + ": "
+				+ e, e);
+			throw e;
 		}
+		if(settings != null)
+			return settings;
+		if(exists)
+			throw new IOException(file.getFile() + " is damaged, it was set aside");
+		return IrcSettings.DEFAULT;
 	}
 
 	/**

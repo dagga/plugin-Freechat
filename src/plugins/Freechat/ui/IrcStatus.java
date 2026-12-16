@@ -22,19 +22,22 @@ public final class IrcStatus {
 		STOPPED
 	}
 
-	private static final IrcStatus STOPPED = new IrcStatus(State.STOPPED, null, 0, null);
-	private static final IrcStatus DISABLED = new IrcStatus(State.DISABLED, null, 0, null);
+	private static final IrcStatus STOPPED = new IrcStatus(State.STOPPED, null, 0, null, null);
+	private static final IrcStatus DISABLED = new IrcStatus(State.DISABLED, null, 0, null, null);
 
 	private final State state;
 	private final String address;
 	private final int port;
 	private final String reason;
+	private final String settingsProblem;
 
-	private IrcStatus(State state, String address, int port, String reason) {
+	private IrcStatus(State state, String address, int port, String reason,
+			String settingsProblem) {
 		this.state = state;
 		this.address = address;
 		this.port = port;
 		this.reason = reason;
+		this.settingsProblem = settingsProblem;
 	}
 
 	/**
@@ -44,7 +47,7 @@ public final class IrcStatus {
 	public static IrcStatus running(String address, int port) {
 		if(address == null)
 			throw new NullPointerException();
-		return new IrcStatus(State.RUNNING, address, checkPort(port), null);
+		return new IrcStatus(State.RUNNING, address, checkPort(port), null, null);
 	}
 
 	/**
@@ -54,7 +57,7 @@ public final class IrcStatus {
 	public static IrcStatus failed(int port, String reason) {
 		if(reason == null)
 			throw new NullPointerException();
-		return new IrcStatus(State.FAILED, null, checkPort(port), reason);
+		return new IrcStatus(State.FAILED, null, checkPort(port), reason, null);
 	}
 
 	public static IrcStatus stopped() {
@@ -63,6 +66,16 @@ public final class IrcStatus {
 
 	public static IrcStatus disabled() {
 		return DISABLED;
+	}
+
+	/**
+	 * @param problem Why the saved settings could not be read, so that the defaults are in use.
+	 * @return The same status, which also tells that.
+	 */
+	public IrcStatus withSettingsProblem(String problem) {
+		if(problem == null)
+			throw new NullPointerException();
+		return new IrcStatus(state, address, port, reason, problem);
 	}
 
 	private static int checkPort(int port) {
@@ -88,6 +101,14 @@ public final class IrcStatus {
 	/** @return Why the port could not be opened if it failed, else null. */
 	public String getReason() {
 		return reason;
+	}
+
+	/**
+	 * @return Why the saved settings could not be read, so that the defaults are in use, or null
+	 *     if they were read or none were saved.
+	 */
+	public String getSettingsProblem() {
+		return settingsProblem;
 	}
 
 	@Override public String toString() {

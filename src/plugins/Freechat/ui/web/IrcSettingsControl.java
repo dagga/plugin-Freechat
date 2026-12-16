@@ -5,7 +5,7 @@ package plugins.Freechat.ui.web;
 
 import java.io.IOException;
 
-import plugins.Freechat.store.IrcSettings;
+import plugins.Freechat.ui.IrcSettings;
 
 /**
  * The settings of the local IRC server, which the settings page shows and changes. The plugin

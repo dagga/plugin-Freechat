@@ -7,7 +7,7 @@ import java.io.IOException;
 import java.util.function.Supplier;
 
 import freenet.support.HTMLNode;
-import plugins.Freechat.store.IrcSettings;
+import plugins.Freechat.ui.IrcSettings;
 import plugins.Freechat.ui.IrcStatus;
 
 /**
@@ -37,28 +37,49 @@ final class SettingsPage implements PageToadlet.Handler {
 		this.ircStatus = ircStatus;
 	}
 
-	/** Saves and applies the settings, then shows the page again with the outcome. */
+	/**
+	 * Saves and applies the settings, then shows the page again with the outcome, as the server
+	 * tells it once they are applied. A port which is not valid is refused, unless the server is
+	 * turned off: the port in use is kept then.
+	 */
 	@Override public Reply post(Form form) {
 		if(!actions.isFormPassword(form.get(WebInterface.FORM_PASSWORD)))
 			return Reply.forbidden();
 		Reply back = Reply.seeOther(WebInterface.SETTINGS_PATH);
+		boolean enabled = "1".equals(form.get(IRC_ENABLED));
 		int port = parsePort(form.get(IRC_PORT));
+		if(port < 0 && !enabled)
+			port = irc.getIrcSettings().getPort();
 		if(port < 0) {
 			log.addError(null, Text.get("Error.Port", "min", Integer.toString(IrcSettings.MIN_PORT),
 				"max", Integer.toString(IrcSettings.MAX_PORT)));
 			return back;
 		}
-		IrcSettings settings = new IrcSettings("1".equals(form.get(IRC_ENABLED)), port);
 		try {
-			irc.setIrcSettings(settings);
+			irc.setIrcSettings(new IrcSettings(enabled, port));
 		} catch(IOException e) {
 			log.addError(null, Text.get("Error.SettingsNotSaved", "reason", e.toString()));
 			return back;
 		}
-		log.addInfo(null, Text.get("Info.SettingsSaved"));
-		if(settings.isEnabled() && settings.isPrivilegedPort()) {
-			log.addError(null, Text.get("Settings.PrivilegedPort",
-				"first", Integer.toString(IrcSettings.FIRST_UNPRIVILEGED_PORT)));
+		IrcStatus status = ircStatus.get();
+		switch(status.getState()) {
+			case RUNNING:
+				log.addInfo(null, Text.get("Info.SettingsSaved"));
+				break;
+			case FAILED: {
+				String error = Text.get("Error.SettingsPortFailed",
+					"port", Integer.toString(status.getPort()), "reason", status.getReason());
+				if(status.getPort() < IrcSettings.FIRST_UNPRIVILEGED_PORT)
+					error += " " + IrcBox.privilegedPort();
+				log.addError(null, error);
+				break;
+			}
+			case DISABLED:
+				log.addInfo(null, Text.get("Info.SettingsSavedOff"));
+				break;
+			default:
+				log.addInfo(null, Text.get("Info.SettingsSavedLater"));
+				break;
 		}
 		return back;
 	}

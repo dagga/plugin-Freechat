@@ -10,13 +10,22 @@ import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.After;
@@ -26,9 +35,10 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 import org.junit.rules.Timeout;
 
+import plugins.Freechat.chat.ChatListener;
 import plugins.Freechat.chat.FakeChatService;
-import plugins.Freechat.store.IrcSettings;
 import plugins.Freechat.store.SettingsFile;
+import plugins.Freechat.ui.IrcSettings;
 import plugins.Freechat.ui.IrcStatus;
 
 /**
@@ -217,6 +227,183 @@ public final class IrcRunnerTest {
 		}
 		assertEquals(new IrcSettings(true, port), runner.getIrcSettings());
 		assertRunning(port);
+	}
+
+	@Test
+	public void testUnreadableSettingsUseTheDefaultsAndSaySo() throws IOException {
+		Files.write(new File(directory, "settings.sfs").toPath(),
+			"garbage\n".getBytes(StandardCharsets.UTF_8));
+		runner = new IrcRunner(service, settingsFile);
+		assertEquals(IrcSettings.DEFAULT, runner.getIrcSettings());
+		String problem = runner.get().getSettingsProblem();
+		assertTrue(problem, problem.contains("settings.sfs"));
+		// Saving them again ends the problem; not started, so port 6667 is never opened.
+		runner.setIrcSettings(new IrcSettings(false, 7000));
+		assertNull(runner.get().getSettingsProblem());
+		assertEquals(new IrcSettings(false, 7000), new SettingsFile(directory).readIrc());
+	}
+
+	@Test
+	public void testClientsAreToldWhenTheSettingsChange() throws IOException {
+		int first = freePort();
+		runner(true, first).start();
+		try(Socket client = new Socket(InetAddress.getLoopbackAddress(), first)) {
+			client.setSoTimeout(10000);
+			BufferedReader in = new BufferedReader(new InputStreamReader(
+				client.getInputStream(), StandardCharsets.UTF_8));
+			// Once the server answers, it accepted the client.
+			client.getOutputStream().write("CAP LS 302\r\n".getBytes(StandardCharsets.UTF_8));
+			String answer = in.readLine();
+			assertTrue(answer, answer.contains(" CAP * LS "));
+			runner.setIrcSettings(new IrcSettings(true, freePort()));
+			StringBuilder received = new StringBuilder();
+			try {
+				for(String line = in.readLine(); line != null; line = in.readLine())
+					received.append(line).append('\n');
+			} catch(IOException e) {
+				// Reset once closed.
+			}
+			assertTrue(received.toString(), received.toString().contains(
+				"ERROR :Closing link: Freechat's IRC settings changed\n"));
+		}
+	}
+
+	@Test
+	public void testStartWhichThrowsFails() throws IOException {
+		FakeChatService broken = new FakeChatService() {
+			@Override public synchronized void addListener(ChatListener listener) {
+				throw new IllegalStateException("No listener");
+			}
+		};
+		int port = freePort();
+		settingsFile.writeIrc(new IrcSettings(true, port));
+		runner = new IrcRunner(broken, settingsFile);
+		runner.start();
+		IrcStatus status = runner.get();
+		assertEquals(IrcStatus.State.FAILED, status.getState());
+		assertEquals("No listener", status.getReason());
+		assertFalse(listens(port));
+		// The port was closed again.
+		new ServerSocket(port, 1, InetAddress.getLoopbackAddress()).close();
+	}
+
+	@Test
+	public void testStopWhichThrowsStillRestarts() throws IOException {
+		FakeChatService broken = new FakeChatService() {
+			@Override public synchronized void removeListener(ChatListener listener) {
+				throw new IllegalStateException("Cannot remove");
+			}
+		};
+		int first = freePort();
+		settingsFile.writeIrc(new IrcSettings(true, first));
+		runner = new IrcRunner(broken, settingsFile);
+		runner.start();
+		int second = freePort();
+		runner.setIrcSettings(new IrcSettings(true, second));
+		assertRunning(second);
+		assertFalse(listens(first));
+	}
+
+	/**
+	 * A service on which the server starts slowly once armed, so that saves and stops overlap.
+	 * {@link #starting} opens when a slow start begins.
+	 */
+	private static final class SlowStart extends FakeChatService {
+		private final long delayMillis;
+		volatile boolean armed = false;
+		final CountDownLatch starting = new CountDownLatch(1);
+
+		SlowStart(long delayMillis) {
+			this.delayMillis = delayMillis;
+		}
+
+		@Override public void addListener(ChatListener listener) {
+			if(armed) {
+				starting.countDown();
+				try {
+					Thread.sleep(delayMillis);
+				} catch(InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+			}
+			super.addListener(listener);
+		}
+	}
+
+	/** Asserts that all is stopped and the file holds the settings in use, without leftovers. */
+	private void assertStoppedAndSaved(int... ports) throws IOException {
+		assertEquals(IrcStatus.State.STOPPED, runner.get().getState());
+		for(int port : ports)
+			assertFalse(Integer.toString(port), listens(port));
+		assertEquals(runner.getIrcSettings(), new SettingsFile(directory).readIrc());
+		String[] names = directory.list();
+		assertEquals(Arrays.toString(names), 1, names.length);
+		assertEquals("settings.sfs", names[0]);
+	}
+
+	@Test
+	public void testSaveRacingStop() throws Exception {
+		SlowStart slow = new SlowStart(300);
+		int first = freePort();
+		int second = freePort();
+		settingsFile.writeIrc(new IrcSettings(true, first));
+		runner = new IrcRunner(slow, settingsFile);
+		runner.start();
+		slow.armed = true;
+		final List<Throwable> failures = new CopyOnWriteArrayList<Throwable>();
+		Thread save = new Thread(() -> {
+			try {
+				runner.setIrcSettings(new IrcSettings(true, second));
+			} catch(Throwable e) {
+				failures.add(e);
+			}
+		});
+		save.start();
+		// The save is restarting the server on the second port: stop now.
+		slow.starting.await();
+		runner.stop();
+		save.join();
+		assertTrue(failures.toString(), failures.isEmpty());
+		assertEquals(new IrcSettings(true, second), runner.getIrcSettings());
+		assertStoppedAndSaved(first, second);
+	}
+
+	@Test
+	public void testConcurrentSavesThenStop() throws Exception {
+		SlowStart slow = new SlowStart(10);
+		final int[] ports = { freePort(), freePort(), freePort() };
+		settingsFile.writeIrc(new IrcSettings(true, ports[0]));
+		runner = new IrcRunner(slow, settingsFile);
+		runner.start();
+		slow.armed = true;
+		final List<Throwable> failures = new CopyOnWriteArrayList<Throwable>();
+		List<Thread> threads = new ArrayList<Thread>();
+		for(int t = 0; t < 8; t++) {
+			final int thread = t;
+			threads.add(new Thread(() -> {
+				try {
+					for(int i = 0; i < 5; i++) {
+						runner.setIrcSettings(new IrcSettings((thread + i) % 3 != 0,
+							ports[(thread + i) % ports.length]));
+					}
+				} catch(Throwable e) {
+					failures.add(e);
+				}
+			}));
+		}
+		for(Thread thread : threads)
+			thread.start();
+		for(Thread thread : threads)
+			thread.join();
+		assertTrue(failures.toString(), failures.isEmpty());
+		IrcStatus status = runner.get();
+		IrcSettings last = runner.getIrcSettings();
+		if(last.isEnabled())
+			assertRunning(last.getPort());
+		else
+			assertEquals(status.toString(), IrcStatus.State.DISABLED, status.getState());
+		runner.stop();
+		assertStoppedAndSaved(ports);
 	}
 
 	@Test

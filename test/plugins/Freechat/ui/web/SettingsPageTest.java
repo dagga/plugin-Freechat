@@ -11,7 +11,7 @@ import java.io.IOException;
 
 import org.junit.Test;
 
-import plugins.Freechat.store.IrcSettings;
+import plugins.Freechat.ui.IrcSettings;
 import plugins.Freechat.ui.IrcStatus;
 
 public final class SettingsPageTest {
@@ -61,15 +61,86 @@ public final class SettingsPageTest {
 		assertEquals(IrcSettings.DEFAULT, web.ircSettings);
 	}
 
+	/** @return The notices of the status window, one a line, "INFO text" or "ERROR text". */
+	private String notices() {
+		StringBuilder result = new StringBuilder();
+		for(Notice notice : web.log.getNotices(null))
+			result.append(notice.getType()).append(' ').append(notice.getText()).append('\n');
+		return result.toString();
+	}
+
 	@Test
 	public void testSave() {
 		Reply reply = web.postSettings(SettingsPage.IRC_ENABLED, "1",
 			SettingsPage.IRC_PORT, " 7000 ");
 		assertEquals("303 " + SETTINGS, reply.toString());
 		assertEquals(new IrcSettings(true, 7000), web.ircSettings);
+		assertEquals("INFO The settings are saved and applied.\n", notices());
+		assertTrue(web.settingsPage().contains("The settings are saved and applied."));
+	}
+
+	@Test
+	public void testSavedButPortNotOpened() {
+		web.irc = IrcStatus.failed(7000, "Address already in use");
+		web.postSettings(SettingsPage.IRC_ENABLED, "1", SettingsPage.IRC_PORT, "7000");
+		assertEquals(new IrcSettings(true, 7000), web.ircSettings);
+		assertEquals("ERROR The settings are saved, but the IRC server cannot open the port 7000 "
+			+ "(Address already in use).\n", notices());
+	}
+
+	@Test
+	public void testPrivilegedPortNotOpened() {
+		web.irc = IrcStatus.failed(194, "Permission denied");
+		web.postSettings(SettingsPage.IRC_ENABLED, "1", SettingsPage.IRC_PORT, "194");
+		assertEquals(new IrcSettings(true, 194), web.ircSettings);
+		assertEquals("ERROR The settings are saved, but the IRC server cannot open the port 194 "
+			+ "(Permission denied). The ports below 1024 usually need the rights of an "
+			+ "administrator, which the node should not have.\n", notices());
+	}
+
+	@Test
+	public void testPrivilegedPortOpened() {
+		// Allowed on this system: nothing to warn of.
+		web.irc = IrcStatus.running("127.0.0.1", 194);
+		web.postSettings(SettingsPage.IRC_ENABLED, "1", SettingsPage.IRC_PORT, "194");
+		assertEquals("INFO The settings are saved and applied.\n", notices());
+	}
+
+	@Test
+	public void testSavedOff() {
+		web.irc = IrcStatus.disabled();
+		web.postSettings(SettingsPage.IRC_PORT, "194");
+		assertEquals(new IrcSettings(false, 194), web.ircSettings);
+		assertEquals("INFO The settings are saved: the IRC server is off.\n", notices());
+	}
+
+	@Test
+	public void testSavedForTheNextStart() {
+		web.irc = IrcStatus.stopped();
+		web.postSettings(SettingsPage.IRC_ENABLED, "1", SettingsPage.IRC_PORT, "7000");
+		assertEquals("INFO The settings are saved: they apply at the next start of Freechat.\n",
+			notices());
+	}
+
+	@Test
+	public void testTurnOffWithInvalidPortKeepsThePort() {
+		web.ircSettings = new IrcSettings(true, 7000);
+		web.irc = IrcStatus.disabled();
+		for(String port : new String[] { "", "0", "abc" }) {
+			web.ircSettings = new IrcSettings(true, 7000);
+			web.postSettings(SettingsPage.IRC_PORT, port);
+			assertEquals(port, new IrcSettings(false, 7000), web.ircSettings);
+		}
+		assertFalse(notices().contains("ERROR"));
+	}
+
+	@Test
+	public void testSettingsProblemShown() {
+		web.irc = IrcStatus.running("127.0.0.1", 6667).withSettingsProblem("<damaged>");
 		String html = web.settingsPage();
-		assertTrue(html, html.contains("The settings are saved and applied."));
-		assertFalse(html, html.contains("The port is below 1024"));
+		assertTrue(html, html.contains("infobox-warning"));
+		assertTrue(html, html.contains("The saved settings could not be read (&lt;damaged&gt;): "
+			+ "the defaults are in use."));
 	}
 
 	@Test
@@ -100,20 +171,6 @@ public final class SettingsPageTest {
 	}
 
 	@Test
-	public void testPrivilegedPortWarns() {
-		web.postSettings(SettingsPage.IRC_ENABLED, "1", SettingsPage.IRC_PORT, "194");
-		assertEquals(new IrcSettings(true, 194), web.ircSettings);
-		assertTrue(web.settingsPage().contains("The port is below 1024"));
-	}
-
-	@Test
-	public void testPrivilegedPortOffDoesNotWarn() {
-		web.postSettings(SettingsPage.IRC_PORT, "194");
-		assertEquals(new IrcSettings(false, 194), web.ircSettings);
-		assertFalse(web.settingsPage().contains("The port is below 1024"));
-	}
-
-	@Test
 	public void testNotSaved() {
 		web.ircSettingsFailure = new IOException("<disk full>");
 		web.postSettings(SettingsPage.IRC_ENABLED, "1", SettingsPage.IRC_PORT, "7000");
@@ -130,5 +187,17 @@ public final class SettingsPageTest {
 		String html = web.settingsPage();
 		assertTrue(html, html.contains("infobox-warning"));
 		assertTrue(html, html.contains("cannot open the port 7000"));
+		assertTrue(html, html.contains("Another program, maybe another IRC server, may use"));
+		assertFalse(html, html.contains("administrator, which the node should not have."));
+	}
+
+	@Test
+	public void testPrivilegedPortHintShown() {
+		web.irc = IrcStatus.failed(194, "Permission denied");
+		String html = web.settingsPage();
+		assertTrue(html, html.contains("(Permission denied). The web pages work without it. "
+			+ "The ports below 1024 usually need the rights of an administrator, which the node "
+			+ "should not have."));
+		assertFalse(html, html.contains("Another program"));
 	}
 }

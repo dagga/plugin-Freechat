@@ -1,11 +1,12 @@
 /* This code is part of Freenet. It is distributed under the GNU General
  * Public License, version 2 (or at your option any later version). See
  * http://www.gnu.org/ for further details of the GPL. */
-package plugins.Freechat.store;
+package plugins.Freechat.ui;
 
 /**
  * The settings of the local IRC server which the user chooses: whether it runs, and its port.
- * It always listens on the loopback address, without a password. Immutable.
+ * It always listens on the loopback address, without a password. A plain immutable value, which
+ * the settings page edits and {@code store.SettingsFile} keeps.
  */
 public final class IrcSettings {
 

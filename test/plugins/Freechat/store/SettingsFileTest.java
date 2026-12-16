@@ -20,6 +20,7 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import freenet.support.SimpleFieldSet;
+import plugins.Freechat.ui.IrcSettings;
 
 public final class SettingsFileTest {
 
@@ -47,8 +48,18 @@ public final class SettingsFileTest {
 		new StateFile(directory, SettingsFile.FILE_NAME, false).write(fs);
 	}
 
+	/** Asserts that the file cannot be read. */
+	private void assertUnreadable() {
+		try {
+			settings.readIrc();
+			fail();
+		} catch(IOException e) {
+			// Expected.
+		}
+	}
+
 	@Test
-	public void testDefaultsWithoutFile() {
+	public void testDefaultsWithoutFile() throws IOException {
 		assertEquals(IrcSettings.DEFAULT, settings.readIrc());
 		assertFalse(file().exists());
 	}
@@ -71,35 +82,38 @@ public final class SettingsFileTest {
 	}
 
 	@Test
-	public void testInvalidValuesGiveTheDefaults() throws IOException {
+	public void testInvalidValuesAreUnreadable() throws IOException {
 		String[][] invalid = { { "Version", "1", "IRC.Port", "0" },
 			{ "Version", "1", "IRC.Port", "65536" }, { "Version", "1", "IRC.Port", "x" },
 			{ "Version", "1", "IRC.Enabled", "yes" }, { "IRC.Port", "7000" },
 			{ "Version", "0" } };
 		for(String[] lines : invalid) {
 			writeRaw(lines);
-			assertEquals(IrcSettings.DEFAULT, settings.readIrc());
-			// Set aside, as every damaged file which is not critical.
+			assertUnreadable();
+			// Set aside, as every damaged file which is not critical: absent next time.
 			assertFalse(file().exists());
+			assertEquals(IrcSettings.DEFAULT, settings.readIrc());
 		}
 	}
 
 	@Test
-	public void testDamagedFileGivesTheDefaults() throws IOException {
+	public void testDamagedFileIsUnreadable() throws IOException {
 		settings.writeIrc(new IrcSettings(false, 6697));
 		byte[] bytes = Files.readAllBytes(file().toPath());
 		bytes[bytes.length / 2] ^= 1;
 		Files.write(file().toPath(), bytes);
-		assertEquals(IrcSettings.DEFAULT, settings.readIrc());
+		assertUnreadable();
+		assertEquals(1, directory.list((dir, name) -> name.startsWith(SettingsFile.FILE_NAME
+			+ ".corrupt-")).length);
 		settings.writeIrc(new IrcSettings(true, 6697));
 		assertEquals(new IrcSettings(true, 6697), settings.readIrc());
 	}
 
 	@Test
-	public void testLaterVersionGivesTheDefaultsAndIsKept() throws IOException {
+	public void testLaterVersionIsUnreadableAndKept() throws IOException {
 		writeRaw("Version", "2", "IRC.Port", "7000");
 		byte[] before = Files.readAllBytes(file().toPath());
-		assertEquals(IrcSettings.DEFAULT, settings.readIrc());
+		assertUnreadable();
 		assertArrayEquals(before, Files.readAllBytes(file().toPath()));
 	}
 

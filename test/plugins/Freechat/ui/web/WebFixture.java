@@ -11,7 +11,7 @@ import java.util.function.Supplier;
 import plugins.Freechat.chat.FakeChatService;
 import plugins.Freechat.chat.RoomView;
 import plugins.Freechat.protocol.RoomName;
-import plugins.Freechat.store.IrcSettings;
+import plugins.Freechat.ui.IrcSettings;
 import plugins.Freechat.ui.IrcStatus;
 
 /**
