@@ -30,6 +30,11 @@ final class RoomPage implements PageToadlet.Handler {
 
 	/** How often the page reloads itself when the user asks it to. */
 	static final int AUTO_REFRESH_SECONDS = 30;
+	/**
+	 * The most lines the script keeps in the log: as many as a page loaded anew shows, the
+	 * oldest going first.
+	 */
+	static final int MAX_LINES = RoomView.MAX_MESSAGES + EventLog.MAX_NOTICES;
 
 	private final ChatService service;
 	private final EventLog log;
@@ -89,13 +94,17 @@ final class RoomPage implements PageToadlet.Handler {
 		header.addChild("#", " ");
 		reloadLinks(header, room, auto);
 		HTMLNode logNode = main.addChild("div",
-			new String[] { "id", "data-room", "data-seq", "data-session", "data-events" },
+			new String[] { "id", "data-room", "data-seq", "data-session", "data-events",
+				"data-max-lines" },
 			new String[] { "freechat-log", room.toString(), Long.toString(view.getEventSeq()),
-				Long.toString(view.getSession()), WebInterface.EVENTS_PATH });
+				Long.toString(view.getSession()), WebInterface.EVENTS_PATH,
+				Integer.toString(MAX_LINES) });
 		LogLines.add(logNode.addChild("div", "id", "freechat-lines"), view.getMessages(),
 			notices(room, view.getEventSeq(), status.getIgnored()), room);
 		input(main, room, auto);
 		presence(main.addChild("div", "id", "freechat-presence"), status, view);
+		// Out of the presence, which the script replaces: the script changes it once.
+		timeNote(main);
 		members(layout.addChild("div", "id", "freechat-members"), status, view);
 		return new Page(title, content, auto ? AUTO_REFRESH_SECONDS : 0, true);
 	}
@@ -184,7 +193,6 @@ final class RoomPage implements PageToadlet.Handler {
 		if(self == null) {
 			parent.addChild("div", "class", "freechat-presence-absent",
 				Text.get("Presence.NoIdentity"));
-			timeNote(parent);
 			return;
 		}
 		switch(view.getOwnPresence()) {
@@ -204,7 +212,6 @@ final class RoomPage implements PageToadlet.Handler {
 			"freechat-presence-" + view.getOwnPresence().name().toLowerCase(Locale.ROOT));
 		Html.member(line, self);
 		line.addChild("#", ": " + text);
-		timeNote(parent);
 	}
 
 	/** Says in which time zone the times are: UTC, or local once the script changed them. */

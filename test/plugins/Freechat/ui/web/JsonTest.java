@@ -15,5 +15,6 @@ public final class JsonTest {
 		assertEquals("\"\\\"q\\\" \\\\ \\n\\r\\t\\u0001\"", Json.string("\"q\" \\ \n\r\t\u0001"));
 		assertEquals("\"\\u003c/script\\u003e \\u0026 \\u2028\"",
 			Json.string("</script> & \u2028"));
+		assertEquals("\"a\\u2029b\"", Json.string("a\u2029b"));
 	}
 }

@@ -82,13 +82,13 @@
 	white-space: pre-wrap;
 }
 
-/* Nicknames and texts come from other members: a direction override must not reach beyond
- * them. */
 .freechat-reload {
 	float: right;
 	font-size: smaller;
 }
 
+/* Nicknames and texts come from other members: a direction override must not reach beyond
+ * them. */
 .freechat-nick, .freechat-text, .freechat-topic-text {
 	unicode-bidi: isolate;
 }

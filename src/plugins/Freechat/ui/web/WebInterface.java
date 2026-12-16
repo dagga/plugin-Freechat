@@ -48,7 +48,8 @@ public final class WebInterface {
 
 	private final PluginRespirator pluginRespirator;
 	private final ChatService service;
-	private final EventLog log;
+	/** The log of the pages registered, new at each {@link #register()}: see there. */
+	private EventLog log;
 	private Toadlet[] toadlets;
 
 	private static final EventLog.Clock CLOCK = new EventLog.Clock() {
@@ -73,7 +74,6 @@ public final class WebInterface {
 			throw new NullPointerException();
 		this.pluginRespirator = pluginRespirator;
 		this.service = service;
-		this.log = new EventLog(CLOCK);
 	}
 
 	/** Adds the pages and the menu to the node's web interface. */
@@ -81,6 +81,9 @@ public final class WebInterface {
 		if(toadlets != null)
 			return;
 		String formPassword = pluginRespirator.getNode().getClientCore().getFormPassword();
+		// A new log: the old one missed the events while the pages were not registered, which
+		// it would not know of. The new one knows that it heard nothing before.
+		log = new EventLog(CLOCK);
 		Actions actions = new Actions(service, log, formPassword);
 
 		PageToadlet rooms = new PageToadlet(PATH,
@@ -124,6 +127,7 @@ public final class WebInterface {
 			container.unregister(toadlet);
 		pluginRespirator.getPageMaker().removeNavigationCategory(MENU);
 		service.removeListener(log);
+		log = null;
 		toadlets = null;
 	}
 }

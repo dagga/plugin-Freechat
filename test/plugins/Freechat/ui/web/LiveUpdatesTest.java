@@ -7,14 +7,18 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import java.util.concurrent.CompletableFuture;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.junit.Test;
 
+import plugins.Freechat.chat.ChatException;
 import plugins.Freechat.chat.ChatMessage;
+import plugins.Freechat.chat.ChatStatus;
 import plugins.Freechat.chat.FakeChatService;
 import plugins.Freechat.chat.RoomView;
+import plugins.Freechat.protocol.RoomName;
 
 public final class LiveUpdatesTest {
 
@@ -49,10 +53,11 @@ public final class LiveUpdatesTest {
 	@Test
 	public void testNewLinesAfterTheSeqOfThePage() {
 		long after = viewSeq();
-		String json = poll(after);
-		assertTrue(json, json.contains("\"reload\":false"));
-		assertEquals(after, seq(json));
-		assertEquals("", field(json, "lines"));
+		// Nothing happened: the answer has no panes, and the view is not even taken.
+		web.service.calls.clear();
+		assertEquals("{\"reload\":false,\"seq\":" + after + "}", poll(after));
+		assertFalse(web.service.calls.toString(), web.service.calls.contains("getRoomView(lobby)"));
+		String json;
 
 		web.service.simulateMemberJoined(web.lobby, WebFixture.BOB, "bob");
 		web.service.simulateMessage(web.lobby, WebFixture.BOB, "<i>hi</i>", false);
@@ -66,7 +71,7 @@ public final class LiveUpdatesTest {
 		assertEquals(viewSeq(), seq(json));
 
 		// Nothing new after the seq given.
-		assertEquals("", field(poll(seq(json)), "lines"));
+		assertEquals("{\"reload\":false,\"seq\":" + seq(json) + "}", poll(seq(json)));
 	}
 
 	@Test
@@ -128,5 +133,64 @@ public final class LiveUpdatesTest {
 			"data-seq=\"" + viewSeq() + "\"", "data-session=\"" + FakeChatService.SESSION + "\"",
 			"data-events=\"/Freechat/Events\"", "data-room=\"lobby\""));
 		assertFalse(web.roomListPage.get(WebFixture.form()).hasScript());
+	}
+
+	@Test
+	public void testRenamesChangeTheNamesShown() {
+		web.service.simulateMemberJoined(web.lobby, WebFixture.BOB, "bob");
+		long after = viewSeq();
+		web.service.simulateRename(WebFixture.BOB, "robert");
+		String json = poll(after);
+		assertTrue(json, json.contains("\"renames\":[{\"id\":\"" + WebFixture.BOB
+			+ "\",\"name\":\"robert|BOB1\"}]"));
+		assertTrue(field(json, "members").contains("robert|BOB1"));
+	}
+
+	@Test
+	public void testStatusAndOtherRoomsReload() {
+		long after = viewSeq();
+		web.service.simulateProblem(ChatStatus.Problem.NETWORK_UNREACHABLE, true);
+		assertTrue(poll(after).contains("\"reload\":true"));
+		after = viewSeq();
+		web.service.join(RoomName.parse("news"));
+		assertTrue(poll(after).contains("\"reload\":true"));
+	}
+
+	@Test
+	public void testFailuresRetryUnlessTheRoomOrThePluginIsGone() {
+		FakeChatService starting = new FakeChatService() {
+			@Override public CompletableFuture<ChatStatus> getStatus() {
+				CompletableFuture<ChatStatus> future = new CompletableFuture<ChatStatus>();
+				future.completeExceptionally(
+					new ChatException(ChatException.Kind.NOT_READY, "starting"));
+				return future;
+			}
+		};
+		assertEquals(LiveUpdates.RETRY, new LiveUpdates(starting, web.log).get(
+			WebFixture.form(WebInterface.ROOM, "lobby", "after", "1", "session", "42")));
+
+		long after = viewSeq();
+		web.service.simulateStop();
+		assertEquals(LiveUpdates.RELOAD, poll(after));
+	}
+
+	@Test
+	public void testNoticesHaveAnIDAgainstDuplicates() {
+		long after = viewSeq();
+		web.service.simulateMemberJoined(web.lobby, WebFixture.BOB, "bob");
+		String json = poll(after);
+		String id = "freechat-n" + seq(json);
+		assertTrue(json, field(json, "lines").contains("id=\"" + id + "\""));
+		assertTrue(web.lobbyPage().contains("id=\"" + id + "\""));
+	}
+
+	@Test
+	public void testTimeNoteIsOutOfThePresence() {
+		String json = poll(0);
+		assertFalse(json, json.contains("freechat-time-note"));
+		String html = web.lobbyPage();
+		assertTrue(html, html.contains("id=\"freechat-time-note\""));
+		assertTrue(html, RoomPageTest.hasTag(html, "div", "id=\"freechat-log\"",
+			"data-max-lines=\"" + RoomPage.MAX_LINES + "\""));
 	}
 }

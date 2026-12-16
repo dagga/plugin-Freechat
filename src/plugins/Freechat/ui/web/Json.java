@@ -34,8 +34,8 @@ final class Json {
 					json.append("\\t");
 					break;
 				default:
-					if(c < 0x20 || c == '<' || c == '>' || c == '&' || c == ' '
-							|| c == ' ')
+					if(c < 0x20 || c == '<' || c == '>' || c == '&' || c == '\u2028'
+							|| c == '\u2029')
 						json.append(String.format("\\u%04x", (int) c));
 					else
 						json.append(c);

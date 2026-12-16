@@ -4,6 +4,7 @@
 package plugins.Freechat.ui.web;
 
 import freenet.support.HTMLNode;
+import plugins.Freechat.chat.ChatException;
 import plugins.Freechat.chat.ChatService;
 import plugins.Freechat.chat.ChatStatus;
 import plugins.Freechat.chat.RoomView;
@@ -15,16 +16,31 @@ import plugins.Freechat.protocol.RoomName;
  * object:
  * <ul>
  * <li>{@code reload}: true if the page must reload, for example after the plugin restarted, the
- *     ignore list changed, or too much happened; nothing else is then given;</li>
+ *     room was left, the ignore list or the status changed, or too much happened; nothing else
+ *     is then given;</li>
+ * <li>{@code retry}: true if the service could not answer now, for example while it waits for
+ *     the Web of Trust; the answer has the status 503, and the script asks again later, less
+ *     and less often;</li>
  * <li>{@code seq}: the seq to ask after next time;</li>
  * <li>{@code lines}: the HTML of the new lines of the log, messages and notices, in the order
  *     of the events; the line of a message which changed state replaces the one with its ID,
- *     and is marked {@code data-update} so that the script drops it if it has none;</li>
- * <li>{@code topic}, {@code members}, {@code presence}: the HTML of these panes, anew.</li>
+ *     and is marked {@code data-update} so that the script drops it if it has none. The order
+ *     of the events is the order of arrival: a page loaded anew shows the messages in
+ *     {@link plugins.Freechat.chat.ChatMessage#DISPLAY_ORDER}, by time, where a message which
+ *     arrived late may come earlier;</li>
+ * <li>{@code renames}: the members whose name changed, {@code [{"id":..., "name":...}]}: the
+ *     script changes the names with their ID as title;</li>
+ * <li>{@code topic}, {@code members}, {@code presence}: the HTML of these panes, anew; left out
+ *     when nothing happened.</li>
  * </ul>
  * The HTML is built and escaped by the node, as in the page: the script only inserts it.
  */
 final class LiveUpdates {
+
+	/** The answer when the page must reload. */
+	static final String RELOAD = "{\"reload\":true}";
+	/** The answer when the service cannot answer now, with the status 503. */
+	static final String RETRY = "{\"retry\":true}";
 
 	private final ChatService service;
 	private final EventLog log;
@@ -44,26 +60,40 @@ final class LiveUpdates {
 			after = Long.parseLong(query.get("after"));
 			session = Long.parseLong(query.get("session"));
 		} catch(IllegalArgumentException e) {
-			return reload();
+			return RELOAD;
 		}
 		ChatStatus status;
-		RoomView view;
 		try {
 			status = Calls.await(service.getStatus());
+		} catch(Calls.Failure e) {
+			return failure(e);
+		}
+		if(status.getSession() != session)
+			return RELOAD;
+		EventLog.Updates updates = log.getUpdates(room, after, status.getEventSeq());
+		if(updates.reload)
+			return RELOAD;
+		if(updates.entries.isEmpty() && updates.seq == after)
+			return "{\"reload\":false,\"seq\":" + after + "}"; // Nothing happened.
+		RoomView view;
+		try {
 			view = Calls.await(service.getRoomView(room));
 		} catch(Calls.Failure e) {
-			// The room was left, or the service stops: the page tells it once reloaded.
-			return reload();
+			return failure(e);
 		}
-		if(status.getSession() != session || view.getSession() != session)
-			return reload();
-		EventLog.Updates updates = log.getUpdates(room, after);
-		if(updates.reload)
-			return reload();
+		if(view.getSession() != session)
+			return RELOAD;
 
 		HTMLNode lines = new HTMLNode("div");
+		StringBuilder renames = new StringBuilder();
 		for(EventLog.Entry entry : updates.entries) {
-			if(entry.message != null) {
+			if(entry.renamed != null) {
+				renames.append(renames.length() > 0 ? "," : "").append("{\"id\":")
+					.append(Json.string(entry.renamed.getID())).append(",\"name\":")
+					.append(Json.string(Html.harmless(entry.renamed.getDisplayName(),
+						Html.MAX_NAME_LENGTH)))
+					.append('}');
+			} else if(entry.message != null) {
 				HTMLNode line = LogLines.message(lines, entry.message);
 				if(entry.update)
 					line.addAttribute("data-update", "1");
@@ -80,12 +110,20 @@ final class LiveUpdates {
 
 		return "{\"reload\":false,\"seq\":" + updates.seq
 			+ ",\"lines\":" + Json.string(lines.generateChildren())
+			+ ",\"renames\":[" + renames + "]"
 			+ ",\"topic\":" + Json.string(topic.generateChildren())
 			+ ",\"members\":" + Json.string(members.generateChildren())
 			+ ",\"presence\":" + Json.string(presence.generateChildren()) + "}";
 	}
 
-	private static String reload() {
-		return "{\"reload\":true}";
+	/**
+	 * @return Reload if the page cannot come back: the room was left, or the plugin stops;
+	 *     otherwise retry later, since a reload would fail as well.
+	 */
+	private static String failure(Calls.Failure e) {
+		ChatException.Kind kind = e.getKind();
+		if(kind == ChatException.Kind.NOT_JOINED || kind == ChatException.Kind.TERMINATED)
+			return RELOAD;
+		return RETRY;
 	}
 }

@@ -12,21 +12,35 @@
  * it shows, adds the new lines to the log, replaces the lines of the messages whose state
  * changed, and renews the topic, the members and the presence. When the node says so, it
  * reloads the page instead. The HTML it receives was built and escaped by the node:
- * this script only inserts it. It also shows the times in the local time zone. */
+ * this script only inserts it. It also shows the times in the local time zone.
+ *
+ * The new lines come in the order of the events. A page loaded anew shows the messages by time,
+ * where a message which arrived late may come earlier: the order may differ after a reload.
+ *
+ * If the node cannot answer, it asks again later, less and less often, up to every two
+ * minutes; while the page is hidden, it asks every 30 seconds only. */
 (function() {
 	'use strict';
 
 	var POLL_MILLIS = 3000;
-	var ERROR_POLL_MILLIS = 15000;
+	var HIDDEN_POLL_MILLIS = 30000;
+	var MAX_RETRY_MILLIS = 120000;
+	var REQUEST_TIMEOUT_MILLIS = 20000;
+	/* A line kept for a reload older than this is not restored: it belongs to another visit. */
+	var KEPT_LINE_MILLIS = 5 * 60000;
 
 	var log = document.getElementById('freechat-log');
 	var lines = document.getElementById('freechat-lines');
-	if(!log || !lines || !window.XMLHttpRequest)
+	if(!log || !lines || !window.XMLHttpRequest || !window.JSON)
 		return;
 	var eventsPath = log.getAttribute('data-events');
 	var room = log.getAttribute('data-room');
 	var seq = log.getAttribute('data-seq');
 	var session = log.getAttribute('data-session');
+	var maxLines = parseInt(log.getAttribute('data-max-lines'), 10) || 400;
+	var retryMillis = POLL_MILLIS;
+	var timer = null;
+	var polling = false;
 
 	function pad(n) {
 		return n < 10 ? '0' + n : '' + n;
@@ -60,12 +74,23 @@
 		}
 	}
 
+	/* The new name of a member wherever the page shows it: the names have the ID as title. */
+	function rename(id, name) {
+		var nicks = document.querySelectorAll('.freechat-nick');
+		for(var i = 0; i < nicks.length; i++) {
+			if(nicks[i].getAttribute('title') === id)
+				nicks[i].textContent = name;
+		}
+	}
+
 	/* A reload would lose the line being typed: it is kept for the reloaded page. */
 	function keepInput() {
 		var input = document.querySelector('#freechat-input input[name=line]');
 		try {
-			if(input && input.value && window.sessionStorage)
-				window.sessionStorage.setItem('freechat-line-' + room, input.value);
+			if(input && input.value && window.sessionStorage) {
+				window.sessionStorage.setItem('freechat-line-' + room,
+					JSON.stringify({ time: new Date().getTime(), line: input.value }));
+			}
 		} catch(e) {
 			// No storage: the line is lost, as without this script.
 		}
@@ -76,37 +101,48 @@
 		try {
 			var kept = window.sessionStorage
 				? window.sessionStorage.getItem('freechat-line-' + room) : null;
-			if(kept !== null) {
-				window.sessionStorage.removeItem('freechat-line-' + room);
-				if(input && !input.value)
-					input.value = kept;
-			}
+			if(kept === null)
+				return;
+			window.sessionStorage.removeItem('freechat-line-' + room);
+			kept = JSON.parse(kept);
+			if(input && !input.value && kept && typeof kept.line === 'string'
+					&& new Date().getTime() - kept.time < KEPT_LINE_MILLIS)
+				input.value = kept.line;
 		} catch(e) {
-			// No storage.
+			// No storage, or a value of an older version: nothing to restore.
 		}
 	}
 
+	/* Applies an answer. The seq advances only once all of it is applied; a line already shown,
+	 * which has the same ID, is replaced rather than shown twice. */
 	function apply(events) {
 		if(events.reload) {
 			keepInput();
 			window.location.reload();
 			return false;
 		}
-		var added = fragment(events.lines || '');
-		localTimes(added);
-		while(added.firstChild) {
-			var line = added.firstChild;
-			added.removeChild(line);
-			if(line.nodeType !== 1)
-				continue;
-			// A message whose state changed replaces its line; an update of a message which
-			// the page does not show is dropped.
-			var old = line.id ? document.getElementById(line.id) : null;
-			if(old)
-				old.parentNode.replaceChild(line, old);
-			else if(!line.getAttribute('data-update'))
-				lines.appendChild(line);
+		if(typeof events.lines === 'string') {
+			var added = fragment(events.lines);
+			localTimes(added);
+			while(added.firstChild) {
+				var line = added.firstChild;
+				added.removeChild(line);
+				if(line.nodeType !== 1)
+					continue;
+				// A message whose state changed replaces its line; an update of a message which
+				// the page does not show is dropped.
+				var old = line.id ? document.getElementById(line.id) : null;
+				if(old)
+					old.parentNode.replaceChild(line, old);
+				else if(!line.getAttribute('data-update'))
+					lines.appendChild(line);
+			}
+			while(lines.children.length > maxLines)
+				lines.removeChild(lines.firstElementChild || lines.children[0]);
 		}
+		var renames = events.renames || [];
+		for(var i = 0; i < renames.length; i++)
+			rename(renames[i].id, renames[i].name);
 		replaceContent('freechat-topic', events.topic);
 		replaceContent('freechat-members', events.members);
 		replaceContent('freechat-presence', events.presence);
@@ -114,26 +150,53 @@
 		return true;
 	}
 
+	function schedule(millis) {
+		if(timer !== null)
+			window.clearTimeout(timer);
+		timer = window.setTimeout(poll, document.hidden ? Math.max(millis, HIDDEN_POLL_MILLIS)
+			: millis);
+	}
+
+	/* The node did not answer, or cannot now: ask again later, less and less often. */
+	function retry() {
+		polling = false;
+		retryMillis = Math.min(retryMillis * 2, MAX_RETRY_MILLIS);
+		schedule(retryMillis);
+	}
+
 	function poll() {
+		timer = null;
+		if(polling)
+			return;
+		polling = true;
 		var request = new XMLHttpRequest();
 		request.open('GET', eventsPath + '?room=' + encodeURIComponent(room) + '&after='
 			+ encodeURIComponent(seq) + '&session=' + encodeURIComponent(session));
+		request.timeout = REQUEST_TIMEOUT_MILLIS;
 		request.onload = function() {
-			var next = ERROR_POLL_MILLIS;
-			if(request.status === 200) {
-				try {
-					if(!apply(JSON.parse(request.responseText)))
-						return;
-					next = POLL_MILLIS;
-				} catch(e) {
-					// An answer which cannot be read: try again later.
-				}
+			if(request.status !== 200)
+				return retry();
+			var events;
+			try {
+				events = JSON.parse(request.responseText);
+			} catch(e) {
+				return retry();
 			}
-			window.setTimeout(poll, next);
+			var applied;
+			try {
+				applied = apply(events);
+			} catch(e) {
+				// Applied in part: the seq did not advance, and the lines come again.
+				return retry();
+			}
+			if(!applied)
+				return; // Reloading.
+			polling = false;
+			retryMillis = POLL_MILLIS;
+			schedule(POLL_MILLIS);
 		};
-		request.onerror = function() {
-			window.setTimeout(poll, ERROR_POLL_MILLIS);
-		};
+		request.onerror = retry;
+		request.ontimeout = retry;
 		request.send();
 	}
 
@@ -146,5 +209,10 @@
 	var autoRefresh = document.getElementById('freechat-auto-refresh');
 	if(autoRefresh)
 		autoRefresh.style.display = 'none';
-	window.setTimeout(poll, POLL_MILLIS);
+	// Back on the page: ask at once rather than at the end of the slow wait.
+	document.addEventListener('visibilitychange', function() {
+		if(!document.hidden && timer !== null)
+			schedule(0);
+	});
+	schedule(POLL_MILLIS);
 })();

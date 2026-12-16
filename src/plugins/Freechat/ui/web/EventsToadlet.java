@@ -11,8 +11,11 @@ import freenet.clients.http.ToadletContext;
 import freenet.clients.http.ToadletContextClosedException;
 import freenet.support.api.HTTPRequest;
 
-/** Serves the live updates of the room page, see {@link LiveUpdates}: GET only, full access. */
-final class EventsToadlet extends Toadlet {
+/**
+ * Serves the live updates of the room page, see {@link LiveUpdates}: GET only, full access.
+ * Public, as every toadlet: fred calls the methods of the toadlets by reflection.
+ */
+public final class EventsToadlet extends Toadlet {
 
 	private final LiveUpdates updates;
 
@@ -34,6 +37,9 @@ final class EventsToadlet extends Toadlet {
 				return request.getParam(name);
 			}
 		});
-		writeReply(ctx, 200, "application/json; charset=utf-8", "OK", json);
+		if(LiveUpdates.RETRY.equals(json))
+			writeReply(ctx, 503, "application/json; charset=utf-8", "Service Unavailable", json);
+		else
+			writeReply(ctx, 200, "application/json; charset=utf-8", "OK", json);
 	}
 }

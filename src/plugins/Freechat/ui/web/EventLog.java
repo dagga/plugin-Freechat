@@ -5,8 +5,11 @@ package plugins.Freechat.ui.web;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -26,7 +29,8 @@ import plugins.Freechat.protocol.RoomName;
  * keeps them in memory, from the time it starts, at most {@link #MAX_NOTICES} per room.
  *
  * It also keeps, per room, the last {@link #MAX_ENTRIES} events which change its log, with their
- * seqs, for the live updates of the room page: {@link #getUpdates(RoomName, long)}.
+ * seqs, for the live updates of the room page: {@link #getUpdates(RoomName, long, long)}, and
+ * the renames of members, which change the names shown in every room.
  *
  * It is a {@link ChatListener}, called on the service's event thread: each event only adds to
  * the lists under the lock, and returns. The pages read them from fred's threads.
@@ -47,21 +51,31 @@ final class EventLog implements ChatListener {
 	/** The most entries kept per room for the live updates. */
 	static final int MAX_ENTRIES = 300;
 
-	/** An event which changes the log of a room: a message added or updated, or a notice. */
+	/**
+	 * An event which changes the log of a room: a message added or updated, or a notice; or a
+	 * member renamed, whose name changes wherever it is shown.
+	 */
 	static final class Entry {
 		final long seq;
-		/** The message added or updated, or null for a notice. */
+		/** The message added or updated, or null. */
 		final ChatMessage message;
 		/** Whether the message was updated, rather than added. */
 		final boolean update;
-		/** The notice, or null for a message. */
+		/** The notice, or null. */
 		final Notice notice;
+		/** The member renamed, with its new name, or null. */
+		final ChatMember renamed;
 
 		Entry(long seq, ChatMessage message, boolean update, Notice notice) {
+			this(seq, message, update, notice, null);
+		}
+
+		Entry(long seq, ChatMessage message, boolean update, Notice notice, ChatMember renamed) {
 			this.seq = seq;
 			this.message = message;
 			this.update = update;
 			this.notice = notice;
+			this.renamed = renamed;
 		}
 	}
 
@@ -91,11 +105,23 @@ final class EventLog implements ChatListener {
 	private final Deque<Notice> statusWindow = new ArrayDeque<Notice>();
 	private long lastSeq = 0;
 	private final Map<RoomName, Deque<Entry>> entries = new HashMap<RoomName, Deque<Entry>>();
+	/** The renames, for every room, at most {@link #MAX_ENTRIES}. */
+	private final Deque<Entry> renames = new ArrayDeque<Entry>();
+	/** The highest seq of a rename dropped. */
+	private long renameResetSeq = 0;
+	/**
+	 * The rooms left, and not joined again: a message updated after the part, such as one which
+	 * failed with ROOM_LEFT, has no page to go to.
+	 */
+	private final Set<RoomName> left = new HashSet<RoomName>();
 	/** Per room, the highest seq of an entry dropped, or of the last join or part. */
 	private final Map<RoomName, Long> resetSeqs = new HashMap<RoomName, Long>();
 	/** The seq before the first event heard, or -1 before it: earlier events were missed. */
 	private long startSeq = -1;
-	/** The seq of the last event after which every page must reload, e.g. the ignore list. */
+	/**
+	 * The seq of the last event after which every page must reload: the ignore list, the status,
+	 * which the box at the top of the page shows, or the joined rooms, which it lists.
+	 */
 	private long reloadSeq = 0;
 	/** The time of the latest topic shown per room, to tell an earlier topic shown again. */
 	private final Map<RoomName, Long> topicTimes = new HashMap<RoomName, Long>();
@@ -123,14 +149,19 @@ final class EventLog implements ChatListener {
 	/**
 	 * @param after The seq of the events which the page shows: that of its view, or of its last
 	 *     update.
-	 * @return What changed in the log of the room after that seq, or that the page must reload:
-	 *     events were dropped or missed, the room was left or joined again, or an event changes
-	 *     what the whole log shows, such as the ignore list.
+	 * @param serviceSeq The seq of the last event of the service, from a status taken now: if
+	 *     this log heard no event yet, but the service had some after the page's seq, they
+	 *     happened before this log listened.
+	 * @return What changed in the log of the room after that seq, oldest first, the renames
+	 *     included, or that the page must reload: events were dropped or missed, the room was
+	 *     left or joined again, or an event changes what the whole page shows, such as the
+	 *     ignore list.
 	 */
-	synchronized Updates getUpdates(RoomName room, long after) {
+	synchronized Updates getUpdates(RoomName room, long after, long serviceSeq) {
 		Long reset = resetSeqs.get(room);
-		if((startSeq >= 0 && after < startSeq) || reloadSeq > after
-				|| (reset != null && reset > after))
+		boolean missed = startSeq >= 0 ? after < startSeq : serviceSeq > after;
+		if(missed || reloadSeq > after || (reset != null && reset > after)
+				|| renameResetSeq > after)
 			return new Updates(true, lastSeq, new ArrayList<Entry>());
 		List<Entry> result = new ArrayList<Entry>();
 		Deque<Entry> list = entries.get(room);
@@ -140,10 +171,21 @@ final class EventLog implements ChatListener {
 					result.add(entry);
 			}
 		}
+		for(Entry entry : renames) {
+			if(entry.seq > after)
+				result.add(entry);
+		}
+		Collections.sort(result, new Comparator<Entry>() {
+			@Override public int compare(Entry a, Entry b) {
+				return Long.compare(a.seq, b.seq);
+			}
+		});
 		return new Updates(false, Math.max(after, lastSeq), result);
 	}
 
 	private void addEntry(RoomName room, Entry entry) {
+		if(left.contains(room))
+			return;
 		Deque<Entry> list = entries.get(room);
 		if(list == null)
 			entries.put(room, list = new ArrayDeque<Entry>());
@@ -207,8 +249,12 @@ final class EventLog implements ChatListener {
 		add(seq, room, Notice.Type.LEFT, member, departure, null, null);
 	}
 
-	@Override public void memberRenamed(long seq, ChatMember previous, ChatMember member) {
+	@Override public synchronized void memberRenamed(long seq, ChatMember previous,
+			ChatMember member) {
 		seen(seq);
+		renames.addLast(new Entry(seq, null, false, null, member));
+		while(renames.size() > MAX_ENTRIES)
+			renameResetSeq = renames.removeFirst().seq;
 	}
 
 	@Override public synchronized void messageAdded(long seq, ChatMessage message) {
@@ -248,7 +294,9 @@ final class EventLog implements ChatListener {
 		seen(seq);
 		rooms.put(room, new ArrayDeque<Notice>());
 		entries.remove(room);
+		left.remove(room);
 		reset(room, seq);
+		reloadSeq = seq; // Every page lists the joined rooms.
 		topicTimes.remove(room);
 	}
 
@@ -256,7 +304,9 @@ final class EventLog implements ChatListener {
 		seen(seq);
 		rooms.remove(room);
 		entries.remove(room);
+		left.add(room);
 		reset(room, seq);
+		reloadSeq = seq;
 		topicTimes.remove(room);
 	}
 
@@ -269,8 +319,10 @@ final class EventLog implements ChatListener {
 			seen(seq);
 	}
 
-	@Override public void statusChanged(long seq, ChatStatus status) {
+	/** The box at the top of the page shows the status: the page reloads. */
+	@Override public synchronized void statusChanged(long seq, ChatStatus status) {
 		seen(seq);
+		reloadSeq = seq;
 	}
 
 	/** The messages of the ignored members must be hidden, those of others shown again. */
