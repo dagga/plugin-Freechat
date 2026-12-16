@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.After;
 import org.junit.Test;
@@ -111,27 +112,121 @@ public final class SingleThreadExecutorTest {
 		assertFalse(ran.get());
 	}
 
-	@Test public void refusesJobsAfterShutdown() throws InterruptedException {
+	@Test public void shutdownDropsPendingJobsAndRefusesNewOnes() throws InterruptedException {
 		final AtomicBoolean ran = new AtomicBoolean(false);
-		Cancellable delayed = executor.schedule(new Runnable() {
+		Runnable mark = new Runnable() {
 			@Override public void run() {
 				ran.set(true);
 			}
-		}, 100);
-		executor.shutdown();
+		};
+		final CountDownLatch running = new CountDownLatch(1);
+		final CountDownLatch release = new CountDownLatch(1);
 		executor.execute(new Runnable() {
 			@Override public void run() {
-				ran.set(true);
+				running.countDown();
+				try {
+					release.await();
+				} catch(InterruptedException e) {
+					throw new RuntimeException(e);
+				}
 			}
 		});
-		executor.schedule(new Runnable() {
+		assertTrue(running.await(10, TimeUnit.SECONDS));
+		executor.execute(mark); // Queued behind the running job.
+		executor.schedule(mark, 50);
+		Thread releaser = new Thread() {
 			@Override public void run() {
-				ran.set(true);
+				try {
+					Thread.sleep(200);
+				} catch(InterruptedException e) {
+					throw new RuntimeException(e);
+				}
+				release.countDown();
 			}
-		}, 0).cancel();
-		delayed.cancel();
+		};
+		releaser.start();
+		executor.shutdown();
+		executor.execute(mark);
+		executor.schedule(mark, 0);
 		Thread.sleep(300);
 		assertFalse(ran.get());
+		releaser.join();
+	}
+
+	@Test public void shutdownWaitsForTheRunningJobWithoutInterruptingIt()
+			throws InterruptedException {
+		final CountDownLatch running = new CountDownLatch(1);
+		final AtomicBoolean finished = new AtomicBoolean(false);
+		final AtomicBoolean interrupted = new AtomicBoolean(false);
+		executor.execute(new Runnable() {
+			@Override public void run() {
+				running.countDown();
+				long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(300);
+				while(System.nanoTime() < end)
+					if(Thread.currentThread().isInterrupted())
+						interrupted.set(true);
+				finished.set(true);
+			}
+		});
+		assertTrue(running.await(10, TimeUnit.SECONDS));
+		executor.shutdown();
+		assertTrue(finished.get());
+		assertFalse(interrupted.get());
+	}
+
+	@Test public void shutdownFromAJobDoesNotWaitForItself() throws InterruptedException {
+		final CountDownLatch done = new CountDownLatch(1);
+		final AtomicBoolean ran = new AtomicBoolean(false);
+		executor.execute(new Runnable() {
+			@Override public void run() {
+				executor.execute(new Runnable() {
+					@Override public void run() {
+						ran.set(true);
+					}
+				});
+				executor.shutdown();
+				done.countDown();
+			}
+		});
+		assertTrue(done.await(5, TimeUnit.SECONDS));
+		Thread.sleep(100);
+		assertFalse(ran.get());
+	}
+
+	@Test public void knowsItsThread() throws InterruptedException {
+		final AtomicBoolean inJob = new AtomicBoolean(false);
+		final CountDownLatch done = new CountDownLatch(1);
+		executor.execute(new Runnable() {
+			@Override public void run() {
+				inJob.set(executor.isEngineThread());
+				done.countDown();
+			}
+		});
+		assertTrue(done.await(10, TimeUnit.SECONDS));
+		assertTrue(inJob.get());
+		assertFalse(executor.isEngineThread());
+	}
+
+	@Test public void runsAtNormalPriorityWhoeverStartsIt() throws InterruptedException {
+		final AtomicReference<Integer> priority = new AtomicReference<Integer>();
+		Thread low = new Thread() {
+			@Override public void run() {
+				executor.execute(new Runnable() {
+					@Override public void run() {
+						priority.set(Thread.currentThread().getPriority());
+					}
+				});
+			}
+		};
+		low.setPriority(Thread.MIN_PRIORITY);
+		low.start();
+		low.join();
+		waitForQueue();
+		assertEquals(Thread.NORM_PRIORITY, (int) priority.get());
+	}
+
+	@Test(expected = NullPointerException.class) public void refusesANullJob() {
+		executor.execute(null);
 	}
 
 	@Test(expected = IllegalArgumentException.class) public void refusesANegativeDelay() {
