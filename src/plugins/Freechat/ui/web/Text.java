@@ -7,6 +7,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Properties;
 
 /**
@@ -47,28 +49,52 @@ final class Text {
 	 *     shows where it is missing instead of breaking the page.
 	 */
 	static String get(String key, String... parameters) {
-		String text = TEXTS.getProperty(key);
-		if(text == null)
-			return key;
 		if(parameters.length % 2 != 0)
 			throw new IllegalArgumentException("Parameters come in pairs: " + key);
-		// One pass over the text: a value, such as a nickname, may itself contain "${...}",
-		// which must stay as it is.
-		StringBuilder result = new StringBuilder(text.length());
+		// The values are put in the parts of the text, which are not read again: a value, such
+		// as a nickname, may itself contain "${...}", which must stay as it is.
+		List<String> parts = parts(key);
+		StringBuilder result = new StringBuilder();
+		for(int i = 0; i < parts.size(); i++) {
+			String part = parts.get(i);
+			if(i % 2 == 0) {
+				result.append(part);
+			} else {
+				String value = parameter(part, parameters);
+				result.append(value != null ? value : "${" + part + "}");
+			}
+		}
+		return result.toString();
+	}
+
+	/**
+	 * @return The text of the key cut at its parameters: its pieces of text at the even indexes,
+	 *     and between them, at the odd indexes, the names of the parameters. A page puts each
+	 *     parameter in its own element this way, such as a name in a {@code <bdi>}. The key
+	 *     itself if it has no text.
+	 */
+	static List<String> parts(String key) {
+		String text = TEXTS.getProperty(key);
+		List<String> parts = new ArrayList<String>();
+		if(text == null) {
+			parts.add(key);
+			return parts;
+		}
 		int start = 0;
 		for(int open = text.indexOf("${"); open >= 0; open = text.indexOf("${", start)) {
 			int close = text.indexOf('}', open);
 			if(close < 0)
 				break;
-			result.append(text, start, open);
-			String value = parameter(text.substring(open + 2, close), parameters);
-			result.append(value != null ? value : text.substring(open, close + 1));
+			parts.add(text.substring(start, open));
+			parts.add(text.substring(open + 2, close));
 			start = close + 1;
 		}
-		return result.append(text.substring(start)).toString();
+		parts.add(text.substring(start));
+		return parts;
 	}
 
-	private static String parameter(String name, String[] parameters) {
+	/** @return The value of a parameter among the pairs, or null if it has none. */
+	static String parameter(String name, String[] parameters) {
 		for(int i = 0; i < parameters.length; i += 2) {
 			if(parameters[i].equals(name))
 				return parameters[i + 1];

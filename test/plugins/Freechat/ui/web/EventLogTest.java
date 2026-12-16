@@ -4,6 +4,7 @@
 package plugins.Freechat.ui.web;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import java.util.List;
@@ -11,6 +12,8 @@ import java.util.List;
 import org.junit.Test;
 
 import plugins.Freechat.chat.ChatListener;
+import plugins.Freechat.chat.ChatMember;
+import plugins.Freechat.chat.ChatTopic;
 import plugins.Freechat.chat.RoomView;
 
 public final class EventLogTest {
@@ -75,5 +78,39 @@ public final class EventLogTest {
 		web.log.addInfo(null, "hello");
 		assertEquals("hello", web.log.getNotices(null).get(0).getText());
 		assertTrue(web.log.getNotices(web.lobby).size() > 0);
+	}
+
+	@Test
+	public void testTopicBroughtBackByAnIgnoreIsNotAChange() {
+		web.service.simulateMemberJoined(web.lobby, WebFixture.BOB, "bob");
+		web.service.simulateMemberJoined(web.lobby, WebFixture.EVE, "eve");
+		web.service.simulateTopic(web.lobby, WebFixture.BOB, "Release 0.2");
+		web.service.simulateTopic(web.lobby, WebFixture.EVE, "Spam");
+		web.service.ignore(WebFixture.EVE);
+		List<Notice> notices = web.log.getNotices(web.lobby);
+		Notice last = notices.get(notices.size() - 1);
+		assertEquals(Notice.Type.TOPIC_NOW, last.getType());
+		assertEquals("The topic is now: Release 0.2 (set by bob|BOB1)",
+			RoomPageTest.text(LogLines.text(last, web.lobby)));
+
+		String text = RoomPageTest.text(web.lobbyPage());
+		assertTrue(text, text.contains("bob|BOB1 changed the topic to: Release 0.2"));
+		assertTrue(text, text.contains("The topic is now: Release 0.2 (set by bob|BOB1)"));
+		// The notices of an ignored member are hidden, as its messages.
+		assertFalse(text, text.contains("eve|EVE1 joined"));
+		assertFalse(text, text.contains("Spam"));
+	}
+
+	@Test
+	public void testOlderTopicIsNotAChange() {
+		ChatMember bob = new ChatMember(WebFixture.BOB, "bob", "bob|BOB1");
+		web.log.topicChanged(100, web.lobby, new ChatTopic(web.lobby, "new", bob, 2000));
+		web.log.topicChanged(101, web.lobby, new ChatTopic(web.lobby, "old", bob, 1000));
+		web.log.topicChanged(102, web.lobby, null);
+		List<Notice> notices = web.log.getNotices(web.lobby);
+		assertEquals(Notice.Type.TOPIC, notices.get(notices.size() - 3).getType());
+		assertEquals(Notice.Type.TOPIC_NOW, notices.get(notices.size() - 2).getType());
+		assertEquals("There is no topic now.", LogLines.text(notices.get(notices.size() - 1),
+			web.lobby));
 	}
 }

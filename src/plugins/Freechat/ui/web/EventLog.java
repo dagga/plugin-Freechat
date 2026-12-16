@@ -45,6 +45,13 @@ final class EventLog implements ChatListener {
 	private final Map<RoomName, Deque<Notice>> rooms = new HashMap<RoomName, Deque<Notice>>();
 	private final Deque<Notice> statusWindow = new ArrayDeque<Notice>();
 	private long lastSeq = 0;
+	/** The time of the latest topic shown per room, to tell an earlier topic shown again. */
+	private final Map<RoomName, Long> topicTimes = new HashMap<RoomName, Long>();
+	/**
+	 * The seq of the last ignoreListChanged, or of the topicChanged which followed it without
+	 * another event between: the topics which an ignore brings back.
+	 */
+	private long ignoreSeq = -1;
 
 	EventLog(Clock clock) {
 		this.clock = clock;
@@ -113,22 +120,39 @@ final class EventLog implements ChatListener {
 		seen(seq);
 	}
 
+	/**
+	 * A topic set by a member says so. A topic shown again, because the user ignored or
+	 * unignored a member, or one is no longer accepted, only says what the topic is now: its
+	 * member did not change it now. It is told by an event which follows ignoreListChanged, or
+	 * by a topic older than the one shown.
+	 */
 	@Override public synchronized void topicChanged(long seq, RoomName room, ChatTopic topic) {
-		if(topic != null)
-			add(seq, room, Notice.Type.TOPIC, topic.getSetBy(), null, null, topic.getText());
-		else
-			seen(seq);
+		boolean afterIgnore = ignoreSeq >= 0 && seq == ignoreSeq + 1;
+		if(afterIgnore)
+			ignoreSeq = seq;
+		Long shown = topicTimes.get(room);
+		if(topic == null) {
+			topicTimes.remove(room);
+			add(seq, room, Notice.Type.TOPIC_NOW, null, null, null, null);
+			return;
+		}
+		topicTimes.put(room, topic.getTime());
+		boolean older = shown != null && topic.getTime() < shown;
+		add(seq, room, afterIgnore || older ? Notice.Type.TOPIC_NOW : Notice.Type.TOPIC,
+			topic.getSetBy(), null, null, topic.getText());
 	}
 
 	/** A room joined again starts with an empty log, as its messages do. */
 	@Override public synchronized void roomJoined(long seq, RoomName room) {
 		seen(seq);
 		rooms.put(room, new ArrayDeque<Notice>());
+		topicTimes.remove(room);
 	}
 
 	@Override public synchronized void roomLeft(long seq, RoomName room) {
 		seen(seq);
 		rooms.remove(room);
+		topicTimes.remove(room);
 	}
 
 	@Override public synchronized void ownPresenceChanged(long seq, RoomName room,
@@ -144,8 +168,9 @@ final class EventLog implements ChatListener {
 		seen(seq);
 	}
 
-	@Override public void ignoreListChanged(long seq, Set<ChatMember> ignored) {
+	@Override public synchronized void ignoreListChanged(long seq, Set<ChatMember> ignored) {
 		seen(seq);
+		ignoreSeq = seq;
 	}
 
 	@Override public void serviceStopping(long seq) {

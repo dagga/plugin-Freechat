@@ -8,6 +8,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 import freenet.support.HTMLNode;
 import plugins.Freechat.chat.ChatException;
@@ -89,18 +90,22 @@ final class RoomPage implements PageToadlet.Handler {
 			new String[] { "freechat-log", room.toString(), Long.toString(view.getEventSeq()),
 				Long.toString(view.getSession()) });
 		LogLines.add(logNode.addChild("div", "id", "freechat-lines"), view.getMessages(),
-			notices(room, view.getEventSeq()), room);
+			notices(room, view.getEventSeq(), status.getIgnored()), room);
 		input(main, room, auto);
 		presence(main.addChild("div", "id", "freechat-presence"), status, view);
 		members(layout.addChild("div", "id", "freechat-members"), status, view);
 		return new Page(title, content, auto ? AUTO_REFRESH_SECONDS : 0);
 	}
 
-	/** @return The notices to show with a view: those of its events, and the local ones. */
-	private List<Notice> notices(RoomName room, long eventSeq) {
+	/**
+	 * @return The notices to show with a view: those of its events, and the local ones; none of
+	 *     a member ignored, whose messages the view hides as well.
+	 */
+	private List<Notice> notices(RoomName room, long eventSeq, Set<ChatMember> ignored) {
 		List<Notice> notices = new ArrayList<Notice>();
 		for(Notice notice : log.getNotices(room)) {
-			if(notice.isLocal() || notice.getSeq() <= eventSeq)
+			boolean ofIgnored = notice.getMember() != null && ignored.contains(notice.getMember());
+			if((notice.isLocal() || notice.getSeq() <= eventSeq) && !ofIgnored)
 				notices.add(notice);
 		}
 		return notices;
@@ -158,10 +163,10 @@ final class RoomPage implements PageToadlet.Handler {
 		Html.hidden(form, WebInterface.ROOM, room.toString());
 		if(auto)
 			Html.hidden(form, Actions.AUTO, "1");
-		form.addChild("input", new String[] { "type", "name", "size", "autocomplete", "autofocus",
-				"title" },
-			new String[] { "text", Actions.LINE, "60", "off", "autofocus",
-				Text.get("Room.Input.Title") });
+		form.addChild("input", new String[] { "type", "name", "size", "maxlength", "autocomplete",
+				"autofocus", "dir", "title" },
+			new String[] { "text", Actions.LINE, "60", Integer.toString(Actions.MAX_LINE_CHARS),
+				"off", "autofocus", "auto", Text.get("Room.Input.Title") });
 		Html.submit(form, Text.get("Room.Send"));
 	}
 
