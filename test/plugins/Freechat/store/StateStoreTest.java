@@ -950,6 +950,100 @@ public final class StateStoreTest {
 	}
 
 	@Test
+	public void testHighestShownMessageNeverGoesBack() throws IOException {
+		StateStore store = open();
+		store.recordMemberEdition(ROOM, BOB, 5, T0);
+		assertEquals(KnownMember.NO_MESSAGE,
+			store.getKnownMember(ROOM, BOB).getHighestShownMessage());
+		store.recordShownMessage(ROOM, BOB, 0);
+		assertEquals(0, store.getKnownMember(ROOM, BOB).getHighestShownMessage());
+		store.recordShownMessage(ROOM, BOB, 41);
+		store.recordShownMessage(ROOM, BOB, 40);
+		assertEquals(new KnownMember(5, T0, 41), store.getKnownMember(ROOM, BOB));
+		// A new edition keeps it.
+		store.recordMemberEdition(ROOM, BOB, 6, T0 + MINUTE);
+		assertEquals(new KnownMember(6, T0 + MINUTE, 41), store.getKnownMember(ROOM, BOB));
+		// It is per room.
+		store.recordMemberEdition(OTHER_ROOM, BOB, 1, T0);
+		assertEquals(KnownMember.NO_MESSAGE,
+			store.getKnownMember(OTHER_ROOM, BOB).getHighestShownMessage());
+		assertTrue(store.flushMembers());
+
+		StateStore reloaded = open();
+		assertEquals(new KnownMember(6, T0 + MINUTE, 41), reloaded.getKnownMember(ROOM, BOB));
+		assertEquals(new KnownMember(1, T0), reloaded.getKnownMember(OTHER_ROOM, BOB));
+		reloaded.recordShownMessage(ROOM, BOB, 3);
+		assertFalse(reloaded.flushMembers());
+		reloaded.recordShownMessage(ROOM, BOB, 42);
+		assertTrue(reloaded.flushMembers());
+		assertEquals(42, open().getKnownMember(ROOM, BOB).getHighestShownMessage());
+	}
+
+	@Test
+	public void testShownMessageOfAnUnknownMemberIsRefused() throws IOException {
+		StateStore store = open();
+		try {
+			store.recordShownMessage(ROOM, BOB, 0);
+			fail();
+		} catch(IllegalStateException e) {
+			// Expected: the edition must be recorded first.
+		}
+		store.recordMemberEdition(ROOM, BOB, 0, T0);
+		try {
+			store.recordShownMessage(ROOM, BOB, -1);
+			fail();
+		} catch(IllegalArgumentException e) {
+			// Expected.
+		}
+		try {
+			new KnownMember(0, T0, -2);
+			fail();
+		} catch(IllegalArgumentException e) {
+			// Expected.
+		}
+		assertEquals(new KnownMember(0, T0), store.getKnownMember(ROOM, BOB));
+		assertNull(store.getKnownMember(ROOM, CAROL));
+	}
+
+	/** A damaged members file is set aside and read as empty, see
+	 *  {@link #testDamagedMembersAreOnlyLost()}. */
+	@Test
+	public void testInvalidShownMessagesAreRefusedOnLoad() throws IOException {
+		StateStore store = open();
+		store.recordMemberEdition(ROOM, BOB, 1, T0);
+		store.recordShownMessage(ROOM, BOB, 3);
+		store.close();
+		StateFile file = new StateFile(directory, StateStore.MEMBERS_FILE_NAME, false);
+		byte[] valid = Files.readAllBytes(membersFile().toPath());
+		int corrupt = 0;
+		for(String value : new String[] { "-1", "-2", "x", "" }) {
+			Files.write(membersFile().toPath(), valid);
+			assertEquals(3, open().getKnownMember(ROOM, BOB).getHighestShownMessage());
+			SimpleFieldSet invalid = StateFile.parse(membersFile());
+			invalid.putOverwrite("Room.0.Member.0.HighestShownMessage", value);
+			file.write(invalid);
+			assertTrue(value, open().getKnownMembers(ROOM).isEmpty());
+			assertEquals(value, ++corrupt, countCorruptFiles(StateStore.MEMBERS_FILE_NAME));
+		}
+	}
+
+	@Test
+	public void testPruningForgetsTheShownMessagesWithTheMember() throws IOException {
+		StateStore store = open();
+		long now = T0 + 40 * DAY;
+		store.recordMemberEdition(ROOM, BOB, 1, now - 31 * DAY);
+		store.recordShownMessage(ROOM, BOB, 9);
+		store.recordMemberEdition(ROOM, CAROL, 1, now - 29 * DAY);
+		store.recordShownMessage(ROOM, CAROL, 7);
+		assertEquals(1, store.pruneKnownMembers(now));
+		assertNull(store.getKnownMember(ROOM, BOB));
+		store.close();
+		StateStore reloaded = open();
+		assertNull(reloaded.getKnownMember(ROOM, BOB));
+		assertEquals(7, reloaded.getKnownMember(ROOM, CAROL).getHighestShownMessage());
+	}
+
+	@Test
 	public void testPruningForgetsMembersAfter30Days() throws IOException {
 		StateStore store = open();
 		long now = T0 + 40 * DAY;

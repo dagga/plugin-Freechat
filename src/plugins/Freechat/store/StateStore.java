@@ -34,7 +34,9 @@ import freenet.support.SimpleFieldSet;
  *     edition inserted, and the last messages published, which the next editions repeat;</li>
  * <li>for each own identity and room joined: the topic which the identity set, which every
  *     later edition repeats (section 5);</li>
- * <li>for each room, the members whose editions the node received (section 6.1);</li>
+ * <li>for each room, the members whose editions the node received (section 6.1), with the
+ *     highest message number shown of each, so that the messages which their next editions
+ *     repeat are not shown again (section 4.3);</li>
  * <li>the local ignore list, never published (section 2).</li>
  * </ul>
  *
@@ -56,7 +58,8 @@ import freenet.support.SimpleFieldSet;
  *     completes while an insert of the previous identity is in flight, and its time moves later
  *     if such an insert ends after the switch was requested.</li>
  * <li>Each edition received from a member is passed to
- *     {@link #recordMemberEdition(String, String, long, long)}.</li>
+ *     {@link #recordMemberEdition(String, String, long, long)}, then the highest message number
+ *     shown of it to {@link #recordShownMessage(String, String, long)}.</li>
  * <li>Periodically: {@link #completeSwitchIfDue(long)} (every few seconds, during a switch),
  *     {@link #flushMembers()} (every {@link #MEMBERS_FLUSH_INTERVAL}) and
  *     {@link #pruneKnownMembers(long)} (at startup and daily). {@link #close()} at shutdown.</li>
@@ -107,6 +110,7 @@ import freenet.support.SimpleFieldSet;
  * Room.&lt;r&gt;.Member.&lt;i&gt;.Identity=&lt;ID&gt;
  * Room.&lt;r&gt;.Member.&lt;i&gt;.Edition=&lt;n&gt;
  * Room.&lt;r&gt;.Member.&lt;i&gt;.Received=&lt;ms&gt;
+ * Room.&lt;r&gt;.Member.&lt;i&gt;.HighestShownMessage=&lt;n&gt;
  * End
  * CRC32=&lt;checksum&gt;
  * </pre></li>
@@ -643,11 +647,42 @@ public final class StateStore implements Closeable {
 			KnownMember old = roomMembers.get(identity);
 			KnownMember updated = old == null ? received
 				: new KnownMember(Math.max(old.getLastEdition(), edition),
-					Math.max(old.getLastReceivedTime(), receivedTime));
+					Math.max(old.getLastReceivedTime(), receivedTime),
+					old.getHighestShownMessage());
 			if(!updated.equals(old)) {
 				roomMembers.put(identity, updated);
 				membersDirty = true;
 			}
+		}
+	}
+
+	/**
+	 * Records that a message of a member was shown in a room, so that the node does not show it
+	 * again when the next editions repeat it, even after a restart (protocol, section 4.3). The
+	 * number only grows: see {@link KnownMember#getHighestShownMessage()}. It is written by the
+	 * next {@link #flushMembers()}, and forgotten with the member by
+	 * {@link #pruneKnownMembers(long)}.
+	 *
+	 * @param number The number of the message, or the highest of several shown at once.
+	 * @throws IllegalStateException If the member is not known in the room: the edition which
+	 *     held the message must be passed to
+	 *     {@link #recordMemberEdition(String, String, long, long)} first.
+	 */
+	public void recordShownMessage(String room, String identity, long number) {
+		checkValue("room", room, false);
+		checkValue("identity", identity, false);
+		if(number < 0)
+			throw new IllegalArgumentException("Negative message number: " + number);
+		synchronized(membersLock) {
+			Map<String, KnownMember> roomMembers = members.get(room);
+			KnownMember old = roomMembers == null ? null : roomMembers.get(identity);
+			if(old == null)
+				throw new IllegalStateException(identity + " is not known in " + room);
+			if(number <= old.getHighestShownMessage())
+				return;
+			roomMembers.put(identity, new KnownMember(old.getLastEdition(),
+				old.getLastReceivedTime(), number));
+			membersDirty = true;
 		}
 	}
 
@@ -1085,6 +1120,9 @@ public final class StateStore implements Closeable {
 				fs.putSingle(prefix + "Identity", member.getKey());
 				fs.put(prefix + "Edition", member.getValue().getLastEdition());
 				fs.put(prefix + "Received", member.getValue().getLastReceivedTime());
+				if(member.getValue().getHighestShownMessage() != KnownMember.NO_MESSAGE)
+					fs.put(prefix + "HighestShownMessage",
+						member.getValue().getHighestShownMessage());
 			}
 		}
 		return fs;
@@ -1098,8 +1136,13 @@ public final class StateStore implements Closeable {
 		for(SimpleFieldSet room : getSubsets(fs, "Room")) {
 			TreeMap<String, KnownMember> roomMembers = new TreeMap<String, KnownMember>();
 			for(SimpleFieldSet member : getSubsets(room, "Member")) {
-				roomMembers.put(getValue(member, "Identity"),
-					new KnownMember(getLong(member, "Edition"), getLong(member, "Received")));
+				String identity = getValue(member, "Identity");
+				String shown = member.get("HighestShownMessage");
+				KnownMember known = new KnownMember(getLong(member, "Edition"),
+					getLong(member, "Received"), shown == null ? KnownMember.NO_MESSAGE
+						: parseLong("HighestShownMessage", shown));
+				if(roomMembers.put(identity, known) != null)
+					throw new IOException("Twice the same member: " + identity);
 			}
 			if(members.put(getValue(room, "Name"), roomMembers) != null)
 				throw new IOException("Twice the same room: " + getValue(room, "Name"));
