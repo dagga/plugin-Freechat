@@ -14,14 +14,28 @@ final class Page {
 	private final String title;
 	private final HTMLNode content;
 	private final int refreshSeconds;
+	private final boolean script;
 
 	/**
 	 * @param refreshSeconds After how many seconds the browser reloads the page, or 0 never.
 	 */
 	Page(String title, HTMLNode content, int refreshSeconds) {
+		this(title, content, refreshSeconds, false);
+	}
+
+	/**
+	 * @param script Whether the page uses the script of live updates, which the node includes
+	 *     only if its settings allow scripts in its web interface.
+	 */
+	Page(String title, HTMLNode content, int refreshSeconds, boolean script) {
 		this.title = title;
 		this.content = content;
 		this.refreshSeconds = refreshSeconds;
+		this.script = script;
+	}
+
+	boolean hasScript() {
+		return script;
 	}
 
 	String getTitle() {

@@ -84,17 +84,20 @@ final class RoomPage implements PageToadlet.Handler {
 		HTMLNode layout = content.addChild("div", "id", "freechat-room");
 		rooms(layout.addChild("div", "id", "freechat-rooms"), joined, room, auto);
 		HTMLNode main = layout.addChild("div", "id", "freechat-main");
-		topic(main.addChild("div", "id", "freechat-topic"), view.getTopic(), room, auto);
+		HTMLNode header = main.addChild("div", "id", "freechat-header");
+		topic(header.addChild("span", "id", "freechat-topic"), view.getTopic());
+		header.addChild("#", " ");
+		reloadLinks(header, room, auto);
 		HTMLNode logNode = main.addChild("div",
-			new String[] { "id", "data-room", "data-seq", "data-session" },
+			new String[] { "id", "data-room", "data-seq", "data-session", "data-events" },
 			new String[] { "freechat-log", room.toString(), Long.toString(view.getEventSeq()),
-				Long.toString(view.getSession()) });
+				Long.toString(view.getSession()), WebInterface.EVENTS_PATH });
 		LogLines.add(logNode.addChild("div", "id", "freechat-lines"), view.getMessages(),
 			notices(room, view.getEventSeq()), room);
 		input(main, room, auto);
 		presence(main.addChild("div", "id", "freechat-presence"), status, view);
 		members(layout.addChild("div", "id", "freechat-members"), status, view);
-		return new Page(title, content, auto ? AUTO_REFRESH_SECONDS : 0);
+		return new Page(title, content, auto ? AUTO_REFRESH_SECONDS : 0, true);
 	}
 
 	/** @return The notices to show with a view: those of its events, and the local ones. */
@@ -130,7 +133,8 @@ final class RoomPage implements PageToadlet.Handler {
 		parent.addChild("p").addChild("a", "href", WebInterface.PATH, Text.get("Room.JoinOther"));
 	}
 
-	private static void topic(HTMLNode parent, ChatTopic topic, RoomName room, boolean auto) {
+	/** The topic of the room, and who set it when. */
+	static void topic(HTMLNode parent, ChatTopic topic) {
 		if(topic == null || topic.getText().isEmpty()) {
 			parent.addChild("span", "class", "freechat-notopic", Text.get("Room.NoTopic"));
 		} else {
@@ -142,7 +146,9 @@ final class RoomPage implements PageToadlet.Handler {
 			by.addChild("#", " ");
 			Html.time(by, topic.getTime());
 		}
-		parent.addChild("#", " ");
+	}
+
+	private static void reloadLinks(HTMLNode parent, RoomName room, boolean auto) {
 		HTMLNode links = parent.addChild("span", "class", "freechat-reload");
 		links.addChild("a", "href", Actions.roomLocation(room, auto), Text.get("Room.Reload"));
 		links.addChild("#", " ");

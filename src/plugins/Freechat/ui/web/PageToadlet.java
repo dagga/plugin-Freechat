@@ -80,6 +80,12 @@ final class PageToadlet extends Toadlet {
 				new String[] { "refresh", Integer.toString(page.getRefreshSeconds()) });
 		}
 		node.getContentNode().addChild(page.getContent());
+		// Fred's Content-Security-Policy allows the node's own scripts only if JavaScript is
+		// enabled in the settings of fproxy: otherwise the script is not even included.
+		if(page.hasScript() && ctx.getContainer().isFProxyJavascriptEnabled()) {
+			node.getContentNode().addChild("script", new String[] { "type", "src" },
+				new String[] { "text/javascript", WebInterface.SCRIPT_PATH });
+		}
 		writeHTMLReply(ctx, 200, "OK", node.getOuterNode().generate());
 	}
 

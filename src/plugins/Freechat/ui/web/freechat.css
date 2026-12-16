@@ -48,7 +48,7 @@
 	min-width: 0;
 }
 
-#freechat-topic, #freechat-presence {
+#freechat-header, #freechat-presence {
 	padding: 0.3em 0.5em;
 	border-bottom: 1px solid rgba(128, 128, 128, 0.4);
 	overflow-wrap: anywhere;
@@ -80,6 +80,11 @@
 
 /* Nicknames and texts come from other members: a direction override must not reach beyond
  * them. */
+.freechat-reload {
+	float: right;
+	font-size: smaller;
+}
+
 .freechat-nick, .freechat-text, .freechat-topic-text {
 	unicode-bidi: isolate;
 }
