@@ -269,9 +269,9 @@ The load measurement (#6) will give the limit of members present per room, expec
 **Draft, not decided:** the design is in `doc/private-messages.md`, for #9. In short:
 
 - a member who accepts private messages publishes an X25519 key as the WoT property `Freechat.PMKey`;
-- two members derive a pair secret from their keys, without any exchange, and from it secret KSK slots for each direction: observers cannot tell who talks to whom;
-- each slot holds one encrypted block of 1024 bytes, with a ratchet for forward secrecy, and acknowledgements;
-- a first contact is announced by a `Knock` key in the room editions, random to everyone but its recipient. Section 4.2 would gain this key if the design is adopted;
-- the rules of section 7 apply: only the active identity publishes, the delay at startup and the insert delays apply, and times are rounded to the minute.
+- two members derive a pair secret from their keys, without any exchange, and from it a secret single-use KSK for each slot of each direction, with daily slot hints: third parties cannot tell who talks to whom;
+- each slot holds one encrypted block of 1024 bytes, keyed by a root chain that a ratchet moves forward for forward secrecy, with acknowledgements and recovery after an absence;
+- a first contact is announced by a `Knock` key in the room editions, random to everyone but its recipient. It starts a short probe, and the new contact stays an unacknowledged message request until the user accepts it. Section 4.2 would gain this key if the design is adopted;
+- the rules of section 7 apply: only the active identity reads and writes its channels, the delay at startup and the switch delay apply to both, and times are rounded to the minute.
 
 Until then, the IRC server refuses `PRIVMSG nick` with `531`, and the web interface refuses `/msg` and `/query`.
