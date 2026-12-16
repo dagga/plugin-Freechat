@@ -43,7 +43,10 @@ import plugins.Freechat.protocol.TextRules;
  * room the user joined, from any interface: the user stays in the rooms when the client
  * disconnects, since presence is tied to the node, not to the client (doc/protocol.md section
  * 7.1). JOIN and PART join and leave the room for good, for every interface. QUIT and a lost
- * connection leave nothing.
+ * connection leave nothing. Many clients send PART when a channel window is closed: that
+ * leaves the room for good. And clients which join their list of channels again when they
+ * reconnect join again the rooms left meanwhile from another interface. A JOIN right after a
+ * PART, as /cycle sends, joins the room again once it is left.
  *
  * When a channel opens, the client gets the topic (332, 333), the names (353, 366) and the
  * last messages of the room, at most {@link IrcServer.Limits#maxReplay}: if the client asked
@@ -120,6 +123,11 @@ final class IrcSession {
 		"Other members see the nickname of your Web of Trust identity,",
 		"not your IRC nickname. You stay in your rooms while the node",
 		"runs, even when no IRC client is connected.",
+		"",
+		"PART, which many clients send when a channel window is closed,",
+		"leaves the room for good, for every interface. A client which",
+		"joins its channels again when it reconnects also joins again",
+		"the rooms you left meanwhile from the web interface.",
 		"",
 		"What Freechat cannot hide:",
 		"- Source tracing: an attacker near your node, tracing where",
