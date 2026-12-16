@@ -1,6 +1,8 @@
 apply plugin: 'java'
 defaultTasks 'jar', 'test'
 sourceSets.main.java.srcDirs = ['src/']
+// The files of the web interface, its texts and its style sheet, lie next to their classes.
+sourceSets.main.resources { srcDirs = ['src/']; exclude '**/*.java' }
 sourceSets.test.java.srcDirs = ['test/']
 javadoc.enabled = false
 
