@@ -392,8 +392,13 @@ public final class Publisher {
 		}
 		state.rejoin = false;
 		if(state.unwrittenTopic != null) {
-			// The store dropped the topics of the room: the leaving edition still repeats it.
-			state.topic = toTopic(state.unwrittenTopic);
+			// The store dropped the topics of the room: the leaving edition still repeats it,
+			// with a time which never goes back, as the store would have kept it.
+			OwnTopic unwritten = state.unwrittenTopic;
+			long time = seconds(unwritten.getTime());
+			if(state.topic != null)
+				time = Math.max(time, state.topic.getTime());
+			state.topic = new Topic(unwritten.getText(), time);
 			state.unwrittenTopic = null;
 		}
 		if(!state.announced) {
@@ -1065,7 +1070,9 @@ public final class Publisher {
 		String room = state.room.toString();
 		try {
 			store.setOwnTopic(publishing, room, unwritten.getText(), unwritten.getTime());
-		} catch(IOException e) {
+		} catch(IOException | IllegalStateException e) {
+			// IllegalStateException: the store does not have the room as joined, which only a
+			// bug can cause; failing here keeps the timers and the callers going.
 			Logger.error(this, "Cannot record the topic in " + room + ", it will be written"
 				+ " again", e);
 			return false;
