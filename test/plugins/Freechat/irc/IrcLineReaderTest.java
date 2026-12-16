@@ -93,6 +93,30 @@ public final class IrcLineReaderTest {
 		assertNull(reader.readLine());
 	}
 
+	@Test public void readsOneByteAtATime() throws Exception {
+		// A character of 2 bytes, one of 4, and CR LF are all split between two reads.
+		final byte[] bytes = "PRIVMSG #a :\u00e9\ud83d\ude00\r\nPING x\r\n"
+			.getBytes(StandardCharsets.UTF_8);
+		InputStream in = new InputStream() {
+			private int position = 0;
+
+			@Override public int read() {
+				return position < bytes.length ? bytes[position++] & 0xff : -1;
+			}
+
+			@Override public int read(byte[] b, int off, int len) {
+				if(position >= bytes.length)
+					return -1;
+				b[off] = bytes[position++];
+				return 1;
+			}
+		};
+		IrcLineReader reader = new IrcLineReader(in);
+		assertEquals("PRIVMSG #a :\u00e9\ud83d\ude00", reader.readLine());
+		assertEquals("PING x", reader.readLine());
+		assertNull(reader.readLine());
+	}
+
 	@Test public void keepsThePartOfALineAcrossATimeout() throws Exception {
 		// Gives "PI", times out once, then gives "NG x\n".
 		InputStream in = new InputStream() {
