@@ -127,12 +127,12 @@ Only the active own identity publishes (section 7.2).
 | Event | Edition inserted |
 |---|---|
 | The user sends one or more messages | One edition, **2 to 8 s** after the first new message, at random. It holds every message sent during that delay. |
-| **Follow-up:** 20 to 30 s, at random, after an edition with new messages, if no other edition followed | One edition which repeats the last messages, with no new message. It catches a lost ULPR offer within about 30 s. |
-| The user joins the room | One edition with `Presence=here`, at once. |
-| The node starts, for each room the active identity was in | One edition with `Presence=here`, after a random delay of 0 to 5 min (section 7.1). |
-| The member is in the room and has published nothing for **10 min** ± 1 min (*initial*) | One presence edition. This goes on for as long as the node runs, even when no IRC client is connected (section 7.1). |
-| The user leaves the room explicitly | One edition with `Presence=leaving`. Nothing is published when the node or Freechat shuts down, nor when the user switches to another own identity: the member then expires after 25 min (section 7.2). |
-| The user sets the topic | One edition with `Topic` and `TopicTime`. Every later edition repeats them. |
+| **Follow-up:** 20 to 30 s, at random, after the insert of an edition with new messages succeeded, if no other edition followed | One edition which repeats the last messages, with no new message. It catches a lost ULPR offer within about 30 s. |
+| The user joins the room | One edition with `Presence=here`, at once. During the delay at startup, or while a switch of identity is pending, it waits for their end, as in the next row. |
+| The node starts, for each room the active identity was in | One edition with `Presence=here`, after a random delay of 0 to 5 min (section 7.1). The delay is drawn once per start, for all the rooms. The messages and the topic sent during the delay go into that edition. When a switch of identity ends (section 7.2), the new identity publishes this edition in each room at once, since the switch already ends with a random delay. |
+| The member is in the room and has published nothing for **10 min** ± 1 min (*initial*) since the insert of its last edition succeeded | One presence edition. This goes on for as long as the node runs, even when no IRC client is connected (section 7.1). |
+| The user leaves the room explicitly | One edition with `Presence=leaving`. Nothing is published when the node or Freechat shuts down, nor when the user switches to another own identity: the member then expires after 25 min (section 7.2). A part before the first edition of the member in the room since the node started or since the switch, for example during the delay at startup, publishes nothing either. |
+| The user sets the topic | One edition with `Topic` and `TopicTime`, 2 to 8 s after, at random, as for a message: it holds the messages sent during that delay. Every later edition repeats them. |
 
 ## 6. Reading
 
