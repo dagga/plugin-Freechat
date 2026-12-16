@@ -171,6 +171,7 @@ public final class ActionsTest {
 			Actions.LINE, "hi"));
 		assertEquals("/Freechat/", reply.getLocation());
 		assertFalse(web.service.calls.toString(), web.service.calls.toString().contains("hi"));
-		assertEquals(RoomName.parse("lobby"), web.service.getStatus().join().getJoinedRooms().get(0));
+		assertEquals(RoomName.parse("lobby"),
+			web.service.getStatus().join().getJoinedRooms().get(0));
 	}
 }
