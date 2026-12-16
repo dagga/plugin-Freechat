@@ -45,13 +45,18 @@ USK@<routing key>,<crypto key>,<extra>/freechat-<room>/<edition>
 
 ### 4.1 Encoding
 
-An edition is a text in UTF-8 made of lines `key=value`, separated by a line feed and ended by a line `End`. This is the format of fred's `SimpleFieldSet`, written without Base64 and without multiple values.
+An edition is a text in UTF-8 made of lines `key=value`, separated by a line feed and ended by a line `End`. This is the format of fred's `SimpleFieldSet`, written and read without Base64 and without multiple values. Reading without Base64 matters: a text which starts with `=` is written `Text==…`, which a reader with Base64 enabled would misread.
 
-- **Keys:** ASCII.
+- **Keys:** printable ASCII, without spaces: fred's `SimpleFieldSet` trims them. A key appears at most once.
 - **Values:** everything after the first `=`. A value never contains a line feed or a carriage return.
 - **Unknown keys:** a reader ignores them. A later minor change can therefore add keys.
+- **Strict format:** no carriage return, no empty line, no comment line starting with `#`, and nothing after the line `End`. The final line feed after `End` is optional. Numbers may have leading zeros, `Version` included, except the indices `<i>` and `<j>`.
 
 **Filling order.** When everything does not fit, an edition keeps, in this order: the fields which are always there, the topic, the new messages, the repeated messages, then the `Seen` entries.
+
+- **New messages:** the oldest first. The first one that does not fit, and every later one, wait for the next edition, so that their order is kept.
+- **Repeated messages:** the most recent first.
+- **Space left:** once a category stops, the next ones may still use the space left. A short repeated message or `Seen` entries may follow a new message that waited.
 
 **Size.** An edition is at most **1024 bytes before compression**. It then always fits in one SSK block (`SSKBlock.DATA_LENGTH`), whatever the compression. It is inserted as a single SSK: never through a redirect to a CHK.
 
@@ -63,15 +68,15 @@ An edition is a text in UTF-8 made of lines `key=value`, separated by a line fee
 | `Room` | always | The room name. It must equal the one of the key, otherwise the edition is invalid. |
 | `Time` | always | Time of the insert, in seconds since 1970-01-01 UTC, rounded down to the minute (section 7). |
 | `Presence` | always | `here`, or `leaving` when the member leaves the room. |
-| `Topic` | optional | The topic which the member sets, at most 200 bytes. |
-| `TopicTime` | with `Topic` | When the member set it, in seconds UTC, rounded down to the minute. |
+| `Topic` | optional | The topic which the member sets: at most 200 bytes, with the rules of section 4.4. An empty topic clears it. |
+| `TopicTime` | with `Topic` | When the member set it, in seconds UTC, rounded down to the minute. `Topic` and `TopicTime` always come together. |
 | `Seen.<j>` | optional, at most 8 | The ID of a member which the author's node sees present in the room (section 6.1). |
 | `Message.<i>.Number` | per message | The number of the message: see 4.3. |
 | `Message.<i>.Time` | per message | When the member sent it, in seconds UTC, rounded down to the minute. |
 | `Message.<i>.Text` | per message | The text: see 4.4. |
-| `Message.<i>.Action` | optional | `true` for an action, IRC `/me`. |
+| `Message.<i>.Action` | optional | `true` for an action, IRC `/me`, or `false`. |
 
-Within an edition, `<i>` counts the messages from 0, in the order of their `Number`.
+Within an edition, `<i>` counts the messages from 0 to *n* − 1 without gaps, in the order of their `Number`. The indices `<j>` of `Seen` may have gaps: a reader reads them in increasing order, keeps the first 8 valid entries, and ignores the duplicates.
 
 **Example:**
 
@@ -105,10 +110,11 @@ A reader drops a message whose `Number` it has already shown. Repeating messages
 ### 4.4 Text of a message
 
 - UTF-8, at most **400 bytes**.
-- No control character: the author's node removes the characters U+0000 to U+001F and U+007F, including the IRC colour and formatting codes.
+- No control character: the author's node removes the characters U+0000 to U+001F and U+007F. The IRC colour codes are removed with their parameters: `\x03` followed by a foreground colour and an optional background colour, and `\x04` followed by a hexadecimal colour. Otherwise the digits of the colour would stay in the text.
+- A text may be empty, for example an action without text.
 - An IRC CTCP `ACTION` becomes `Action=true`, without its `\x01` delimiters. No other CTCP is published.
 
-A longer line is split into several messages. With 400 bytes per text, an edition always has room for one new message, and also for one repeated message when it carries no topic.
+A longer line is split into several messages, without cutting a UTF-8 sequence. With 400 bytes per text, an edition always has room for one new message. A repeated message does not always fit beside it: two texts of 400 bytes with long numbers or a long room name exceed 1024 bytes. The repeated message is then left out.
 
 ## 5. Publishing
 
@@ -153,8 +159,10 @@ A request for an edition that does not exist yet fails at once. It leaves ULPR e
 - it is not a valid encoding (4.1);
 - its `Version` is not `1`;
 - its `Room` does not match its key;
-- a text breaks 4.4;
-- a `Seen` entry is not a valid identity ID: only that entry is ignored, not the edition;
+- a text or the topic breaks 4.4, or the topic is longer than 200 bytes;
+- `Topic` comes without `TopicTime`, or the reverse;
+- the indices `<i>` of the messages are not 0 to *n* − 1, or an `Action` is neither `true` nor `false`;
+- a `Seen` entry is not a valid identity ID, is a duplicate, or comes after 8 valid entries: only that entry is ignored, not the edition;
 - its message numbers are not increasing.
 
 A `Time` more than 10 min in the future is treated as the time of reception. A time which is not a multiple of 60 is rounded down.
