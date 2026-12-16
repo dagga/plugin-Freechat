@@ -151,6 +151,14 @@ public final class IrcLine {
 		return format(false, prefix, command, params);
 	}
 
+	/**
+	 * Formats a line as {@link #format} does, but always writes the last parameter after a
+	 * colon, even when it is one word: for the parameters which are a text, as clients expect.
+	 */
+	public static String formatTrailing(String prefix, String command, String... params) {
+		return format(true, prefix, command, params);
+	}
+
 	/** @param colon Whether the last parameter always gets its colon. */
 	private static String format(boolean colon, String prefix, String command,
 			String... params) {
