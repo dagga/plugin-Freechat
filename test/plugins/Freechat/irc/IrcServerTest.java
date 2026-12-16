@@ -10,6 +10,7 @@ import static org.junit.Assert.fail;
 
 import java.io.IOException;
 import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -104,6 +105,45 @@ public final class IrcServerTest {
 				return true;
 		}
 		return false;
+	}
+
+	@Test public void stopTellsTheClientsWhy() throws IOException {
+		start();
+		TestIrcClient registered = joined();
+		TestIrcClient unregistered = connect();
+		// Accepted, and not registered.
+		unregistered.send("CAP LS 302");
+		unregistered.expect(" CAP * LS ");
+		server.stop("Settings changed");
+		registered.expect("ERROR :Closing link: Settings changed");
+		registered.expectClosed();
+		unregistered.expect("ERROR :Closing link: Settings changed");
+		unregistered.expectClosed();
+	}
+
+	@Test public void failedStartFreesThePort() throws IOException {
+		int port;
+		try(ServerSocket probe = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+			port = probe.getLocalPort();
+		}
+		FakeChatService broken = new FakeChatService() {
+			@Override public synchronized void addListener(ChatListener listener) {
+				throw new IllegalStateException("No listener");
+			}
+		};
+		IrcServer failing = new IrcServer(broken, InetAddress.getLoopbackAddress(), port, null,
+			new IrcServer.Limits());
+		try {
+			failing.start();
+			fail();
+		} catch(IllegalStateException e) {
+			assertEquals("No listener", e.getMessage());
+		}
+		assertEquals(-1, failing.getPort());
+		try(ServerSocket again = new ServerSocket(port, 1, InetAddress.getLoopbackAddress())) {
+			assertEquals(port, again.getLocalPort());
+		}
+		failing.stop();
 	}
 
 	@Test public void registersWithTheWelcome() throws IOException {

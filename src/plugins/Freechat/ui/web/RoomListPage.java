@@ -70,7 +70,7 @@ final class RoomListPage implements PageToadlet.Handler {
 		Html.submit(form, Text.get("Rooms.Join"));
 		join.addChild("p", Text.get("Rooms.JoinHelp",
 			"max", Integer.toString(RoomName.MAX_LENGTH)));
-		IrcBox.add(content, ircStatus.get());
+		IrcBox.add(content, ircStatus.get(), true);
 		return new Page(title, content, 0);
 	}
 

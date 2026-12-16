@@ -3,6 +3,7 @@
  * http://www.gnu.org/ for further details of the GPL. */
 package plugins.Freechat.ui.web;
 
+import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.function.Supplier;
@@ -10,6 +11,7 @@ import java.util.function.Supplier;
 import plugins.Freechat.chat.FakeChatService;
 import plugins.Freechat.chat.RoomView;
 import plugins.Freechat.protocol.RoomName;
+import plugins.Freechat.ui.IrcSettings;
 import plugins.Freechat.ui.IrcStatus;
 
 /**
@@ -36,12 +38,30 @@ class WebFixture {
 	final RoomPage roomPage = new RoomPage(service, log, actions, PASSWORD);
 	/** What the plugin tells of its IRC server. */
 	IrcStatus irc = IrcStatus.running("127.0.0.1", 6667);
+	final Supplier<IrcStatus> ircStatus = new Supplier<IrcStatus>() {
+		@Override public IrcStatus get() {
+			return irc;
+		}
+	};
+	/** The settings of the IRC server, which the settings page changes. */
+	IrcSettings ircSettings = IrcSettings.DEFAULT;
+	/** What saving the settings throws, or null. */
+	IOException ircSettingsFailure = null;
+	final IrcSettingsControl ircSettingsControl = new IrcSettingsControl() {
+		@Override public IrcSettings getIrcSettings() {
+			return ircSettings;
+		}
+
+		@Override public void setIrcSettings(IrcSettings settings) throws IOException {
+			if(ircSettingsFailure != null)
+				throw ircSettingsFailure;
+			ircSettings = settings;
+		}
+	};
 	final RoomListPage roomListPage = new RoomListPage(service, log, actions, PASSWORD,
-		new Supplier<IrcStatus>() {
-			@Override public IrcStatus get() {
-				return irc;
-			}
-		});
+		ircStatus);
+	final SettingsPage settingsPage = new SettingsPage(log, actions, PASSWORD,
+		ircSettingsControl, ircStatus);
 	final IdentityPage identityPage = new IdentityPage(service, log, actions, PASSWORD,
 		new EventLog.Clock() {
 			@Override public long now() {
@@ -107,6 +127,19 @@ class WebFixture {
 	/** @return The page of the ignored members, with the members which the target matches. */
 	String ignoredPage(String target) {
 		return ignoredPage.get(form(Actions.TARGET, target)).getContent().generate();
+	}
+
+	String settingsPage() {
+		return settingsPage.get(form()).getContent().generate();
+	}
+
+	/** Posts the settings form with the right form password. */
+	Reply postSettings(String... pairs) {
+		String[] all = new String[pairs.length + 2];
+		all[0] = WebInterface.FORM_PASSWORD;
+		all[1] = PASSWORD;
+		System.arraycopy(pairs, 0, all, 2, pairs.length);
+		return settingsPage.post(form(all));
 	}
 
 	String roomListPage() {

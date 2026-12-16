@@ -66,6 +66,23 @@ public final class RoomListPageTest {
 	}
 
 	@Test
+	public void testIrcDisabledLinksToTheSettings() {
+		web.irc = IrcStatus.disabled();
+		String html = web.roomListPage();
+		assertTrue(html, html.contains("IRC server is off."));
+		assertTrue(html, html.contains("href=\"/Freechat/Settings\""));
+	}
+
+	@Test
+	public void testIrcSettingsProblem() {
+		web.irc = IrcStatus.disabled().withSettingsProblem("settings.sfs is damaged");
+		String html = web.roomListPage();
+		assertTrue(html, html.contains("infobox-warning"));
+		assertTrue(html, html.contains("The saved settings could not be read "
+			+ "(settings.sfs is damaged)"));
+	}
+
+	@Test
 	public void testIrcStopped() {
 		web.irc = IrcStatus.stopped();
 		assertTrue(web.roomListPage().contains("IRC server does not run."));

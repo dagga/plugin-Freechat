@@ -35,6 +35,8 @@ public final class WebInterface {
 	static final String IDENTITY_PATH = PATH + "Identity";
 	/** The page of the ignored members. */
 	static final String IGNORED_PATH = PATH + "Ignored";
+	/** The page of the settings. */
+	static final String SETTINGS_PATH = PATH + "Settings";
 	/** The live updates of the room page, see {@link LiveUpdates}. */
 	static final String EVENTS_PATH = PATH + "Events";
 	/** The prefix of the static files. */
@@ -51,6 +53,7 @@ public final class WebInterface {
 	private final PluginRespirator pluginRespirator;
 	private final ChatService service;
 	private final Supplier<IrcStatus> ircStatus;
+	private final IrcSettingsControl ircSettings;
 	/** The log of the pages registered, new at each {@link #register()}: see there. */
 	private EventLog log;
 	private Toadlet[] toadlets;
@@ -75,14 +78,17 @@ public final class WebInterface {
 	/**
 	 * @param ircStatus How the local IRC server runs now. It must answer at once: the pages ask
 	 *     it each time they are shown.
+	 * @param ircSettings The settings of the IRC server, which the settings page changes.
 	 */
 	public WebInterface(PluginRespirator pluginRespirator, ChatService service,
-			Supplier<IrcStatus> ircStatus) {
-		if(pluginRespirator == null || service == null || ircStatus == null)
+			Supplier<IrcStatus> ircStatus, IrcSettingsControl ircSettings) {
+		if(pluginRespirator == null || service == null || ircStatus == null
+				|| ircSettings == null)
 			throw new NullPointerException();
 		this.pluginRespirator = pluginRespirator;
 		this.service = service;
 		this.ircStatus = ircStatus;
+		this.ircSettings = ircSettings;
 	}
 
 	/** Adds the pages and the menu to the node's web interface. */
@@ -103,6 +109,8 @@ public final class WebInterface {
 			new IdentityPage(service, log, actions, formPassword, CLOCK), null);
 		PageToadlet ignored = new PageToadlet(IGNORED_PATH,
 			new IgnoredPage(service, log, actions, formPassword), null);
+		PageToadlet settings = new PageToadlet(SETTINGS_PATH,
+			new SettingsPage(log, actions, formPassword, ircSettings, ircStatus), null);
 		Map<String, String> files = new LinkedHashMap<String, String>();
 		files.put("freechat.css", "text/css; charset=utf-8");
 		files.put("freechat.js", "text/javascript; charset=utf-8");
@@ -120,10 +128,12 @@ public final class WebInterface {
 			"Freechat.Menu.Identity.Title", true, null, MENU_TEXTS);
 		container.register(ignored, MENU, IGNORED_PATH, true, "Freechat.Menu.Ignored",
 			"Freechat.Menu.Ignored.Title", true, null, MENU_TEXTS);
+		container.register(settings, MENU, SETTINGS_PATH, true, "Freechat.Menu.Settings",
+			"Freechat.Menu.Settings.Title", true, null, MENU_TEXTS);
 		container.register(room, null, ROOM_PATH, true, true);
 		container.register(statics, null, STATIC_PATH, true, true);
 		container.register(events, null, EVENTS_PATH, true, true);
-		toadlets = new Toadlet[] { rooms, identity, ignored, room, statics, events };
+		toadlets = new Toadlet[] { rooms, identity, ignored, settings, room, statics, events };
 		service.addListener(log);
 	}
 
