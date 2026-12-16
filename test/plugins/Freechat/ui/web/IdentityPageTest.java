@@ -64,7 +64,7 @@ public final class IdentityPageTest {
 			Actions.CONFIRM, "1");
 		ChatStatus status = status();
 		web.now = status.getSwitchTime() - 10 * 60000 - 1;
-		String html = web.identityPage();
+		String html = web.identityPage().replace("\u2068", "").replace("\u2069", "");
 		String text = RoomPageTest.text(html);
 		assertTrue(text, text.contains("Switching from me|OWN1 to other|OTH1"));
 		assertTrue(text, text.contains("in about 11 min"));
