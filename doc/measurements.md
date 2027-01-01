@@ -1,6 +1,6 @@
 # Measurements on the real network
 
-**Status:** the short run of issue #5 (latency) was made on 2027-01-01, see section 8. The long runs of #5 and those of #6 (load of a room with 10 to 30 members) are prepared, not run. Every run inserts from a real node, so **each one needs the user's approval first**.
+**Status:** two short runs of issue #5 (latency) were made on 2027-01-01, see section 8: the two variants, then the local checks. The long runs of #5 and those of #6 (load of a room with 10 to 30 members) are prepared, not run. Every run inserts from a real node, so **each one needs the user's approval first**.
 
 The tool is in `tools/measure/`. It is never part of `Freechat.jar`.
 
@@ -86,7 +86,7 @@ measure latency $A --streams=20s:15,2m:8,12m:2x4 --overlap --look-ahead --no-loc
 
 It compares the two variants in an active room, with 15 and 8 messages each. It gives only 8 messages after a silence per variant, none after 90 min, and too few for a p99 or for the rate of losses: the criteria of section 6 need the long run below. Messages sent in the last 20 min before a stop may stay "open".
 
-**Local checks, next run.** Since this run, the plugin looks for the next edition in the datastore every 3 to 5 s between two requests (section 6 of `protocol.md`), and so does the tool, unless `--no-local-checks` is given. These looks send nothing, and the limits do not count them. To measure the gain, run variant P with and without them at the same time. **Not approved yet:**
+**Local checks.** Since this run, the plugin looks for the next edition in the datastore every 3 to 5 s between two requests (section 6 of `protocol.md`), and so does the tool, unless `--no-local-checks` is given. These looks send nothing, and the limits do not count them. To measure the gain, variant P was run with and without them at the same time. Made on 2027-01-01 too (section 8); another run needs a new approval:
 
 ```
 measure latency $A --streams=20s:15,2m:8,12m:2x4 --no-local-checks \
@@ -226,7 +226,48 @@ With 8 or 15 messages, one message is 7 to 13 % of a row: the differences betwee
 - **H3:** 57 of the 602 requests, about 1 in 10, ended with code 30, most of them at once: they did not leave the node. Most of the unsuccessful ones were real requests (code 13).
 - **Code 15** (overload) ended 5 % of the requests, after about 24 s. It happens even at this low load: to watch in #6.
 
-**Done since:** the plugin looks for the next edition in the local datastore only, every 3 to 5 s between two normal rounds. It sends nothing on the network, and should show an edition soon after it arrives. **The gain is not measured yet** (section 3, "Local checks, next run"). Until then, there is no reason to overlap the inserts or to look ahead.
+**Done since:** the plugin looks for the next edition in the local datastore only, every 3 to 5 s between two normal rounds. It sends nothing on the network. The next run measures what it gains.
+
+### Local checks, 2027-01-01 (#5)
+
+Variant P without and with the local checks, at the same time, in the evening of the same day. Same two nodes and same seed: the author node had about 40 connected peers, the subscriber 16, one hour after it started again. They were not peers of each other. **In total 91 inserts and 447 requests in 33 min.** Every insert succeeded, and all 62 messages were received.
+
+**Latency from the sending,** what the user feels:
+
+| Local checks | Gap | Received | Lost | min | median | mean | p90 | max | within 1 min |
+|---|---|---|---|---|---|---|---|---|---|
+| without | 20 s | 15 | 0 | 21 s | 57 s | 67 s | 115 s | 130 s | 53 % |
+| without | 2 min | 8 | 0 | 17 s | 27 s | 70 s | 238 s | 238 s | 50 % |
+| without | 12 min | 8 | 0 | 48 s | 95 s | 101 s | 209 s | 209 s | 25 % |
+| with | 20 s | 15 | 0 | 25 s | 92 s | 93 s | 152 s | 154 s | 20 % |
+| with | 2 min | 8 | 0 | 17 s | 32 s | 49 s | 100 s | 100 s | 75 % |
+| with | 12 min | 8 | 0 | 16 s | 26 s | 27 s | 46 s | 46 s | 100 % |
+
+**From the start of the insert of an edition to its reception,** the only part which the local checks can change. All editions, with those which carry no new message:
+
+| Local checks | Editions | median | mean | p90 | max |
+|---|---|---|---|---|---|
+| without | 44 | 32 s | 50 s | 109 s | 201 s |
+| with | 46 | 23 s | 26 s | 41 s | 123 s |
+
+**Inserts and requests:**
+
+| Local checks | Inserts | Median insert | Requests | Found by a request | Found by a local check | Code 13 | Code 30 | Code 15 |
+|---|---|---|---|---|---|---|---|---|
+| without | 45 | 58 s | 236 | 44 | 0 | 133 | 49 | 10 |
+| with | 46 | 55 s | 211 | 14 | 32 | 148 | 42 | 6 |
+
+**What it says:**
+
+- **After a silence, the gain is large.** In the streams of 12 min, the median goes from 95 to 26 s, and each of the 8 messages came sooner with the local checks. The 32 editions found locally are 70 % of all: the share which was already in the node when requested in the first run.
+- **In an active room, no gain was seen.** From the insert to the reception, the median of the messages is 27 s without and 23 s with the local checks, and the means are the same (38 and 39 s). The rounds are already close together there, and no local check runs during a request, which was 30 to 40 % of the time.
+- **The stream of 20 s was slower with the local checks, but not because of them.** Its messages waited longer for the insert before them (median 55 s against 18 s), because these inserts happened to last longer: one took 151 s. The local checks are on the side of the reader and cannot change that. The 15 messages travel in only 5 or 6 editions, so one slow insert weighs much.
+- **H1 still does not hold:** p90 is under 60 s only after a silence. **In an active room, what remains is mostly the wait for the previous insert.**
+- **No more requests** with the local checks: 211 against 236.
+- **H3:** 91 of the 447 requests, 1 in 5, ended with code 30, twice the share of the first run.
+- **H2 was not tested** again: nothing was lost, and no message needed a later edition.
+
+**Next question:** overlapping inserts, now that the local checks are there. Variant O removed this wait in the first run, but lost it again in slower rounds. With local checks, which can look for N+1 as well as N without a request, it might keep the gain. **Neither written for the plugin nor measured.**
 
 ### Long runs
 
@@ -261,4 +302,4 @@ With 8 or 15 messages, one message is 7 to 13 % of a row: the differences betwee
 | 20 | | | | | | | | | | |
 | 30 | | | | | | | | | | |
 
-**Decisions:** none yet. The short run does not support variant O as it is.
+**Decisions:** the local checks stay. The short run does not support variant O as it is.
