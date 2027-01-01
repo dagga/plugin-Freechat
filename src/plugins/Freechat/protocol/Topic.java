@@ -15,6 +15,7 @@ public final class Topic {
 
 	private final String text;
 	private final long time;
+	private final long publishedTime;
 
 	/**
 	 * @param text See {@link TextRules#isValid(String, int)} with
@@ -24,12 +25,19 @@ public final class Topic {
 	 * @throws IllegalArgumentException If a value is not allowed.
 	 */
 	public Topic(String text, long time) {
+		this(text, time, time);
+	}
+
+	/** @param publishedTime The time in the edition, which {@code time} replaces if it is too far
+	 *     in the future: see {@link EditionDecoder#MAX_FUTURE_SECONDS}. */
+	Topic(String text, long time, long publishedTime) {
 		if(!TextRules.isValid(text, TextRules.MAX_TOPIC_BYTES))
 			throw new IllegalArgumentException("Invalid topic: " + text);
-		if(time < 0)
+		if(time < 0 || publishedTime < 0)
 			throw new IllegalArgumentException("Negative time: " + time);
 		this.text = text;
 		this.time = Edition.roundDownToMinute(time);
+		this.publishedTime = Edition.roundDownToMinute(publishedTime);
 	}
 
 	public String getText() {
@@ -41,6 +49,24 @@ public final class Topic {
 		return time;
 	}
 
+	/** Whether {@link #getTime()} is the time of reception, since the one in the edition was too
+	 *  far in the future (section 6). It then says nothing of when the topic was set. */
+	public boolean isTimeReplaced() {
+		return time != publishedTime;
+	}
+
+	/**
+	 * Whether this topic, of a later edition of the same member, repeats the previous one rather
+	 * than being set again: it then keeps the moment it was first received (section 6). The same
+	 * text with a time replaced again counts as repeated even if the time in the edition changed:
+	 * otherwise a member could hold the topic of the room with a time always in the future.
+	 */
+	public boolean repeats(Topic previous) {
+		return text.equals(previous.text) && (publishedTime == previous.publishedTime
+			|| time == previous.time || isTimeReplaced());
+	}
+
+	/** Compares the text and {@link #getTime()}. */
 	@Override
 	public boolean equals(Object o) {
 		if(!(o instanceof Topic))

@@ -229,6 +229,17 @@ public final class ChatEngineRoomTest extends ChatEngineTestBase {
 		assertEquals("mine", onlyInsert().decode().getTopic().getText());
 	}
 
+	/** The first edition read of a member repeats a topic with a time in the future: nobody knows
+	 *  when it was set, so it does not replace the user's. */
+	@Test public void aTopicFromTheFutureDoesNotReplaceTheOneOfTheUser() {
+		startInRoom();
+		get(engine.setTopic(ROOM, "mine"));
+		recorder.take();
+		advance(2 * MINUTE);
+		receive(CAROL, here(new Topic("theirs", nowSeconds() + 24 * 3600)));
+		assertEquals("mine", get(engine.getRoomView(ROOM)).getTopic().getText());
+	}
+
 	@Test public void ignoringHidesTheMessagesAndTheTopicUntilUnignored() {
 		startInRoom();
 		receive(CAROL, here(new Topic("theirs", nowSeconds() / 60 * 60),

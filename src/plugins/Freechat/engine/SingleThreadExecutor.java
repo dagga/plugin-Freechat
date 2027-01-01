@@ -79,6 +79,11 @@ public final class SingleThreadExecutor implements EngineExecutor {
 		return System.currentTimeMillis();
 	}
 
+	/** The clock of the ScheduledThreadPoolExecutor. */
+	@Override public long elapsedMillis() {
+		return TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
+	}
+
 	@Override public boolean isEngineThread() {
 		return Thread.currentThread() == engineThread;
 	}

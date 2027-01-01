@@ -463,6 +463,30 @@ public final class RoomReaderTest {
 		assertEquals(9, onlyFetch(ALICE).edition);
 	}
 
+	/** NTP may set the clock back after the start of the node. */
+	@Test
+	public void presenceExpiresInTimeAfterTheClockMovedBack() {
+		alicePresent();
+		notFound(ALICE);
+		executor.moveClock(-3 * 60 * MINUTE);
+		idle(RoomReader.MEMBER_EXPIRY - SECOND);
+		assertEquals(Collections.emptyList(), listener.take());
+		idle(SECOND);
+		assertEquals(Arrays.asList("left #hyphanet alice EXPIRED"), listener.take());
+	}
+
+	@Test
+	public void seenEntryActsAfterTheClockMovedBack() {
+		known(BOB, 7);
+		alicePresent(ALICE, BOB);
+		notFound(BOB); // Next poll of Bob in 9 to 11 min.
+		executor.moveClock(-3 * 60 * MINUTE);
+		executor.advance(RoomReader.SEEN_MIN_GAP);
+		fetched(ALICE, hereSeeing(BOB));
+		notFound(ALICE);
+		assertEquals(8, onlyFetch(BOB).edition);
+	}
+
 	@Test
 	public void presenceCountsFromTheTimeOfTheEdition() {
 		known(ALICE, 4);
@@ -936,6 +960,106 @@ public final class RoomReaderTest {
 		assertTrue(listener.take().isEmpty());
 		fetched(ALICE, withTopic("", time + 60)); // Cleared.
 		assertEquals(Arrays.asList("topic #hyphanet alice "), listener.take());
+	}
+
+	/** An edition whose TopicTime is a day ahead, which is read as the time of reception. */
+	private byte[] withFutureTopic(String text, long seconds) {
+		return withTopic(text, ManualExecutor.START / 1000 + 24 * 3600 + seconds);
+	}
+
+	/** Its repetitions keep the moment it was first received: another member can replace it. */
+	@Test
+	public void topicFromTheFutureDoesNotComeBackWhenItIsRepeated() {
+		known(BOB, 2);
+		alicePresent(ALICE, BOB);
+		fetched(ALICE, withFutureTopic("spam", 0));
+		assertEquals(Arrays.asList("topic #hyphanet alice spam"), listener.take());
+		executor.advance(2 * MINUTE);
+		fetched(BOB, withTopic("chat", nowSeconds()));
+		assertEquals(Arrays.asList("joined #hyphanet bob", "topic #hyphanet bob chat"),
+			listener.take());
+		executor.advance(2 * MINUTE);
+		fetched(ALICE, withFutureTopic("spam", 0));
+		// Nor if each edition sets a later one: it cannot be told apart from a repetition.
+		executor.advance(2 * MINUTE);
+		fetched(ALICE, withFutureTopic("spam", 120));
+		assertTrue(listener.take().isEmpty());
+		// A topic which she really sets counts, although its time is in the future too.
+		fetched(ALICE, withFutureTopic("other", 180));
+		assertEquals(Arrays.asList("topic #hyphanet alice other"), listener.take());
+	}
+
+	@Test
+	public void topicFromTheFutureStaysOldOnceItsTimeIsReached() {
+		known(BOB, 2);
+		alicePresent(ALICE, BOB);
+		fetched(ALICE, withTopic("spam", ManualExecutor.START / 1000 + 20 * 60));
+		executor.advance(2 * MINUTE);
+		fetched(BOB, withTopic("chat", nowSeconds()));
+		listener.take();
+		for(int i = 0; i < 6; i++) {
+			executor.advance(4 * MINUTE);
+			fetched(ALICE, withTopic("spam", ManualExecutor.START / 1000 + 20 * 60));
+			assertEquals(Collections.emptyList(), listener.take());
+		}
+	}
+
+	/** The first edition read of a member may repeat a topic set long ago: with a time in the
+	 *  future, it gives way to the topics whose time is known, for example after a restart. */
+	@Test
+	public void topicFromTheFutureInTheFirstEditionReadGivesWayToTheOthers() {
+		known(BOB, 2);
+		known(ALICE, 4);
+		start(ALICE, BOB);
+		executor.advance(RoomReader.FIRST_KNOWN_POLL_SPREAD);
+		fetched(BOB, withTopic("chat", nowSeconds() - 3600));
+		fetched(ALICE, withFutureTopic("spam", 0));
+		assertEquals(Arrays.asList("joined #hyphanet bob", "topic #hyphanet bob chat",
+			"joined #hyphanet alice"), listener.take());
+		fetched(ALICE, withTopic("news", nowSeconds()));
+		assertEquals(Arrays.asList("topic #hyphanet alice news"), listener.take());
+	}
+
+	/** The editions skipped are read newest first: their topics are older than the one known,
+	 *  whatever their time of reception. */
+	@Test
+	public void futureTopicOfASkippedEditionDoesNotReplaceALaterOne() {
+		alicePresent();
+		fetched(ALICE, here(message(0, nowSeconds(), "zero")));
+		idle(RoomReader.MEMBER_EXPIRY);
+		found(ALICE, 9);
+		fetched(ALICE, edition(nowSeconds(), Presence.HERE,
+			new Topic("second", nowSeconds() + 7200), Arrays.asList(message(2, nowSeconds(), "two")),
+			Collections.<String>emptyList()));
+		listener.take();
+		executor.advance(2 * MINUTE);
+		assertEquals(8, onlyFetch(ALICE).edition);
+		fetched(ALICE, edition(nowSeconds() - 180, Presence.HERE,
+			new Topic("first", nowSeconds() + 7000), Collections.<Message>emptyList(),
+			Collections.<String>emptyList()));
+		assertEquals(Collections.emptyList(), listener.take());
+	}
+
+	/** The member leaves WoT's list and comes back: its topic is not a new one. */
+	@Test
+	public void futureTopicOfAMemberAcceptedAgainKeepsItsTime() {
+		known(BOB, 2);
+		alicePresent(ALICE, BOB);
+		fetched(ALICE, withFutureTopic("spam", 0));
+		executor.advance(2 * MINUTE);
+		fetched(BOB, withTopic("chat", nowSeconds()));
+		idle(RoomReader.MEMBER_LIST_REFRESH);
+		directory.lastMemberReply().complete(identities(VIEW.id, BOB));
+		executor.runReady();
+		idle(RoomReader.MEMBER_LIST_REFRESH);
+		directory.lastMemberReply().complete(identities(VIEW.id, ALICE, BOB));
+		executor.runReady();
+		listener.take();
+		for(int i = 0; i < 3600 && fetcher.pending(ALICE, ROOM).isEmpty()
+				&& lookups.pending(ALICE, ROOM).isEmpty(); i++)
+			executor.advance(SECOND);
+		fetched(ALICE, withFutureTopic("spam", 0));
+		assertFalse(listener.take().contains("topic #hyphanet alice spam"));
 	}
 
 	@Test

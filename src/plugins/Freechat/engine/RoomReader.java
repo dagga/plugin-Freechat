@@ -33,6 +33,7 @@ import plugins.Freechat.protocol.InvalidEditionException;
 import plugins.Freechat.protocol.Message;
 import plugins.Freechat.protocol.Presence;
 import plugins.Freechat.protocol.RoomName;
+import plugins.Freechat.protocol.Topic;
 import plugins.Freechat.store.KnownMember;
 import plugins.Freechat.store.PendingSwitch;
 import plugins.Freechat.store.StateStore;
@@ -444,7 +445,7 @@ public final class RoomReader {
 			@Override public void run() {
 				ReaderRoom state = rooms.get(room);
 				if(state != null)
-					state.lastActivity = now();
+					state.lastActivity = elapsed();
 			}
 		});
 	}
@@ -634,7 +635,7 @@ public final class RoomReader {
 		if(view == null)
 			return; // viewIdentityChanged() will start.
 		final int requestGeneration = generation;
-		final long requestTime = now();
+		final long requestTime = elapsed();
 		CompletableFuture<List<Identity>> reply;
 		try {
 			reply = directory.getMembers(view);
@@ -718,7 +719,7 @@ public final class RoomReader {
 			room.populated = true;
 		Iterator<Long> retryTimes = seenRetryTimes.values().iterator();
 		while(retryTimes.hasNext()) {
-			if(retryTimes.next() <= now())
+			if(retryTimes.next() <= elapsed())
 				retryTimes.remove();
 		}
 		scheduleMemberList(MEMBER_LIST_REFRESH);
@@ -739,9 +740,9 @@ public final class RoomReader {
 		if(busy) {
 			wotBusyFailures++;
 			if(wotBusySince == NONE)
-				wotBusySince = now();
+				wotBusySince = elapsed();
 		}
-		if(!busy || wotBusyFailures >= WOT_GRACE_TRIES || now() - wotBusySince >= WOT_GRACE)
+		if(!busy || wotBusyFailures >= WOT_GRACE_TRIES || elapsed() - wotBusySince >= WOT_GRACE)
 			startProblem(ReaderListener.Problem.WOT_UNAVAILABLE, cause.toString());
 		scheduleMemberList(MEMBER_LIST_RETRY);
 	}
@@ -795,7 +796,7 @@ public final class RoomReader {
 
 	private void schedulePoll(final ReaderRoom room, final ReaderMember member, long delay) {
 		member.cancelPoll();
-		member.pollDue = now() + delay;
+		member.pollDue = elapsed() + delay;
 		member.pollTimer = later(new Runnable() {
 			@Override public void run() {
 				member.pollTimer = null;
@@ -859,7 +860,7 @@ public final class RoomReader {
 		Object token = new Object();
 		member.requestToken = token;
 		member.accelerated = accelerated;
-		member.lastRequestStart = now();
+		member.lastRequestStart = elapsed();
 		try {
 			member.request = request.apply(token);
 		} catch(RuntimeException e) {
@@ -1070,7 +1071,7 @@ public final class RoomReader {
 			onSeenList(room, seen);
 		if(member.removed || member.request != null)
 			return;
-		long now = now();
+		long now = elapsed();
 		boolean probe;
 		if(accelerated)
 			probe = member.probedAt == NONE || now - member.probedAt >= PROBE_MIN_GAP;
@@ -1126,7 +1127,8 @@ public final class RoomReader {
 		if(gap) {
 			// An older edition: its messages, and its topic if it is newer than the one known.
 			if(edition.getTopic() != null)
-				receiveTopic(room, member, edition);
+				receiveTopic(room, member, number, edition.getTopic());
+			member.lowestEdition = Math.min(member.lowestEdition, number);
 			receiveMessages(room, member, edition, oldest, now);
 			recordHighestRead(room, member);
 			member.gapHigh = number - 1;
@@ -1134,11 +1136,12 @@ public final class RoomReader {
 			return;
 		}
 
-		member.lastNewEdition = now;
+		member.lastNewEdition = elapsed();
 		if(current && edition.getPresence() == Presence.HERE)
 			markPresent(room, member, edition, now);
 		if(edition.getTopic() != null)
-			receiveTopic(room, member, edition);
+			receiveTopic(room, member, number, edition.getTopic());
+		member.lowestEdition = Math.min(member.lowestEdition, number);
 		receiveMessages(room, member, edition, oldest, now);
 		recordHighestRead(room, member);
 		if(edition.getPresence() == Presence.LEAVING && member.present) {
@@ -1210,8 +1213,10 @@ public final class RoomReader {
 			+ MEMBER_EXPIRY;
 		if(until <= now)
 			return;
-		member.presentUntil = Math.max(member.presentUntil, until);
-		scheduleExpiry(room, member, member.presentUntil - now);
+		// On the clock of the delays: a change of the wall clock does not make it present longer.
+		long elapsed = elapsed();
+		member.presentUntil = Math.max(member.presentUntil, elapsed + until - now);
+		scheduleExpiry(room, member, member.presentUntil - elapsed);
 		if(!member.present) {
 			member.present = true;
 			member.arrivalSequence = nextSequence++;
@@ -1226,9 +1231,8 @@ public final class RoomReader {
 				member.expiryTimer = null;
 				if(member.removed || !member.present)
 					return;
-				// The delay may be longer than it says if the computer slept: compare times.
-				if(now() < member.presentUntil) {
-					scheduleExpiry(room, member, member.presentUntil - now());
+				if(elapsed() < member.presentUntil) {
+					scheduleExpiry(room, member, member.presentUntil - elapsed());
 					return;
 				}
 				member.present = false;
@@ -1247,16 +1251,24 @@ public final class RoomReader {
 	}
 
 	/**
-	 * Keeps the latest topic of a member. A topic repeated by its later editions keeps the
-	 * order of its first reception (section 6).
+	 * Keeps the latest topic of a member. A topic repeated by its later editions keeps the time
+	 * and the order of its first reception (section 6), see {@link Topic#repeats(Topic)}. The
+	 * editions skipped by a jump are read after a later one, whose topic is newer.
+	 *
+	 * @param number The edition which holds the topic.
 	 */
-	private void receiveTopic(ReaderRoom room, ReaderMember member, Edition edition) {
-		IncomingTopic previous = room.topics.get(member.id);
-		if(previous != null && (edition.getTopic().getTime() < previous.getTime()
-				|| edition.getTopic().equals(previous.getTopic())))
+	private void receiveTopic(ReaderRoom room, ReaderMember member, long number, Topic topic) {
+		if(number < member.topicEdition)
 			return;
-		room.topics.put(member.id, new IncomingTopic(room.name, member.id, edition.getTopic(),
-			nextSequence++));
+		member.topicEdition = number;
+		IncomingTopic previous = member.topic;
+		if(previous == null || !(topic.repeats(previous.getTopic())
+				|| (!previous.isTimeUnknown() && topic.getTime() < previous.getTime()))) {
+			// Without an earlier edition read, it may be a topic set long ago and repeated.
+			member.topic = new IncomingTopic(room.name, member.id, topic, nextSequence++,
+				topic.isTimeReplaced() && member.lowestEdition > number);
+		}
+		room.topics.put(member.id, member.topic);
 		updateTopic(room);
 	}
 
@@ -1288,7 +1300,7 @@ public final class RoomReader {
 			if(message.getTime() < oldest)
 				continue;
 			boolean wasActive = isActive(room);
-			room.lastActivity = now;
+			room.lastActivity = elapsed();
 			if(!wasActive)
 				speedUp(room);
 			if(ignored)
@@ -1304,7 +1316,7 @@ public final class RoomReader {
 	private void speedUp(ReaderRoom room) {
 		for(ReaderMember member : room.members.values()) {
 			if(member.present && member.pollTimer != null
-					&& member.pollDue > now() + PRESENT_ACTIVE_MAX)
+					&& member.pollDue > elapsed() + PRESENT_ACTIVE_MAX)
 				schedulePoll(room, member, randomDelay(PRESENT_ACTIVE_MIN, PRESENT_ACTIVE_MAX));
 		}
 	}
@@ -1317,7 +1329,7 @@ public final class RoomReader {
 	 * {@link #MAX_SEEN_PER_ROOM_MINUTE} per room and minute.
 	 */
 	private void onSeenList(ReaderRoom room, List<String> seen) {
-		long now = now();
+		long now = elapsed();
 		while(!room.seenActions.isEmpty()
 				&& room.seenActions.peekFirst() <= now - TimeUnit.MINUTES.toMillis(1))
 			room.seenActions.pollFirst();
@@ -1347,7 +1359,7 @@ public final class RoomReader {
 			return false;
 		}
 		Long retryTime = seenRetryTimes.get(id);
-		if(retryTime != null && now() < retryTime)
+		if(retryTime != null && elapsed() < retryTime)
 			return false;
 		seenRetryTimes.remove(id);
 		waiting = new HashSet<RoomName>();
@@ -1384,16 +1396,17 @@ public final class RoomReader {
 			boolean unknown = cause instanceof WoTException
 				&& ((WoTException)cause).getKind() == WoTException.Kind.UNKNOWN_IDENTITY;
 			Logger.minor(this, "WoT did not give the identity of a Seen entry: " + cause);
-			seenRetryTimes.put(id, now() + (unknown ? SEEN_REJECTED_RETRY : SEEN_FAILED_RETRY));
+			seenRetryTimes.put(id, elapsed() + (unknown ? SEEN_REJECTED_RETRY
+				: SEEN_FAILED_RETRY));
 			return;
 		}
 		if(identity.isOwnIdentity())
 			ownIdentities.add(id);
 		if(!id.equals(identity.getID()) || !isAcceptable(identity)) {
-			seenRetryTimes.put(id, now() + SEEN_REJECTED_RETRY);
+			seenRetryTimes.put(id, elapsed() + SEEN_REJECTED_RETRY);
 			return;
 		}
-		accept(identity, now());
+		accept(identity, elapsed());
 		for(RoomName name : waiting) {
 			ReaderRoom room = rooms.get(name);
 			ReaderMember member = room == null ? null : room.members.get(id);
@@ -1407,7 +1420,7 @@ public final class RoomReader {
 	private boolean accelerate(ReaderRoom room, ReaderMember member) {
 		if(member.present || member.request != null)
 			return false;
-		if(member.lastRequestStart != NONE && now() - member.lastRequestStart < SEEN_MIN_GAP)
+		if(member.lastRequestStart != NONE && elapsed() - member.lastRequestStart < SEEN_MIN_GAP)
 			return false;
 		requestNext(room, member, true);
 		return member.request != null;
@@ -1546,7 +1559,7 @@ public final class RoomReader {
 	// Helpers --------------------------------------------------------------------------------
 
 	private boolean isActive(ReaderRoom room) {
-		return room.lastActivity != NONE && now() - room.lastActivity < ACTIVE_ROOM_WINDOW;
+		return room.lastActivity != NONE && elapsed() - room.lastActivity < ACTIVE_ROOM_WINDOW;
 	}
 
 	private boolean isKnown(ReaderMember member) {
@@ -1559,8 +1572,14 @@ public final class RoomReader {
 		return min + random.nextInt((int)(max - min) + 1);
 	}
 
+	/** The wall clock: for the times of the editions and of the store. */
 	private long now() {
 		return executor.currentTimeMillis();
+	}
+
+	/** For what happened or is due in the session, see {@link EngineExecutor#elapsedMillis()}. */
+	private long elapsed() {
+		return executor.elapsedMillis();
 	}
 
 	private void checkEngineThread() {

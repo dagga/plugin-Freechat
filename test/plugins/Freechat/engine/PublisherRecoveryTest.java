@@ -5,17 +5,22 @@ package plugins.Freechat.engine;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.Collections;
 
 import org.junit.Test;
 
 import plugins.Freechat.engine.FakeEditionInserter.Insert;
 import plugins.Freechat.engine.FakeLatestEditionLookup.Lookup;
 import plugins.Freechat.protocol.Edition;
+import plugins.Freechat.protocol.EditionEncoder;
+import plugins.Freechat.protocol.Message;
+import plugins.Freechat.protocol.Presence;
 import plugins.Freechat.store.StateStore;
 import plugins.Freechat.transport.TransportFailure.Kind;
 
@@ -98,8 +103,8 @@ public final class PublisherRecoveryTest extends PublisherTestBase {
 	@Test
 	public void staleRetryIsComposedAgainWithAFreshTime() throws IOException {
 		startPresent();
-		send(ROOM, "hello");
-		executor.advance(2 * SECOND);
+		// A presence edition: one with a message is composed again earlier, see below.
+		executor.advance(9 * MINUTE);
 		Insert first = inserter.last();
 		long composed = executor.currentTimeMillis();
 		fail(first, Kind.TRANSIENT);
@@ -113,25 +118,24 @@ public final class PublisherRecoveryTest extends PublisherTestBase {
 			assertEquals(first.edition, retry.edition);
 			Edition edition = retry.decode();
 			assertEquals(executor.currentTimeMillis() / 60000 * 60, edition.getTime());
-			assertEquals(Arrays.asList("0:hello"), messages(retry));
-			// Not 20 min old yet: the message keeps its time.
-			assertEquals(START_SECONDS, edition.getMessages().get(0).getTime());
 			break;
 		}
 	}
 
 	@Test
-	public void messageDelayedMoreThanTwentyMinutesGetsTheTimeOfItsEdition()
+	public void messageDelayedMoreThanFiveMinutesGetsTheTimeOfItsEdition()
 			throws IOException {
 		startPresent();
 		send(ROOM, "hello");
 		executor.advance(2 * SECOND);
-		fail(inserter.last(), Kind.TRANSIENT);
+		Insert first = inserter.last();
+		fail(first, Kind.TRANSIENT);
 		Insert retry;
 		while(true) {
 			retry = nextInsert();
-			if(retry.decode().getTime() * 1000 > ManualExecutor.START + Publisher.MAX_MESSAGE_DELAY)
+			if(executor.currentTimeMillis() - ManualExecutor.START > Publisher.MAX_MESSAGE_DELAY)
 				break;
+			assertArrayEquals(first.data, retry.data);
 			fail(retry, Kind.TRANSIENT);
 		}
 		Edition edition = retry.decode();
@@ -174,6 +178,104 @@ public final class PublisherRecoveryTest extends PublisherTestBase {
 		executor.advance(20 * SECOND);
 		assertEquals(first.edition + 1, inserter.last().edition);
 		assertEquals(Arrays.asList("0:hello"), messages(inserter.last()));
+	}
+
+	/** The readers hide a message more than 25 min old: it gets a fresh time as soon as it is
+	 *  5 min late, even if its edition was composed less than 10 min before. */
+	@Test
+	public void lateMessageGetsAFreshTimeEvenIfItsEditionIsRecent() throws IOException {
+		startPresent();
+		random.fraction = 1;
+		send(ROOM, "hello");
+		executor.advance(8 * SECOND);
+		fail(inserter.last(), Kind.TRANSIENT);
+		while(true) {
+			Insert retry = nextInsert();
+			long age = executor.currentTimeMillis() - ManualExecutor.START;
+			long expected = age > Publisher.MAX_MESSAGE_DELAY
+				? executor.currentTimeMillis() / 60000 * 60 : START_SECONDS;
+			assertEquals(expected, retry.decode().getMessages().get(0).getTime());
+			if(age > Publisher.MAX_MESSAGE_DELAY)
+				break;
+			fail(retry, Kind.TRANSIENT);
+		}
+	}
+
+	/** A topic set while a presence edition is retried is an edition of the user's: it has its
+	 *  own delay, and no date hint may follow it. */
+	@Test
+	public void topicSetWhileAPresenceEditionIsRetriedKeepsItsDelay() throws IOException {
+		startPresent();
+		executor.advance(9 * MINUTE);
+		fail(inserter.last(), Kind.TRANSIENT);
+		long composed = executor.currentTimeMillis();
+		int failures = 1;
+		long next = shortestRetry(1);
+		while(executor.currentTimeMillis() + next - composed < Publisher.MAX_UNCHANGED_RETRY_AGE) {
+			executor.advance(next);
+			fail(inserter.last(), Kind.TRANSIENT);
+			next = shortestRetry(++failures);
+		}
+		int count = insertCount();
+		executor.advance(next - 1);
+		assertEquals(count, insertCount());
+		assertTrue(call(() -> publisher.setTopic(ROOM, "news")));
+		executor.advance(2 * SECOND - 1);
+		assertEquals(count, insertCount());
+		executor.advance(1);
+		assertEquals(count + 1, insertCount());
+		assertEquals("news", inserter.last().decode().getTopic().getText());
+		assertFalse(inserter.last().presenceEdition);
+		succeed(inserter.last());
+		// Nothing is left to publish until the next presence edition.
+		executor.advance(9 * MINUTE - 1);
+		assertEquals(count + 1, insertCount());
+	}
+
+	/** The node crashed after an insert and came back much later: the edition which it finds
+	 *  there does not make the member present again. */
+	@Test
+	public void collisionWithAnEditionFromBeforeACrashJoinsAgain() throws IOException {
+		useIdentity(ALICE);
+		knownRoom(ALICE, ROOM);
+		start(ALICE);
+		assertEquals(0, inserter.last().edition);
+		fail(inserter.last(), Kind.COLLISION);
+		lookup.last().callback.onFound(0);
+		executor.runReady();
+		fetcher.last().callback.onFetched(0, EditionEncoder.encode(new Edition(ROOM,
+			START_SECONDS - 3600, Presence.HERE, null, Collections.<Message>emptyList(),
+			Collections.<String>emptyList())));
+		executor.runReady();
+		assertFalse(events.contains("hyphanet PRESENT"));
+		assertEquals(2, insertCount());
+		assertEquals(1, inserter.last().edition);
+		assertEquals(START_SECONDS, inserter.last().decode().getTime());
+		succeed(inserter.last());
+		assertTrue(events.contains("hyphanet PRESENT"));
+	}
+
+	/** An earlier attempt reached the network with the message, before the topic was set: the
+	 *  topic is published at once, and the message is not published twice. */
+	@Test
+	public void collisionWithAnEditionWithoutTheTopicPublishesItAgain() throws IOException {
+		startPresent();
+		send(ROOM, "hello");
+		assertTrue(call(() -> publisher.setTopic(ROOM, "news")));
+		executor.advance(2 * SECOND);
+		fail(inserter.last(), Kind.COLLISION);
+		lookup.last().callback.onFound(1);
+		executor.runReady();
+		fetcher.last().callback.onFetched(1, EditionEncoder.encode(new Edition(ROOM,
+			START_SECONDS, Presence.HERE, null,
+			Collections.singletonList(new Message(0, START_SECONDS, "hello", false)),
+			Collections.<String>emptyList())));
+		executor.runReady();
+		assertTrue(events.contains("published hello #0"));
+		assertEquals(Arrays.asList("0:hello"), messages(inserter.last()));
+		assertEquals(3, insertCount());
+		assertEquals(2, inserter.last().edition);
+		assertEquals("news", inserter.last().decode().getTopic().getText());
 	}
 
 	@Test

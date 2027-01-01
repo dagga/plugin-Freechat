@@ -210,6 +210,34 @@ public final class PublisherTimingTest extends PublisherTestBase {
 		assertEquals(Arrays.asList("0:one", "1:two"), messages(inserter.last()));
 	}
 
+	/** The edition of a message comes 2 to 8 s after it, even if another edition was due. */
+	@Test
+	public void messageSentJustBeforeAFollowUpOrAPresenceEditionKeepsItsDelay()
+			throws IOException {
+		startPresent();
+		send(ROOM, "one");
+		executor.advance(2 * SECOND);
+		succeed(inserter.last());
+		executor.advance(20 * SECOND - 1);
+		send(ROOM, "two");
+		executor.advance(2 * SECOND - 1);
+		assertEquals(2, insertCount());
+		executor.advance(1);
+		assertEquals(3, insertCount());
+		assertEquals(Arrays.asList("0:one", "1:two"), messages(inserter.last()));
+		succeed(inserter.last());
+		executor.advance(20 * SECOND);
+		succeed(inserter.last());
+		executor.advance(9 * MINUTE - 1);
+		assertEquals(4, insertCount());
+		send(ROOM, "three");
+		executor.advance(2 * SECOND - 1);
+		assertEquals(4, insertCount());
+		executor.advance(1);
+		assertEquals(5, insertCount());
+		assertFalse(inserter.last().presenceEdition);
+	}
+
 	@Test
 	public void presenceEditionEveryNineToElevenMinutes() throws IOException {
 		startPresent();

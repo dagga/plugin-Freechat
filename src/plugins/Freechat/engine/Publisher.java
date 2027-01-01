@@ -69,7 +69,8 @@ import plugins.Freechat.wot.OwnIdentity;
  *     repeats the last messages.</li>
  * <li><b>Presence:</b> when nothing was inserted in the room for {@link #MIN_PRESENCE_INTERVAL}
  *     to {@link #MAX_PRESENCE_INTERVAL}, counted from the success of the last insert, for as
- *     long as the room is joined and the node runs.</li>
+ *     long as the room is joined and the node runs. A follow-up or a presence edition which falls
+ *     due after a new message, but before the end of its delay, gives way to its edition.</li>
  * <li><b>Join:</b> at once, with the messages and topic queued meanwhile.</li>
  * <li><b>Start:</b> {@link #start(OwnIdentity)} draws one delay of 0 to
  *     {@link #MAX_STARTUP_DELAY} for all the rooms (section 7.1). Until it ends, nothing is
@@ -97,7 +98,8 @@ import plugins.Freechat.wot.OwnIdentity;
  * <li>{@link TransportFailure.Kind#TRANSIENT}: the edition is inserted again at the same
  *     edition number after a delay of {@link #FIRST_RETRY_DELAY}, doubled after each failure
  *     in a row up to {@link #MAX_RETRY_DELAY}, with a jitter of ± 20 %, until it succeeds. For
- *     {@link #MAX_UNCHANGED_RETRY_AGE} after its composition the same bytes are inserted: if
+ *     {@link #MAX_UNCHANGED_RETRY_AGE} after its composition, unless one of its messages got
+ *     older than {@link #MAX_MESSAGE_DELAY} since, the same bytes are inserted: if
  *     the failed insert reached the network after all, fred accepts the same data under the
  *     same key, where other data would collide. After that its {@code Time} would mislead the
  *     readers, so it is composed again with the same messages and numbers and a fresh time; a
@@ -108,8 +110,9 @@ import plugins.Freechat.wot.OwnIdentity;
  *     the node made before a crash and did not record, or by the same identity on another
  *     node. The counters are checked as at the first insert in a room (below), from <i>N</i>
  *     itself, so that the highest message number of <i>N</i> or of a later edition is read.
- *     If <i>N</i> is the latest edition and holds the presence and the new messages of the
- *     attempt, it was an earlier attempt of this node: it is recorded as inserted. Otherwise
+ *     If <i>N</i> is the latest edition, holds the presence and the new messages of the attempt,
+ *     and is not older than it, it was an earlier attempt of this node: it is recorded as
+ *     inserted, and a topic set since goes into the next edition, at once. Otherwise
  *     the next edition is raised past the latest, and the messages go back to the queue with
  *     new numbers, since their numbers may be used too; the abandoned numbers leave a gap,
  *     which readers tolerate. From the second collision in a row, the next insert waits as
@@ -148,11 +151,19 @@ import plugins.Freechat.wot.OwnIdentity;
  * Switching back to the previous identity before the switch completed takes over its inserts
  * still in flight.
  *
- * The transport may still insert the date hints of a presence edition of the previous
- * identity after the switch was requested: they follow that edition after a random delay of up
- * to 10 min (section 3), and the publisher cannot cancel them. They leak nothing: they only
- * repeat the number of an edition already published, for a period which that edition already
- * reveals, at a time drawn by the transport, which tells nothing about the switch.
+ * The date hints of the previous identity which are not inserted yet are cancelled, see
+ * {@link EditionInserter#cancelDateHints}: they follow a presence edition after up to 10 min,
+ * and their bulk inserts may last until the new identity publishes.
+ *
+ * The store decides with the clock of the computer, which may be set meanwhile. So the publisher
+ * also measures the time without it: the switch never completes less than
+ * {@link StateStore#MEMBER_EXPIRY} after the last insert of the session ended, and completes at
+ * the latest {@link #MAX_SWITCH_WAIT} after it, or after the start.
+ *
+ * <h2>Clocks</h2>
+ * The times published and stored are those of the clock of the computer. When an edition is due
+ * depends only on {@link EngineExecutor#elapsedMillis()}, so that a node whose clock is set back
+ * does not fall silent, nor publish early if it is set forward.
  *
  * <h2>Termination</h2>
  * {@link #terminate()} cancels every timer, lookup, fetch and insert, and records the inserts in
@@ -216,7 +227,7 @@ public final class Publisher {
 
 	/** A message which waited longer than this since it was sent is published with the time of
 	 *  its edition (section 5). */
-	public static final long MAX_MESSAGE_DELAY = TimeUnit.MINUTES.toMillis(20);
+	public static final long MAX_MESSAGE_DELAY = TimeUnit.MINUTES.toMillis(5);
 
 	/** The timeout of the lookup of the identity's own latest edition in a room, as the
 	 *  reading side's. */
@@ -225,6 +236,10 @@ public final class Publisher {
 	/** How often a due switch of identity is checked again while an insert of the previous
 	 *  identity is in flight. */
 	public static final long SWITCH_CHECK_INTERVAL = TimeUnit.SECONDS.toMillis(5);
+
+	/** A switch lasts at most this long after the last insert of the previous identity. */
+	public static final long MAX_SWITCH_WAIT =
+		StateStore.MEMBER_EXPIRY + StateStore.MAX_SWITCH_DELAY;
 
 	/** A time which never comes. */
 	private static final long NEVER = Long.MAX_VALUE;
@@ -243,6 +258,11 @@ public final class Publisher {
 	private boolean startupOver = false;
 	private Cancellable startupTimer;
 	private Cancellable switchTimer;
+	/** When the last insert of the session started or ended, by {@link #elapsed()}; before the
+	 *  first one, when the publisher started. */
+	private long lastInsertTime;
+	/** Whether an insert started in the session. */
+	private boolean inserted = false;
 	/** The failures in a row to write the outcomes of inserts before completing a switch. */
 	private int switchWriteFailures = 0;
 
@@ -313,6 +333,7 @@ public final class Publisher {
 			throw new IllegalArgumentException("The identity in use is " + view + ", not "
 				+ given);
 		started = true;
+		lastInsertTime = elapsed();
 		if(terminated)
 			return;
 		identity = viewIdentity;
@@ -441,7 +462,7 @@ public final class Publisher {
 		if(messages.isEmpty())
 			return messages;
 		if(state.messagesDue == NEVER)
-			state.messagesDue = now + randomBetween(MIN_INSERT_DELAY, MAX_INSERT_DELAY);
+			state.messagesDue = elapsed() + randomBetween(MIN_INSERT_DELAY, MAX_INSERT_DELAY);
 		for(OutgoingMessage message : messages)
 			notifyQueued(message);
 		reschedule(state);
@@ -470,7 +491,7 @@ public final class Publisher {
 		writeTopic(state);
 		state.topicChanged = true;
 		if(state.messagesDue == NEVER)
-			state.messagesDue = now + randomBetween(MIN_INSERT_DELAY, MAX_INSERT_DELAY);
+			state.messagesDue = elapsed() + randomBetween(MIN_INSERT_DELAY, MAX_INSERT_DELAY);
 		reschedule(state);
 		return true;
 	}
@@ -493,14 +514,17 @@ public final class Publisher {
 		if(terminated)
 			throw new IllegalStateException("Terminated");
 		String previous = store.getViewIdentity();
+		OwnIdentity previousKeys = identity;
 		store.switchIdentity(target.getID(), random);
 		identity = target;
 		if(previous != null)
 			ownIdentities.add(previous);
 		ownIdentities.add(target.getID());
 		String allowed = store.getPublishingIdentity();
-		if(publishing != null && !publishing.equals(allowed))
+		if(publishing != null && !publishing.equals(allowed)) {
 			stopPublishing();
+			inserter.cancelDateHints(previousKeys.getInsertURI());
+		}
 		if(store.getPendingSwitch() != null) {
 			checkSwitch();
 		} else {
@@ -630,10 +654,14 @@ public final class Publisher {
 		cancel(switchTimer);
 		switchTimer = null;
 		boolean written = flushOutcomes(null, null);
+		PendingSwitch pending = store.getPendingSwitch();
+		long wait = pending == null ? 0 : switchWait(pending);
 		if(written) {
 			switchWriteFailures = 0;
 			try {
-				if(store.completeSwitchIfDue(now()))
+				// Due by the clock of the computer too, unless it moved back.
+				if(pending != null && wait <= 0 && store.completeSwitchIfDue(
+						Math.max(now(), pending.getEarliestPublishTime())))
 					Logger.normal(this, "The switch of identity is complete");
 			} catch(IOException e) {
 				Logger.error(this, "Cannot complete the switch of identity", e);
@@ -641,12 +669,11 @@ public final class Publisher {
 		} else {
 			switchWriteFailures++;
 		}
-		PendingSwitch pending = store.getPendingSwitch();
+		pending = store.getPendingSwitch();
 		if(pending == null) {
 			activate();
 			return;
 		}
-		long wait = pending.getEarliestPublishTime() - now();
 		long delay;
 		if(!written)
 			delay = retryDelay(switchWriteFailures);
@@ -658,6 +685,16 @@ public final class Publisher {
 				checkSwitch();
 			}
 		}), delay);
+	}
+
+	/** How long until the pending switch may complete, 0 or less if it may now, see the class
+	 *  description. */
+	private long switchWait(PendingSwitch pending) {
+		long silence = elapsed() - lastInsertTime;
+		long wait = pending.getEarliestPublishTime() - now();
+		if(inserted)
+			wait = Math.max(wait, StateStore.MEMBER_EXPIRY - silence);
+		return Math.min(wait, MAX_SWITCH_WAIT - silence);
 	}
 
 	private void dropRoom(RoomState state, FailureReason reason) {
@@ -696,7 +733,7 @@ public final class Publisher {
 		state.timer = null;
 		if(!canInsert(state))
 			return;
-		long due = state.dueTime(now());
+		long due = state.dueTime(elapsed());
 		if(due == NEVER)
 			return;
 		state.timer = executor.schedule(job(new Runnable() {
@@ -704,12 +741,12 @@ public final class Publisher {
 				state.timer = null;
 				if(!canInsert(state))
 					return;
-				if(state.dueTime(now()) > now())
+				if(state.dueTime(elapsed()) > elapsed())
 					reschedule(state);
 				else
 					insert(state);
 			}
-		}), Math.max(0, due - now()));
+		}), Math.max(0, due - elapsed()));
 	}
 
 	private void insert(RoomState state) {
@@ -721,7 +758,7 @@ public final class Publisher {
 		}
 		InsertAttempt attempt = state.retry;
 		state.retry = null;
-		if(attempt != null && now() - attempt.composedAt >= MAX_UNCHANGED_RETRY_AGE)
+		if(attempt != null && isStale(attempt))
 			attempt = recompose(state, attempt);
 		if(attempt == null) {
 			try {
@@ -735,9 +772,10 @@ public final class Publisher {
 		}
 		try {
 			attempt.edition = store.beginInsert(attempt.identity, room, now());
-		} catch(IOException | IllegalStateException e) {
-			// IllegalStateException: the store records another insert in flight, which only a
-			// bug can cause; retrying keeps the messages rather than losing them.
+		} catch(IOException | IllegalStateException | IllegalArgumentException e) {
+			// IllegalArgumentException: the clock of the computer is not set yet, for example in
+			// 1970. IllegalStateException: the store records another insert in flight, which only
+			// a bug can cause; retrying keeps the messages rather than losing them.
 			Logger.error(this, "Cannot record the insert in " + room, e);
 			state.retry = attempt;
 			state.failures++;
@@ -745,6 +783,7 @@ public final class Publisher {
 			return;
 		}
 		state.inFlight = attempt;
+		insertHappened();
 		if(attempt.presence == Presence.HERE)
 			state.announced = true;
 		final InsertAttempt inserting = attempt;
@@ -773,13 +812,31 @@ public final class Publisher {
 		}
 	}
 
+	private void insertHappened() {
+		inserted = true;
+		lastInsertTime = elapsed();
+	}
+
+	/** Whether an edition to insert again must be composed again: it is too old, or it holds a
+	 *  message which is late since (section 5). */
+	private boolean isStale(InsertAttempt attempt) {
+		long now = now();
+		if(now - attempt.composedAt >= MAX_UNCHANGED_RETRY_AGE)
+			return true;
+		for(Queued queued : attempt.messages) {
+			if(now - queued.time > MAX_MESSAGE_DELAY)
+				return true;
+		}
+		return false;
+	}
+
 	/** Fills the next edition of the room and takes what it holds out of the queue. */
 	private InsertAttempt compose(RoomState state) throws IOException {
 		String room = state.room.toString();
 		long now = now();
 		boolean hasNew = !state.queue.isEmpty() || state.topicChanged;
 		boolean followUp = !hasNew && !state.leaving && !state.joinPending
-			&& state.followUpDue <= now;
+			&& state.followUpDue <= elapsed();
 		boolean presenceEdition = !hasNew && !state.leaving && !followUp;
 		for(Queued queued : state.queue) {
 			if(queued.number < 0)
@@ -792,15 +849,15 @@ public final class Publisher {
 		state.queue.subList(0, included.size()).clear();
 		boolean topicChanged = state.topicChanged;
 		state.topicChanged = false;
-		state.messagesDue = state.queue.isEmpty() ? NEVER : now;
-		return new InsertAttempt(state, publishing, now, encoded, included, presenceEdition,
+		state.messagesDue = state.queue.isEmpty() ? NEVER : elapsed();
+		return new InsertAttempt(state, publishing, now, now, encoded, included, presenceEdition,
 			followUp, topicChanged);
 	}
 
 	/**
 	 * Composes again an edition whose insert failed long ago, with a fresh time and the same
 	 * messages and numbers. Those which no longer fit, after a longer topic, go back to the
-	 * queue.
+	 * queue. With a topic set since, it is no longer a presence edition: no date hint follows.
 	 */
 	private InsertAttempt recompose(RoomState state, InsertAttempt old) {
 		long now = now();
@@ -810,12 +867,13 @@ public final class Publisher {
 		List<Queued> rest = old.messages.subList(fitting, old.messages.size());
 		if(!rest.isEmpty()) {
 			state.queue.addAll(0, rest);
-			state.messagesDue = now;
-		}
+			state.messagesDue = elapsed();
+		} else if(state.queue.isEmpty())
+			state.messagesDue = NEVER; // It was the topic, which this edition holds.
 		boolean topicChanged = old.topicChanged || state.topicChanged;
 		state.topicChanged = false;
-		return new InsertAttempt(state, old.identity, now, encoded, included,
-			old.presenceEdition, old.followUp, topicChanged);
+		return new InsertAttempt(state, old.identity, old.firstComposedAt, now, encoded, included,
+			old.presenceEdition && !topicChanged, old.followUp, topicChanged);
 	}
 
 	/**
@@ -907,6 +965,7 @@ public final class Publisher {
 	private void succeeded(InsertAttempt attempt, long timeMillis) {
 		attempt.succeeded = true;
 		attempt.outcomeTime = timeMillis;
+		insertHappened();
 		writeOutcome(attempt);
 		for(Queued queued : attempt.messages)
 			notifyPublished(queued, timeMillis);
@@ -925,7 +984,7 @@ public final class Publisher {
 		state.seenRound++;
 		for(String id : attempt.seen)
 			state.seenListed.put(id, state.seenRound);
-		long now = now();
+		long now = elapsed();
 		state.presenceDue = now + randomBetween(MIN_PRESENCE_INTERVAL, MAX_PRESENCE_INTERVAL);
 		state.followUpDue = attempt.messages.isEmpty() ? NEVER
 			: now + randomBetween(MIN_FOLLOW_UP_DELAY, MAX_FOLLOW_UP_DELAY);
@@ -948,6 +1007,7 @@ public final class Publisher {
 		String room = attempt.room.room.toString();
 		attempt.succeeded = false;
 		attempt.outcomeTime = now();
+		insertHappened();
 		writeOutcome(attempt);
 		if(orphans.remove(attempt)) {
 			Logger.normal(this, "Insert in " + room + " of an identity which no longer"
@@ -991,7 +1051,7 @@ public final class Publisher {
 
 	/** Delays the next insert in the room after a failure. */
 	private void backOff(RoomState state) {
-		state.notBefore = now() + retryDelay(state.failures);
+		state.notBefore = elapsed() + retryDelay(state.failures);
 		reschedule(state);
 	}
 
@@ -1256,6 +1316,11 @@ public final class Publisher {
 						queued.time = message.getTime() * 1000;
 				}
 			}
+			if(collided.topicChanged && !Objects.equals(latest.getTopic(), collided.topic)) {
+				// The topic was set after the earlier attempt: it is not published yet.
+				state.topicChanged = true;
+				state.messagesDue = elapsed();
+			}
 			succeeded(collided, now());
 			return;
 		}
@@ -1279,16 +1344,19 @@ public final class Publisher {
 			if(collided.topicChanged)
 				state.topicChanged = true;
 			if(!state.queue.isEmpty() || state.topicChanged)
-				state.messagesDue = now();
+				state.messagesDue = elapsed();
 			if(state.failures > 1)
-				state.notBefore = now() + retryDelay(state.failures - 1);
+				state.notBefore = elapsed() + retryDelay(state.failures - 1);
 		}
 		reschedule(state);
 	}
 
-	/** Whether the edition holds the presence and the new messages of the attempt. */
+	/** Whether the edition holds the presence and the new messages of the attempt, and is not older
+	 *  than its first composition: an edition from before a crash of the node does not make the
+	 *  member present now. */
 	private static boolean holdsAttempt(Edition edition, InsertAttempt attempt) {
-		if(edition.getPresence() != attempt.presence)
+		if(edition.getPresence() != attempt.presence || edition.getTime()
+				< Edition.roundDownToMinute(seconds(attempt.firstComposedAt)))
 			return false;
 		for(Queued queued : attempt.messages) {
 			boolean found = false;
@@ -1404,8 +1472,14 @@ public final class Publisher {
 			throw new IllegalStateException("Not started");
 	}
 
+	/** The clock of the computer: for the times published and stored. */
 	private long now() {
 		return executor.currentTimeMillis();
+	}
+
+	/** The clock of the delays: for what is due, see the class description. */
+	private long elapsed() {
+		return executor.elapsedMillis();
 	}
 
 	/** Uniformly from min to max, inclusive. */
@@ -1455,9 +1529,13 @@ public final class Publisher {
 		/** The room; replaced when the identity takes the insert over after switching back. */
 		RoomState room;
 		final String identity;
+		/** When its content was first composed: no earlier attempt of it is older. */
+		final long firstComposedAt;
 		/** When it was composed: the time which it carries. */
 		final long composedAt;
 		final byte[] bytes;
+		/** The topic which it holds, or null. */
+		final Topic topic;
 		/** The new messages which it holds. */
 		final List<Queued> messages;
 		final Presence presence;
@@ -1474,21 +1552,24 @@ public final class Publisher {
 		boolean succeeded = false;
 		long outcomeTime;
 
-		InsertAttempt(RoomState room, String identity, long composedAt, EncodedEdition encoded,
-				List<Queued> messages, boolean presenceEdition, boolean followUp,
-				boolean topicChanged) {
-			this(room, identity, composedAt, encoded.getBytes(), messages,
-				encoded.getEdition().getPresence(), encoded.getSeen(), presenceEdition,
-				followUp, topicChanged);
+		InsertAttempt(RoomState room, String identity, long firstComposedAt, long composedAt,
+				EncodedEdition encoded, List<Queued> messages, boolean presenceEdition,
+				boolean followUp, boolean topicChanged) {
+			this(room, identity, firstComposedAt, composedAt, encoded.getBytes(),
+				encoded.getEdition().getTopic(), messages, encoded.getEdition().getPresence(),
+				encoded.getSeen(), presenceEdition, followUp, topicChanged);
 		}
 
-		private InsertAttempt(RoomState room, String identity, long composedAt, byte[] bytes,
-				List<Queued> messages, Presence presence, List<String> seen,
-				boolean presenceEdition, boolean followUp, boolean topicChanged) {
+		private InsertAttempt(RoomState room, String identity, long firstComposedAt,
+				long composedAt, byte[] bytes, Topic topic, List<Queued> messages,
+				Presence presence, List<String> seen, boolean presenceEdition, boolean followUp,
+				boolean topicChanged) {
 			this.room = room;
 			this.identity = identity;
+			this.firstComposedAt = firstComposedAt;
 			this.composedAt = composedAt;
 			this.bytes = bytes;
+			this.topic = topic;
 			this.messages = messages;
 			this.presence = presence;
 			this.seen = seen;
@@ -1498,8 +1579,8 @@ public final class Publisher {
 		}
 
 		InsertAttempt copyForRetry() {
-			return new InsertAttempt(room, identity, composedAt, bytes, messages, presence, seen,
-				presenceEdition, followUp, topicChanged);
+			return new InsertAttempt(room, identity, firstComposedAt, composedAt, bytes, topic,
+				messages, presence, seen, presenceEdition, followUp, topicChanged);
 		}
 	}
 
@@ -1572,10 +1653,16 @@ public final class Publisher {
 		/** When the next edition is due, given what is pending, or {@link #NEVER}. */
 		long dueTime(long now) {
 			long due;
-			if(leaving || joinPending || retry != null)
+			if(leaving || joinPending)
 				due = now;
+			else if(retry != null)
+				// Composed again, it holds a topic set since, which keeps its own delay.
+				due = topicChanged ? Math.max(messagesDue, now) : now;
+			else if(messagesDue != NEVER)
+				// Another edition due before would hold the messages, without their delay.
+				due = messagesDue;
 			else
-				due = Math.min(messagesDue, Math.min(followUpDue, presenceDue));
+				due = Math.min(followUpDue, presenceDue);
 			return due == NEVER ? NEVER : Math.max(due, notBefore);
 		}
 	}

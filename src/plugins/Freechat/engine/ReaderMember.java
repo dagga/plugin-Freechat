@@ -49,6 +49,16 @@ final class ReaderMember {
 	 *  {@link plugins.Freechat.store.StateStore#recordHighestMessageRead}. */
 	long recordedNumber = -1;
 
+	/** The last topic received from the member, or null. Kept while the member is not read in the
+	 *  room, so that a repeated topic is not taken for a new one when it comes back. */
+	IncomingTopic topic;
+
+	/** The latest edition read with a topic, or -1: the topics of the earlier ones are older. */
+	long topicEdition = -1;
+
+	/** The earliest edition read in the session. */
+	long lowestEdition = Long.MAX_VALUE;
+
 	/** The Seen entries of the latest current edition, acted on once the node has caught up
 	 *  with the member, or null. */
 	List<String> pendingSeen;
@@ -77,7 +87,8 @@ final class ReaderMember {
 
 	boolean present;
 
-	/** Present until then, unless a newer edition arrives. */
+	/** Present until then, by {@link EngineExecutor#elapsedMillis()} as every time below and above
+	 *  but {@link #lastLookupTime} and {@link #lastActive}, unless a newer edition arrives. */
 	long presentUntil = NONE;
 
 	Cancellable expiryTimer;

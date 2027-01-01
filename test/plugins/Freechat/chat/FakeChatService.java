@@ -59,7 +59,7 @@ public class FakeChatService implements ChatService {
 	public static final long SESSION = 42;
 
 	/** How long a message may wait for its edition and keep its own time. */
-	private static final long MAX_MESSAGE_DELAY = TimeUnit.MINUTES.toMillis(20);
+	private static final long MAX_MESSAGE_DELAY = TimeUnit.MINUTES.toMillis(5);
 
 	/** What the interface called, e.g. {@code join(lobby)}, in order. */
 	public final List<String> calls = Collections.synchronizedList(new ArrayList<String>());
@@ -468,7 +468,7 @@ public class FakeChatService implements ChatService {
 	/**
 	 * One of the user's messages changes state, e.g. is published, also in a room being left or
 	 * left. A PUBLISHED message gets its time rounded down to the minute, or the fake time
-	 * rounded down if it waited more than 20 min.
+	 * rounded down if it waited more than 5 min.
 	 */
 	public ChatMessage simulateMessageState(ChatMessage message, ChatMessage.State state,
 			ChatMessage.Failure failure) {

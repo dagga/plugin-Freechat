@@ -74,7 +74,7 @@ public final class ChatMessage {
 	 * @param time In ms since 1970. For a received message, the time which its edition gives,
 	 *     rounded down to the minute. For one of the user's, the time at which it was sent until
 	 *     it is published; once published, that time rounded down to the minute, or the time of
-	 *     its edition, rounded down too, if it waited more than 20 min for it.
+	 *     its edition, rounded down too, if it waited more than 5 min for it.
 	 * @param failure Non-null exactly when the state is FAILED or UNCERTAIN.
 	 */
 	public ChatMessage(long id, RoomName room, ChatMember author, long time, String text,
