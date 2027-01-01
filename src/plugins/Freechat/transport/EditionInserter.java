@@ -45,6 +45,17 @@ public interface EditionInserter {
 		boolean isPresenceEdition, Callback callback);
 
 	/**
+	 * The identity stops publishing, at a switch to another own identity (doc/protocol.md section
+	 * 7.2): the date hints which wait for their delay or are being inserted are cancelled, and no
+	 * date hint follows its editions whose insert is running. The inserts of editions go on. If the
+	 * identity publishes again later, its next presence edition is followed by the hints which were
+	 * cancelled. Does nothing by default, for an inserter without date hints.
+	 *
+	 * @param identityInsertURI The insert URI given to {@link #insert} for its editions.
+	 */
+	default void cancelDateHints(FreenetURI identityInsertURI) {}
+
+	/**
 	 * The result of an insert, given at most once per insert, never after
 	 * {@link Cancellable#cancel()}. It is usually called on a thread of fred, and must return
 	 * quickly. If fred refuses the insert at once, it is called on the caller's thread before

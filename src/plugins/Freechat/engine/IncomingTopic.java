@@ -17,12 +17,16 @@ public final class IncomingTopic {
 	private final String author;
 	private final Topic topic;
 	private final long sequence;
+	private final boolean timeUnknown;
 
-	IncomingTopic(RoomName room, String author, Topic topic, long sequence) {
+	/** @param timeUnknown See {@link #isTimeUnknown()}. */
+	IncomingTopic(RoomName room, String author, Topic topic, long sequence,
+			boolean timeUnknown) {
 		this.room = room;
 		this.author = author;
 		this.topic = topic;
 		this.sequence = sequence;
+		this.timeUnknown = timeUnknown;
 	}
 
 	public RoomName getRoom() {
@@ -53,8 +57,19 @@ public final class IncomingTopic {
 		return sequence;
 	}
 
+	/**
+	 * Whether nobody can tell when the topic was set: its time was in the future, and it was in
+	 * the first edition of the member read in the session, which may repeat a topic set long ago.
+	 * {@link #getTime()} is then the time of reception, and any topic whose time is known wins.
+	 */
+	public boolean isTimeUnknown() {
+		return timeUnknown;
+	}
+
 	/** Whether this topic replaces the other one as the topic of the room. */
 	boolean isAfter(IncomingTopic other) {
+		if(timeUnknown != other.timeUnknown)
+			return !timeUnknown;
 		return getTime() > other.getTime()
 			|| (getTime() == other.getTime() && sequence > other.sequence);
 	}

@@ -6,8 +6,15 @@ package plugins.Freechat.transport;
 import static java.util.concurrent.TimeUnit.MINUTES;
 
 import java.net.MalformedURLException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 
 import freenet.client.InsertBlock;
 import freenet.client.InsertContext;
@@ -47,6 +54,10 @@ import freenet.support.io.ResumeFailedException;
  * <li>as bulk inserts of low priority, since nobody waits for them. Their failures are only
  * logged.</li>
  * </ul>
+ * Those of an identity which stops publishing are cancelled, see
+ * {@link #cancelDateHints(FreenetURI)}: a bulk insert may last long enough to run beside the
+ * editions of the next identity.
+ *
  * The hints still tell, per room, on which UTC days a member was present: doc/protocol.md section
  * 7.3.
  */
@@ -66,6 +77,22 @@ final class FredEditionInserter implements EditionInserter {
 	private final Random random;
 
 	private final DateHintSchedule dateHints = new DateHintSchedule();
+
+	/** The date hints of an own identity since it started publishing. */
+	private static final class Publication {
+		/** Whether the identity stopped publishing. Guarded by this. */
+		boolean stopped = false;
+		/** Its hints which wait or are being inserted. Guarded by this. */
+		final Set<FredRequest> hints = new HashSet<FredRequest>();
+
+		synchronized void remove(FredRequest hint) {
+			hints.remove(hint);
+		}
+	}
+
+	/** The identities which publish, by the routing key of their insert URI. Guarded by itself. */
+	private final Map<ByteBuffer, Publication> publications =
+		new HashMap<ByteBuffer, Publication>();
 
 	FredEditionInserter(FredNode node, RequestSet requests, Random random) {
 		this.node = node;
@@ -92,6 +119,36 @@ final class FredEditionInserter implements EditionInserter {
 			request.onFailure(e, null);
 		}
 		return request;
+	}
+
+	private Publication publicationOf(FreenetURI identityInsertURI) {
+		ByteBuffer key = ByteBuffer.wrap(identityInsertURI.getRoutingKey());
+		synchronized(publications) {
+			Publication publication = publications.get(key);
+			if(publication == null) {
+				publication = new Publication();
+				publications.put(key, publication);
+			}
+			return publication;
+		}
+	}
+
+	@Override
+	public void cancelDateHints(FreenetURI identityInsertURI) {
+		Publication publication;
+		synchronized(publications) {
+			publication = publications.remove(ByteBuffer.wrap(identityInsertURI.getRoutingKey()));
+		}
+		if(publication == null)
+			return;
+		List<FredRequest> toCancel;
+		synchronized(publication) {
+			publication.stopped = true;
+			toCancel = new ArrayList<FredRequest>(publication.hints);
+			publication.hints.clear();
+		}
+		for(FredRequest hint : toCancel)
+			hint.cancel();
 	}
 
 	/**
@@ -124,7 +181,8 @@ final class FredEditionInserter implements EditionInserter {
 	 * delay, see the class documentation. The hints and their data are those of the time of the
 	 * edition, even if a period ends during the delay.
 	 */
-	private void scheduleDateHints(FreenetURI identityInsertURI, String room, long edition) {
+	private void scheduleDateHints(FreenetURI identityInsertURI, String room, long edition,
+			Publication publication) {
 		InsertableUSK usk;
 		try {
 			usk = InsertableUSK.createInsertable(
@@ -140,26 +198,34 @@ final class FredEditionInserter implements EditionInserter {
 			periods[i] = hint.get(types[i]);
 		// The request URI rather than the insert URI identifies the USK in memory and in the log.
 		String uskID = usk.getUSK().copy(0).getURI().toString();
-		boolean[] due = dateHints.takeDue(uskID, periods);
-		boolean anyDue = false;
-		for(boolean d : due)
-			anyDue |= d;
-		if(!anyDue)
-			return;
 		long delay = (long) (random.nextDouble() * MAX_DATE_HINT_DELAY_MILLIS);
 		DelayedDateHints hints;
-		try {
-			// In the order of USKDateHint.Type.values(), as the periods.
-			hints = new DelayedDateHints(uskID, periods, due, hint.getInsertURIs(usk),
-				hint.getData(edition).getBytes(StandardCharsets.UTF_8));
-		} catch(IllegalStateException e) {
-			return; // Terminated
+		synchronized(publication) {
+			if(publication.stopped)
+				return;
+			boolean[] due = dateHints.takeDue(uskID, periods);
+			boolean anyDue = false;
+			for(boolean d : due)
+				anyDue |= d;
+			if(!anyDue)
+				return;
+			try {
+				// In the order of USKDateHint.Type.values(), as the periods.
+				hints = new DelayedDateHints(publication, uskID, periods, due,
+					hint.getInsertURIs(usk),
+					hint.getData(edition).getBytes(StandardCharsets.UTF_8));
+			} catch(IllegalStateException e) {
+				return; // Terminated
+			}
+			publication.hints.add(hints);
 		}
 		hints.started(node.schedule(hints, delay));
 	}
 
 	/** The date hints of a presence edition, waiting for their random delay. */
 	private final class DelayedDateHints extends FredRequest implements Runnable {
+
+		private final Publication publication;
 
 		private final String uskID;
 
@@ -171,9 +237,10 @@ final class FredEditionInserter implements EditionInserter {
 
 		private final byte[] data;
 
-		DelayedDateHints(String uskID, String[] periods, boolean[] due, FreenetURI[] uris,
-				byte[] data) {
+		DelayedDateHints(Publication publication, String uskID, String[] periods, boolean[] due,
+				FreenetURI[] uris, byte[] data) {
 			super(requests);
+			this.publication = publication;
 			this.uskID = uskID;
 			this.periods = periods;
 			this.due = due;
@@ -184,15 +251,23 @@ final class FredEditionInserter implements EditionInserter {
 		@Override
 		public void run() {
 			if(!finish())
-				return; // Terminated
+				return; // Terminated, or the identity stopped publishing
+			publication.remove(this);
 			for(int i = 0; i < uris.length; i++) {
 				if(!due[i])
 					continue;
 				DateHintInsert insert;
-				try {
-					insert = new DateHintInsert(uskID, i, periods[i]);
-				} catch(IllegalStateException e) {
-					return; // Terminated
+				synchronized(publication) {
+					if(publication.stopped) {
+						dateHints.onFailed(uskID, i, periods[i]);
+						continue;
+					}
+					try {
+						insert = new DateHintInsert(publication, uskID, i, periods[i]);
+					} catch(IllegalStateException e) {
+						return; // Terminated
+					}
+					publication.hints.add(insert);
 				}
 				try {
 					insert.started(node.insert(newInsertBlock(uris[i], data), newInsertContext(),
@@ -200,6 +275,14 @@ final class FredEditionInserter implements EditionInserter {
 				} catch(InsertException e) {
 					insert.onFailure(e, null);
 				}
+			}
+		}
+
+		@Override
+		void onCancelledByFreechat() {
+			for(int i = 0; i < periods.length; i++) {
+				if(due[i])
+					dateHints.onFailed(uskID, i, periods[i]);
 			}
 		}
 	}
@@ -215,6 +298,8 @@ final class FredEditionInserter implements EditionInserter {
 
 		private final boolean isPresenceEdition;
 
+		private final Publication publication;
+
 		private final Callback callback;
 
 		Request(FreenetURI identityInsertURI, String room, long edition,
@@ -224,6 +309,7 @@ final class FredEditionInserter implements EditionInserter {
 			this.room = room;
 			this.edition = edition;
 			this.isPresenceEdition = isPresenceEdition;
+			this.publication = publicationOf(identityInsertURI);
 			this.callback = callback;
 		}
 
@@ -234,7 +320,7 @@ final class FredEditionInserter implements EditionInserter {
 			Logger.normal(this, "Inserted edition " + edition + " in room " + room);
 			callback.onInserted(node.currentTimeMillis());
 			if(isPresenceEdition)
-				scheduleDateHints(identityInsertURI, room, edition);
+				scheduleDateHints(identityInsertURI, room, edition, publication);
 		}
 
 		@Override
@@ -279,14 +365,17 @@ final class FredEditionInserter implements EditionInserter {
 	/** The insert of a date hint. Nobody waits for it, see the class documentation. */
 	private final class DateHintInsert extends FredRequest implements ClientPutCallback {
 
+		private final Publication publication;
+
 		private final String uskID;
 
 		private final int type;
 
 		private final String period;
 
-		DateHintInsert(String uskID, int type, String period) {
+		DateHintInsert(Publication publication, String uskID, int type, String period) {
 			super(requests);
+			this.publication = publication;
 			this.uskID = uskID;
 			this.type = type;
 			this.period = period;
@@ -294,7 +383,10 @@ final class FredEditionInserter implements EditionInserter {
 
 		@Override
 		public void onSuccess(BaseClientPutter state) {
-			if(finish() && Logger.shouldLog(Logger.LogLevel.MINOR, this))
+			if(!finish())
+				return;
+			publication.remove(this);
+			if(Logger.shouldLog(Logger.LogLevel.MINOR, this))
 				Logger.minor(this, "Inserted the date hint " + period + " of " + uskID);
 		}
 
@@ -302,12 +394,18 @@ final class FredEditionInserter implements EditionInserter {
 		public void onFailure(InsertException e, BaseClientPutter state) {
 			if(!finish())
 				return;
+			publication.remove(this);
 			// A collision means that the hint of this period exists: inserted before a restart.
 			if(FredFailures.toFailure(e).getKind() == TransportFailure.Kind.COLLISION)
 				return;
 			dateHints.onFailed(uskID, type, period);
 			Logger.normal(this, "Inserting the date hint " + period + " of " + uskID
 				+ " failed: " + e.getMessage());
+		}
+
+		@Override
+		void onCancelledByFreechat() {
+			dateHints.onFailed(uskID, type, period);
 		}
 
 		@Override

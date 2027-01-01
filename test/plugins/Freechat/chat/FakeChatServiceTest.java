@@ -298,12 +298,12 @@ public final class FakeChatServiceTest {
 	@Test public void roundsTimesDownToTheMinute() throws Exception {
 		publishInLobby(true);
 		ChatMessage late = service.sendMessage(lobby, "late", false).get().get(0);
-		// Waited more than 20 min: the time of its edition.
-		service.setTime(T + 21 * MINUTE + 30000);
-		assertEquals(T + 21 * MINUTE,
+		// Waited more than 5 min: the time of its edition.
+		service.setTime(T + 6 * MINUTE + 30000);
+		assertEquals(T + 6 * MINUTE,
 			service.simulateMessageState(late, ChatMessage.State.PUBLISHED, null).getTime());
-		service.setTime(T + 22 * MINUTE + 59999);
-		assertEquals(T + 22 * MINUTE,
+		service.setTime(T + 7 * MINUTE + 59999);
+		assertEquals(T + 7 * MINUTE,
 			service.simulateMessage(lobby, BOB, "hello", false).getTime());
 	}
 

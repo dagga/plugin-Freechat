@@ -215,6 +215,54 @@ public final class FredEditionInserterTest {
 	}
 
 	@Test
+	public void testCancelDateHintsWhichWait() {
+		insertPresence("hyphanet", 42);
+		insertPresence("other", 7);
+		TestIdentity next = new TestIdentity(2);
+		inserter.insert(next.insertURI, "hyphanet", 0, new byte[10], true, callback);
+		node.inserts.get(2).callback.onSuccess(null);
+		assertEquals(3, node.jobs.size());
+
+		inserter.cancelDateHints(identity.insertURI);
+		assertEquals(1, node.jobs.get(0).cancelCount);
+		assertEquals(1, node.jobs.get(1).cancelCount);
+		assertEquals(0, node.jobs.get(2).cancelCount); // Another identity
+		// The job may have started just before.
+		node.jobs.get(0).job.run();
+		assertEquals(3, node.inserts.size());
+
+		// If the identity publishes again, its hints follow the next presence edition.
+		insertPresence("hyphanet", 43);
+		assertEquals(4, node.jobs.size());
+		node.jobs.get(3).run();
+		assertEquals(4 + 4, node.inserts.size());
+	}
+
+	@Test
+	public void testCancelDateHintsWhichAreInserted() {
+		insertPresence("hyphanet", 42);
+		node.jobs.get(0).run();
+		node.inserts.get(1).callback.onSuccess(null);
+		inserter.cancelDateHints(identity.insertURI);
+		assertEquals(0, node.inserts.get(1).cancelCount); // Finished already
+		for(FakeFredNode.Insert hint : node.inserts.subList(2, 5))
+			assertEquals(1, hint.cancelCount);
+		insertPresence("hyphanet", 43);
+		node.jobs.get(1).run();
+		assertEquals(6 + 3, node.inserts.size());
+	}
+
+	@Test
+	public void testNoDateHintAfterAnInsertWhichEndsOnceTheyAreCancelled() {
+		inserter.insert(identity.insertURI, "hyphanet", 42, new byte[10], true, callback);
+		inserter.cancelDateHints(identity.insertURI);
+		assertEquals(0, node.inserts.get(0).cancelCount);
+		node.inserts.get(0).callback.onSuccess(null);
+		assertEquals(1, callback.results.size());
+		assertTrue(node.jobs.isEmpty());
+	}
+
+	@Test
 	public void testTerminateStopsInsertsAndPendingDateHints() {
 		FredTransport transport = new FredTransport(node, new Random(1));
 		EditionInserter inserter = transport.getInserter();
