@@ -16,6 +16,7 @@ import plugins.Freechat.chat.ChatMember;
 import plugins.Freechat.chat.ChatMessage;
 import plugins.Freechat.chat.ChatTopic;
 import plugins.Freechat.chat.RoomView;
+import plugins.Freechat.protocol.RoomName;
 
 public final class EventLogTest {
 
@@ -105,8 +106,8 @@ public final class EventLogTest {
 	@Test
 	public void testOlderTopicIsNotAChange() {
 		ChatMember bob = new ChatMember(WebFixture.BOB, "bob", "bob|BOB1");
-		web.log.topicChanged(100, web.lobby, new ChatTopic(web.lobby, "new", bob, 2000));
-		web.log.topicChanged(101, web.lobby, new ChatTopic(web.lobby, "old", bob, 1000));
+		web.log.topicChanged(100, web.lobby, new ChatTopic(web.lobby, "new", bob, web.now));
+		web.log.topicChanged(101, web.lobby, new ChatTopic(web.lobby, "old", bob, web.now - 1000));
 		web.log.topicChanged(102, web.lobby, null);
 		List<Notice> notices = web.log.getNotices(web.lobby);
 		assertEquals(Notice.Type.TOPIC, notices.get(notices.size() - 3).getType());
@@ -173,5 +174,55 @@ public final class EventLogTest {
 				return web.now;
 			}
 		};
+	}
+
+	@Test
+	public void testRenameNamesTheNoticesAnew() {
+		web.service.simulateMemberJoined(web.lobby, WebFixture.BOB, null);
+		assertTrue(RoomPageTest.text(web.lobbyPage()).contains("?|BOB1 joined #lobby"));
+		web.service.simulateRename(WebFixture.BOB, "bob");
+		String text = RoomPageTest.text(web.lobbyPage());
+		assertTrue(text, text.contains("bob|BOB1 joined #lobby"));
+		assertFalse(text, text.contains("?|BOB1"));
+	}
+
+	@Test
+	public void testRenameOfWhoSetTheTopicIsNotAChange() {
+		// The service tells the topic again when the name of its member changes.
+		ChatMember unknown = new ChatMember(WebFixture.BOB, null, "?|BOB1");
+		ChatMember bob = new ChatMember(WebFixture.BOB, "bob", "bob|BOB1");
+		web.log.topicChanged(100, web.lobby, new ChatTopic(web.lobby, "News", unknown, web.now));
+		int count = web.log.getNotices(web.lobby).size();
+		web.log.memberRenamed(101, unknown, bob);
+		web.log.topicChanged(102, web.lobby, new ChatTopic(web.lobby, "News", bob, web.now));
+		assertEquals(count, web.log.getNotices(web.lobby).size());
+		// The page still hears of it, and renews its topic.
+		assertEquals(102, web.log.getUpdates(web.lobby, 101, 102).seq);
+	}
+
+	@Test
+	public void testTopicSetBeforeTheJoinIsNotAChange() {
+		ChatMember bob = new ChatMember(WebFixture.BOB, "bob", "bob|BOB1");
+		RoomName news = RoomName.parse("news");
+		web.now += 24 * 60 * 60 * 1000;
+		web.service.join(news);
+		long joined = web.now;
+		web.log.topicChanged(100, news, new ChatTopic(news, "Old", bob,
+			joined - EventLog.TOPIC_AGE_MILLIS - 1));
+		web.log.topicChanged(101, news, new ChatTopic(news, "New", bob, joined));
+		List<Notice> notices = web.log.getNotices(news);
+		assertEquals("The topic is now: Old (set by bob|BOB1)",
+			RoomPageTest.text(LogLines.text(notices.get(notices.size() - 2), news)));
+		assertEquals("bob|BOB1 changed the topic to: New",
+			RoomPageTest.text(LogLines.text(notices.get(notices.size() - 1), news)));
+	}
+
+	@Test
+	public void testOlderClearedTopic() {
+		ChatMember bob = new ChatMember(WebFixture.BOB, "bob", "bob|BOB1");
+		web.log.topicChanged(100, web.lobby, new ChatTopic(web.lobby, "", bob, 1000));
+		List<Notice> notices = web.log.getNotices(web.lobby);
+		assertEquals("There is no topic now.", LogLines.text(notices.get(notices.size() - 1),
+			web.lobby));
 	}
 }

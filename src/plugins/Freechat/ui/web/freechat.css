@@ -113,7 +113,7 @@
 	color: #b60;
 }
 
-.freechat-state {
+.freechat-state, .freechat-score {
 	font-size: smaller;
 }
 

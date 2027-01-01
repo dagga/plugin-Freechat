@@ -35,7 +35,14 @@ class WebFixture {
 		}
 	});
 	final Actions actions = new Actions(service, log, PASSWORD);
-	final RoomPage roomPage = new RoomPage(service, log, actions, PASSWORD);
+	/** The Scores of the members, by ID, which the plugin knows. */
+	final Map<String, Integer> scoresByID = new HashMap<String, Integer>();
+	final MemberScores scores = new MemberScores() {
+		@Override public Integer getScore(String identityID) {
+			return scoresByID.get(identityID);
+		}
+	};
+	final RoomPage roomPage = new RoomPage(service, log, actions, PASSWORD, scores);
 	/** What the plugin tells of its IRC server. */
 	IrcStatus irc = IrcStatus.running("127.0.0.1", 6667);
 	final Supplier<IrcStatus> ircStatus = new Supplier<IrcStatus>() {

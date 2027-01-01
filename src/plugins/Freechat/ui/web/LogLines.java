@@ -161,7 +161,7 @@ final class LogLines {
 			case TOPIC:
 				return notice.getText().isEmpty() ? "Notice.TopicCleared" : "Notice.Topic";
 			case TOPIC_NOW:
-				return notice.getMember() == null ? "Notice.TopicNone" : "Notice.TopicNow";
+				return notice.getText().isEmpty() ? "Notice.TopicNone" : "Notice.TopicNow";
 			case PRESENCE:
 				return "Notice.Presence." + notice.getPresence().name();
 			default:

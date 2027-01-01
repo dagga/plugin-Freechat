@@ -278,4 +278,19 @@ public final class ChatEngineIdentityTest extends ChatEngineTestBase {
 		answerCounterCheck(ALICE);
 		assertEquals(ALICE.insertURI, onlyInsert().uri);
 	}
+
+	@Test public void theScoresAreThoseOfTheViewIdentity() {
+		startWithAlice();
+		assertNull(engine.getScore(CAROL.id));
+		acceptMembers(ALICE.id, CAROL);
+		assertEquals(Integer.valueOf(10), engine.getScore(CAROL.id));
+		assertNull(engine.getScore(DAVE.id));
+
+		// Another view identity gives other Scores: none is known until WoT tells them.
+		joinPresent(ALICE);
+		get(engine.setActiveIdentity(BOB.id));
+		assertNull(engine.getScore(CAROL.id));
+		acceptMembers(BOB.id, CAROL);
+		assertEquals(Integer.valueOf(10), engine.getScore(CAROL.id));
+	}
 }
