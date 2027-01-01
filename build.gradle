@@ -3,7 +3,9 @@ defaultTasks 'jar', 'test'
 sourceSets.main.java.srcDirs = ['src/']
 // The files of the web interface, its texts and its style sheet, lie next to their classes.
 sourceSets.main.resources { srcDirs = ['src/']; exclude '**/*.java' }
-sourceSets.test.java.srcDirs = ['test/']
+// The measurement tool of doc/measurements.md: never part of Freechat.jar, which only holds main.
+sourceSets { measure { java.srcDirs = ['tools/measure/src/'] } }
+sourceSets.test.java.srcDirs = ['test/', 'tools/measure/test/']
 javadoc.enabled = false
 
 // Hyphanet runs on Java 8 and later, so Freechat must too. Since Java 9, "release" also checks that
@@ -27,6 +29,11 @@ dependencies {
 	testImplementation fileTree(dir: findProperty('fredOutput') ?: '../fred/build/output/',
 		include: '*.jar')
 	testImplementation 'junit:junit:4.13.2'
+	// The tool reuses Freechat's classes for the editions, and fred's for the keys.
+	measureImplementation sourceSets.main.output
+	measureImplementation fileTree(dir: findProperty('fredOutput') ?: '../fred/build/output/',
+		include: '*.jar')
+	testImplementation sourceSets.measure.output
 }
 
 task getGitRevision(type: Exec) {
@@ -55,6 +62,19 @@ jar {
 	preserveFileTimestamps = false
 	reproducibleFileOrder = true
 	manifest { attributes('Plugin-Main-Class': 'plugins.Freechat.Freechat') }
+}
+
+// "./gradlew measureTool", then "java -cp 'build/measure/*' freechat.measure.Main". The tool runs
+// outside of Gradle: a run takes hours, and a Ctrl-C must reach it so that it cancels its requests.
+task measureJar(type: Jar) {
+	archiveFileName = 'freechat-measure.jar'
+	destinationDirectory = layout.buildDirectory.dir('measure-jar')
+	from sourceSets.measure.output, sourceSets.main.output
+}
+task measureTool(type: Sync) {
+	from measureJar, fileTree(dir: findProperty('fredOutput') ?: '../fred/build/output/',
+		include: '*.jar')
+	into layout.buildDirectory.dir('measure')
 }
 
 test {
