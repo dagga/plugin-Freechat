@@ -58,7 +58,7 @@ public final class SettingsPageTest {
 		reply = web.settingsPage.post(WebFixture.form(WebInterface.FORM_PASSWORD, "wrong",
 			SettingsPage.IRC_PORT, "7000"));
 		assertEquals(403, reply.getStatus());
-		assertEquals(IrcSettings.DEFAULT, web.ircSettings);
+		assertEquals(WebFixture.IRC_ON, web.ircSettings);
 	}
 
 	/** @return The notices of the status window, one a line, "INFO text" or "ERROR text". */
@@ -156,7 +156,7 @@ public final class SettingsPageTest {
 			Reply reply = web.postSettings(SettingsPage.IRC_ENABLED, "1",
 				SettingsPage.IRC_PORT, port);
 			assertEquals("303 " + SETTINGS, reply.toString());
-			assertEquals(port, IrcSettings.DEFAULT, web.ircSettings);
+			assertEquals(port, WebFixture.IRC_ON, web.ircSettings);
 		}
 		assertTrue(web.settingsPage().contains("The port must be a number from 1 to 65535"));
 	}
@@ -174,7 +174,7 @@ public final class SettingsPageTest {
 	public void testNotSaved() {
 		web.ircSettingsFailure = new IOException("<disk full>");
 		web.postSettings(SettingsPage.IRC_ENABLED, "1", SettingsPage.IRC_PORT, "7000");
-		assertEquals(IrcSettings.DEFAULT, web.ircSettings);
+		assertEquals(WebFixture.IRC_ON, web.ircSettings);
 		String html = web.settingsPage();
 		assertTrue(html, html.contains("The settings cannot be saved"));
 		assertTrue(html, html.contains("&lt;disk full&gt;"));

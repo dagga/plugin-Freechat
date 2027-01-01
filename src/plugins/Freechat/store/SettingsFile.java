@@ -24,7 +24,7 @@ import plugins.Freechat.ui.IrcSettings;
  * versions can add settings within the same version, as {@link StateStore} does. A missing file
  * gives the defaults. A file which is damaged or of a later version cannot be read: the caller
  * then uses the defaults, and tells the user, since losing the settings may turn the IRC server
- * on again. It never costs a message.
+ * off. It never costs a message.
  *
  * Thread-safe.
  */

@@ -74,6 +74,11 @@ public final class IrcServer {
 		int passwordFailureDelayMillis = 1000;
 		/** The send buffer of the sockets, or 0 for the system's. */
 		int sendBufferSize = 0;
+		/**
+		 * How old a message is on arrival, at least, for the client to be told its time: more
+		 * than its time rounded down to the minute and a usual delivery explain.
+		 */
+		int lateMessageMillis = 3 * 60 * 1000;
 		/** The most messages shown again when a client opens a channel. */
 		int maxReplay = 100;
 		/** How long {@link IrcServer#stop()} waits for the threads. */
