@@ -184,7 +184,8 @@ public final class EditionDecoder {
 				+ TextRules.utf8Length(text) + " bytes or with a control character: "
 				+ quote(text));
 		}
-		return new Topic(text, parseTime(TOPIC_TIME, time, receptionTime));
+		return new Topic(text, parseTime(TOPIC_TIME, time, receptionTime),
+			parseNumber(TOPIC_TIME, time));
 	}
 
 	/**

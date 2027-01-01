@@ -69,6 +69,9 @@ final class FakeEditionInserter implements EditionInserter {
 
 	final List<Insert> inserts = new ArrayList<Insert>();
 
+	/** The identities given to {@link #cancelDateHints(FreenetURI)}. */
+	final List<FreenetURI> dateHintsCancelled = new ArrayList<FreenetURI>();
+
 	/** If set, thrown by the next insert() instead of inserting. */
 	RuntimeException refusal;
 
@@ -89,6 +92,10 @@ final class FakeEditionInserter implements EditionInserter {
 				insert.cancelled = true;
 			}
 		};
+	}
+
+	@Override public void cancelDateHints(FreenetURI identityInsertURI) {
+		dateHintsCancelled.add(identityInsertURI);
 	}
 
 	/** The inserts which neither ended nor were cancelled. */

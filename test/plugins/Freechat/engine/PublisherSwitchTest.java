@@ -115,6 +115,17 @@ public final class PublisherSwitchTest extends PublisherTestBase {
 		assertEquals(BOB.getInsertURI(), inserter.last().insertURI);
 	}
 
+	/** The date hints of the previous identity would still be published during the switch. */
+	@Test
+	public void switchCancelsTheDateHintsOfThePreviousIdentity() throws IOException {
+		startPresent();
+		part(ROOM);
+		assertTrue(inserter.dateHintsCancelled.isEmpty());
+		switchTo(BOB);
+		assertEquals(Collections.singletonList(ALICE.getInsertURI()),
+			inserter.dateHintsCancelled);
+	}
+
 	@Test
 	public void switchingBackCancelsTheSwitch() throws IOException {
 		startPresent();

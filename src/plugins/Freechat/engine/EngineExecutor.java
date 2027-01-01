@@ -19,8 +19,10 @@ import plugins.Freechat.transport.Cancellable;
  *
  * <b>Clocks:</b> {@link #currentTimeMillis()} is the wall clock, but a delay may be measured on
  * another clock, which on some systems stops while the computer sleeps. A delayed job may thus
- * run later than its delay says: a job which must know whether something is due compares times
- * of currentTimeMillis(), and does not assume that its delay is the time which went by.
+ * run later than its delay says. The wall clock also moves when the user or NTP sets it, which is
+ * common just after the start of a node: a job which must know whether something is due, or how
+ * long ago something happened in the session, compares times of {@link #elapsedMillis()}. Those of
+ * currentTimeMillis() are for what is published, stored, or compared with a time read.
  *
  * {@link SingleThreadExecutor} is the implementation for a running node; the tests use a manual
  * one, whose clock they move themselves and whose jobs take no time.
@@ -49,8 +51,19 @@ public interface EngineExecutor {
 	 */
 	Cancellable schedule(Runnable job, long delayMillis);
 
-	/** @return The time in ms since 1970, the clock to compare the engine's times with. */
+	/** @return The time in ms since 1970, by the clock of the computer, which may be set. */
 	long currentTimeMillis();
+
+	/**
+	 * The clock on which the delays of {@link #schedule(Runnable, long)} are measured, from any
+	 * origin: it never moves back, and does not follow a change of the wall clock. By default the
+	 * wall clock, for an executor whose wall clock is never set.
+	 *
+	 * @return A time in ms, only to compare with others of this method in the same session.
+	 */
+	default long elapsedMillis() {
+		return currentTimeMillis();
+	}
 
 	/** @return Whether the calling thread is the one which runs the jobs, within a job. */
 	boolean isEngineThread();
