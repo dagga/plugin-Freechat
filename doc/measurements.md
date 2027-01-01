@@ -1,0 +1,217 @@
+# Measurements on the real network
+
+**Status: prepared, not run.** The short run of section 3 is approved (2027-01-01: 1 h, 130 inserts and 1600 requests in total); it still needs a second node. Issues #5 (latency with the mitigations) and #6 (load of a room with 10 to 30 members). Every run inserts from a real node, so **each one needs the user's approval first**. The result tables below are empty on purpose.
+
+The tool is in `tools/measure/`. It is never part of `Freechat.jar`.
+
+## 1. What is measured
+
+### Hypotheses
+
+| | Hypothesis | From |
+|---|---|---|
+| H1 | With the mitigations, a message is received in about 1 min in the worst case | epic #1, section 3 |
+| H2 | About 1 edition in 6 loses its ULPR offer, and the follow-up catches it within about 30 s | epic #1, sections 2 and 3 |
+| H3 | A request repeated every 20 to 30 s really leaves the node. It may not: after failures, fred can answer `RECENTLY_FAILED` (code 30) by itself for some minutes | fred's `FailureTable` and `PeerManager` |
+| H4 | A room can hold between a few dozen and about a hundred present members | epic #1, section 4 |
+
+### Two variants
+
+Reading the plugin showed two differences from the epic, which change what H1 and H2 can give:
+
+- **One insert at a time.** `Publisher` waits for the end of an insert (median 74 s in the epic) before the next one in the same room, and counts the 20 to 30 s of the follow-up from that end. The epic overlapped its inserts and counted from the message.
+- **Only the next edition is requested.** While edition N is missing, `RoomReader` does not request N+1 before 12 min of silence. A follow-up in edition N+1 therefore cannot replace a lost edition N quickly.
+
+So the tool runs one of these:
+
+| Variant | Options | Behaviour |
+|---|---|---|
+| **P**, as the plugin | none | as above |
+| **O**, overlap and look-ahead | `--overlap --look-ahead` | inserts overlap, the follow-up is counted from the start of the insert, and each empty round also requests N+1 |
+
+### What the arithmetic already says
+
+The plan simulates the schedules with an edition that can be fetched after exactly 18 s and an insert that ends after exactly 74 s (the medians of the epic), without any loss. One author per gap, 90 messages every 20 s and 25 every 15 min, seed 1. **These are not measurements.** A real reception varies around 18 s, and losses make it worse:
+
+| Simulated, from the sending of the message | median | p90 | max | within 1 min |
+|---|---|---|---|---|
+| Variant P, a message every 20 s | 67 s | 102 s | 115 s | 39 % |
+| Variant P, a message every 15 min | 65 s | 97 s | 130 s | 32 % |
+| Variant O, a message every 20 s | 41 s | 50 s | 91 s | 98 % |
+| Variant O, a message every 15 min | 75 s | 119 s | 140 s | 36 % |
+
+- In an active room, variant P mostly waits for its own previous insert.
+- In an idle room, both variants wait for the next request, which comes every 1 to 2 min. **H1 cannot hold for the first message after a silence with these intervals**, even without any loss.
+
+## 2. Setup
+
+- **Two nodes** with FCP, both running and connected for at least an hour: an *author*, which only inserts, and a *subscriber*, which only fetches. Note the number of peers and the bandwidth limit of each one.
+- **They must not be peers of each other.** The tool checks it at the start and at the end, and refuses to start otherwise. The check needs full FCP access on both nodes. Without it, check by hand on the pages of the two nodes and add `--peers-checked-by-hand`.
+- **One clock:** the tool runs on one machine and measures with its clock. Do not change the clock during a run.
+- **No other heavy use** of the two nodes during a run.
+
+The tool uses throwaway SSK keys, made for each run and never written anywhere. Its editions have the real format, in a room named `measurement`. No WoT identity is used. The results hold no key, no address and no wall-clock time.
+
+## 3. Commands
+
+Build the tool, then set the two nodes. There is no default on purpose:
+
+```
+./gradlew measureTool
+A="--author=HOST:PORT --subscriber=HOST:PORT"
+measure() { java -cp 'build/measure/*' freechat.measure.Main "$@"; }
+```
+
+Without `--yes-insert-on-the-real-network`, each command below only prints its plan and opens no connection. Run it once like that, compare with the table of section 4, then add the flag.
+
+**Hard limits.** `--max-inserts`, `--max-requests` and `--max-duration` are never exceeded: the run stops instead of starting one more insert or request, retries included. Without them, a run stops at about twice its plan.
+
+**Short run, for #5.** The approved one. First the pilot, then the two variants at the same time, in two terminals:
+
+```
+measure latency $A --streams=20s:4 --overlap --look-ahead \
+  --max-inserts=8 --max-requests=60 --max-duration=8m --out=../freechat-results/short-pilot
+measure latency $A --streams=20s:15,2m:8,12m:2x4 \
+  --max-inserts=54 --max-requests=600 --max-duration=52m --out=../freechat-results/short-p
+measure latency $A --streams=20s:15,2m:8,12m:2x4 --overlap --look-ahead \
+  --max-inserts=68 --max-requests=940 --max-duration=52m --out=../freechat-results/short-o
+```
+
+| Short run | Planned | Inserts, planned / limit | Requests, planned / limit |
+|---|---|---|---|
+| Pilot, O | 3 min | 7 / 8 | 15 / 60 |
+| P | 33 min | 46 / 54 | 279 / 600 |
+| O | 32 min | 63 / 68 | 492 / 940 |
+| **Total** | **about 40 min, at most 1 h** | **116 / 130** | **786 / 1600** |
+
+It compares the two variants in an active room, with 15 and 8 messages each. It gives only 8 messages after a silence per variant, none after 90 min, and too few for a p99 or for the rate of losses: the criteria of section 6 need the long run below. Messages sent in the last 20 min before a stop may stay "open".
+
+The steps below are the long version, **not approved**.
+
+**Step 1, pilot.** A few minutes, to check the setup:
+
+```
+measure latency $A --streams=20s:10 --out=../freechat-results/pilot-p
+measure latency $A --streams=20s:10 --overlap --look-ahead --out=../freechat-results/pilot-o
+```
+
+**Step 2, latency (#5).** The two variants at the same time, in two terminals, so that both see the same network:
+
+```
+measure latency $A --out=../freechat-results/latency-p
+measure latency $A --overlap --look-ahead --out=../freechat-results/latency-o
+```
+
+Each one runs these streams together, each author with its own key. The gaps vary at random by up to 50 %, so that the inserts fall anywhere between two requests of the subscriber:
+
+| Gap | Messages | Case |
+|---|---|---|
+| 20 s | 90 | active conversation |
+| 2 min | 60 | slow conversation |
+| 15 min | 4 authors × 25 | first message after a silence |
+| 90 min | 2 authors × 4 | after a long silence |
+
+**Step 3, load (#6).** One size after the other, never together, with the variant chosen after step 2 (add `--overlap --look-ahead` for O):
+
+```
+measure load $A --members=10 --out=../freechat-results/load-10
+measure load $A --members=20 --out=../freechat-results/load-20
+measure load $A --members=30 --out=../freechat-results/load-30
+```
+
+Each member sends a message every 5 min on average (`--message-every`), at random times, for 1 h (`--duration`). That is 6 messages per minute in the room with 30 members.
+
+**To stop:** Ctrl-C. The tool removes its requests from both nodes, waits for their confirmation, closes the connections (fred then cancels anything left) and writes the results so far. Blocks which are already inserted stay on the network until they fall out of it.
+
+## 4. Expected cost
+
+Printed by the plan with the seed 1. For the long version. **Estimates, not results.** Without limits of its own, a run stops by itself at about twice these numbers. "At most" is the duration if messages are lost.
+
+| Run | Duration | At most | Inserts | Requests | Inserts per min | Requests per min | Sent for the inserts |
+|---|---|---|---|---|---|---|---|
+| Pilot, P | 8 min | 44 min | 6 | 20 | 0.8 | 2.5 | under 0.1 MiB |
+| Pilot, O | 5 min | 44 min | 13 | 29 | 2.2 | 5.0 | 0.1 MiB |
+| Latency, P | 7 h 47 | 8 h 24 | 578 | 4123 | 1.2 | 8.8 | 3.6 MiB |
+| Latency, O | 7 h 46 | 8 h 24 | 733 | 7477 | 1.6 | 16.0 | 4.6 MiB |
+| Load 10, P | 1 h 03 | 1 h 39 | 198 | 1567 | 3.1 | 24.6 | 1.2 MiB |
+| Load 20, P | 1 h 03 | 1 h 39 | 419 | 3159 | 6.6 | 49.7 | 2.6 MiB |
+| Load 30, P | 1 h 03 | 1 h 39 | 642 | 4751 | 10.1 | 74.7 | 4.0 MiB |
+| Load 10, O | 1 h 01 | 1 h 39 | 232 | 2693 | 3.8 | 43.7 | 1.4 MiB |
+| Load 20, O | 1 h 01 | 1 h 39 | 498 | 5434 | 8.1 | 88.1 | 3.1 MiB |
+| Load 30, O | 1 h 12 | 1 h 39 | 802 | 8970 | 11.1 | 123.7 | 5.0 MiB |
+
+- **In total:** about 8 h for steps 1 and 2 (a night), then about 3 h 10 for step 3 with one variant.
+- **Sent for the inserts** counts 3 blocks per insert (fred's 2 extra inserts), to the first node of each path only. The traffic of the requests is not estimated.
+- **A real room** spreads this load: each node only inserts its own editions, but requests those of all the others.
+
+## 5. Results of a run
+
+In the directory given by `--out`, which must not exist yet:
+
+- `events.csv`: each insert and each request, with its times and its result code. It is written during the run.
+- `messages.csv`: each message, with its latency, the edition which brought it, and how long before its insert the last request of the subscriber was.
+- `summary.txt`: min, median, mean, p90, p99, max, the share received within 1 min and the losses, per group and per member; the inserts and the requests per minute; the result codes.
+
+Two latencies are given: **from the start of the first insert**, to compare with epic #1, and **from the sending**, which is what the user feels: it adds the random delay of 2 to 8 s and the wait for the previous insert. A message not received 20 min after the start of its first insert is lost, and counts as such in the share within 1 min. If the run stops before those 20 min, it is "open" and is not counted as lost.
+
+The seed (`--seed`) gives the same schedule again. The keys and the network are never the same.
+
+## 6. Decision criteria
+
+**#5, latency from the sending, in each stream:**
+
+- **H1 holds** if p90 is at most 60 s, p99 at most 90 s, and nothing is lost. These thresholds are a proposal for "about 1 min".
+- **If only variant O passes** in the streams of 20 s and 2 min: change `Publisher` and `RoomReader` that way, and section 5 of `protocol.md`.
+- **If the streams of 15 and 90 min fail**, as the arithmetic says: either accept about 2 min for the first message after a silence and write it in `protocol.md`, or request more often in idle rooms, at the cost that #6 gives.
+- **H3:** if most of the unsuccessful requests end with code 30 instead of 13, requesting more often brings little. Compare the latency of the messages before choosing shorter intervals.
+
+**#6, limit of members present per room:** the largest size for which all of these hold:
+
+- p90 is at most 1.5 times that of the run with 10 members;
+- nothing is lost, and the share of failed inserts does not grow;
+- the subscriber keeps its schedule: the requests per minute stay within 10 % of the plan, and codes 15 (overload) and 14 (route not found) stay under 5 %.
+
+If 30 members pass, the limit is above 30: go on with `--members=50`, then 100, after a new approval. Do not extrapolate from three points.
+
+## 7. Limits of the method
+
+- One author node carries the inserts of all the members. If the latency grows with the size, it may be this node and not the room: compare the duration of the inserts between the sizes.
+- One subscriber, two nodes and one or two days. The epic had the same limit.
+- The authors and the reader are written for the tool, with the constants and the edition format of the plugin. They are not `Publisher` and `RoomReader` themselves.
+- Editions hold no topic and no list of seen editions, so they are a little smaller than real ones. Each one is a single SSK in both cases.
+- In #5, the streams share the two nodes. They stay far below the load of #6.
+
+## 8. Results
+
+*Not measured yet.*
+
+| Run | Date | Peers (author / subscriber) | End |
+|---|---|---|---|
+| Latency, P | | | |
+| Latency, O | | | |
+| Load 10 | | | |
+| Load 20 | | | |
+| Load 30 | | | |
+
+**Latency from the sending (#5)**
+
+| Variant | Gap | Received | Lost | min | median | mean | p90 | p99 | max | within 1 min |
+|---|---|---|---|---|---|---|---|---|---|---|
+| P | 20 s | | | | | | | | | |
+| P | 2 min | | | | | | | | | |
+| P | 15 min | | | | | | | | | |
+| P | 90 min | | | | | | | | | |
+| O | 20 s | | | | | | | | | |
+| O | 2 min | | | | | | | | | |
+| O | 15 min | | | | | | | | | |
+| O | 90 min | | | | | | | | | |
+
+**Load (#6)**
+
+| Members | Inserts per min | Requests per min | Failed inserts | Codes 13 / 30 / 14 / 15 | Received | Lost | median | p90 | max | Slowest member (median) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 10 | | | | | | | | | | |
+| 20 | | | | | | | | | | |
+| 30 | | | | | | | | | | |
+
+**Decisions:** none yet.
