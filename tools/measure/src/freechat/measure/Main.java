@@ -37,6 +37,7 @@ public final class Main {
 		+ "  --seed=NUMBER       of the schedule, never of the keys (1)\n"
 		+ "  --overlap           do not wait for the end of an insert before the next one\n"
 		+ "  --look-ahead        also request the edition after the awaited one in each round\n"
+		+ "  --no-local-checks   do not look in the datastore between two rounds\n"
 		+ "  --text-bytes=N      size of the messages (100)\n"
 		+ "  --max-inserts=N --max-requests=N --max-duration=1h  hard limits of this run\n"
 		+ "  --peers-checked-by-hand  if the nodes refuse to tell their peers\n"
@@ -109,6 +110,7 @@ public final class Main {
 		settings.seed = number("seed", "1", Long.MIN_VALUE, Long.MAX_VALUE);
 		settings.overlap = flag("overlap");
 		settings.lookAhead = flag("look-ahead");
+		settings.localChecks = !flag("no-local-checks");
 		settings.textBytes = (int)number("text-bytes", "100", 30, 400);
 		if(load) {
 			int members = (int)number("members", "10", 1, 100);

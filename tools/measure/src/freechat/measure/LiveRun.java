@@ -96,7 +96,8 @@ final class LiveRun {
 			notes.add("MEASUREMENT on two real nodes, seed " + settings.seed);
 			notes.add("End: " + reason);
 			notes.add("Author: " + (settings.overlap ? "overlapping inserts" : "as the plugin")
-				+ "; reader: " + (settings.lookAhead ? "looks ahead" : "as the plugin"));
+				+ "; reader: " + (settings.lookAhead ? "looks ahead" : "as the plugin")
+				+ (settings.localChecks ? ", with local checks" : ", without local checks"));
 			notes.add("Nodes at the start: " + before.description + "; at the end: "
 				+ after.description);
 			recorder.writeResults(end, notes);

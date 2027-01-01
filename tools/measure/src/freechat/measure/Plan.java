@@ -74,6 +74,9 @@ final class Plan {
 				: "as the plugin, one insert at a time, follow-up counted from its end",
 			settings.lookAhead ? "also requests the edition after the awaited one in each round"
 				: "as the plugin, requests the awaited edition only"));
+		text.append(settings.localChecks
+			? "  looks in the datastore between two rounds, which sends nothing\n"
+			: "  WITHOUT the looks of the plugin in the datastore between two rounds\n");
 		text.append(String.format(Locale.ROOT,
 			"Duration: about %s, at most %s if messages are lost or inserts fail%n",
 			hours(duration), hours(Math.min(settings.maxDuration,

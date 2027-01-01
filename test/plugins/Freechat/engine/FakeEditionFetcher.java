@@ -41,6 +41,11 @@ final class FakeEditionFetcher implements EditionFetcher {
 		};
 	}
 
+	@Override public Cancellable fetchLocally(FreenetURI identityRequestURI, String room,
+			long edition, Callback callback) {
+		throw new AssertionError("The publishing side requests its own editions");
+	}
+
 	Fetch last() {
 		if(fetches.isEmpty())
 			throw new AssertionError("No fetch");
