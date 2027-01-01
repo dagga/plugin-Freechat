@@ -899,7 +899,7 @@ public final class ChatEngine implements ChatService {
 				refreshStatus();
 				watchSwitch();
 			}
-		}, wait > 0 ? wait : SWITCH_WATCH_INTERVAL);
+		}, wait > 0 ? Math.min(wait, Publisher.MAX_SWITCH_WAIT) : SWITCH_WATCH_INTERVAL);
 	}
 
 	private void checkReady() throws ChatException {
@@ -1088,7 +1088,7 @@ public final class ChatEngine implements ChatService {
 		if(own != null) {
 			long ownSeconds = TimeUnit.MINUTES.toSeconds(TimeUnit.MILLISECONDS.toMinutes(
 				own.getTime()));
-			if(other == null || other.getTime() <= ownSeconds)
+			if(other == null || other.isTimeUnknown() || other.getTime() <= ownSeconds)
 				return new ChatTopic(room, own.getText(), member(view), own.getTime());
 		}
 		if(other == null)

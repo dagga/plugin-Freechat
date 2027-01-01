@@ -68,6 +68,11 @@ public final class ManualExecutor implements EngineExecutor {
 		return now + clockOffset;
 	}
 
+	/** Not moved by {@link #moveClock(long)}. */
+	@Override public long elapsedMillis() {
+		return now;
+	}
+
 	/** Moves the clock forward or back, as when the user sets the clock of the computer. The
 	 *  jobs keep their delays: they run when {@link #advance(long)} reaches them. */
 	public void moveClock(long millis) {

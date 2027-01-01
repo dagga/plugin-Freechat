@@ -1,8 +1,8 @@
 # Freechat protocol
 
-**Status: draft 1.** Nothing implements it yet.
+**Status: draft 1, implemented.** The code is in `src/plugins/Freechat`: `protocol` for the editions, `engine` for the timings, `transport` for the requests and inserts. The document stays a draft until the measurements below are made.
 
-- **Anonymity (#4):** the rules of section 7 are those proposed in #4, and are still under discussion.
+- **Anonymity (#4):** the rules of section 7 are those decided in #4 on 2026-12-15.
 - **Discovery (#3):** the rules of section 6.1 are those chosen in #3, options 1 and 3.
 
 The figures marked *initial* come from the first latency measurement (epic #1, section 2). The next measurements (#5, #6) will confirm or change them.
@@ -25,7 +25,7 @@ There is no server, no index of rooms, and no history on the network. A node kee
 
 ## 3. Rooms and keys
 
-**Room name.** It is the name of the IRC channel without its `#`, converted to lower case.
+**Room name.** It is the name of the IRC channel without its `#`, with `A` to `Z` converted to lower case.
 
 - Allowed characters: `a` to `z`, `0` to `9`, `-` and `_`.
 - Length: 1 to 32 characters.
@@ -41,7 +41,35 @@ USK@<routing key>,<crypto key>,<extra>/freechat-<room>/<edition>
 - The keys are those of the request URI of the member's WoT identity. The member inserts with the insert URI of that identity.
 - The edition numbers start at 0 and grow by 1 with each insert.
 - Edition N is the SSK `SSK@<keys>/freechat-<room>-<N>`, which is what fred requests for edition N of the USK. Freechat inserts and requests this SSK directly, not through fred's USK insert, which searches for the latest edition first.
-- **Date hints.** The first presence edition of each day, week, month and year (UTC) is followed by fred's USK date hints of that period, `SSK@<keys>/freechat-<room>-DATEHINT-<period>`, which hold its edition number in fred's format. They are inserted after a random delay of 0 to 10 min, and never after an edition with messages (section 7.1). A node which never read the member in this room starts its search for the latest edition from them (section 6.1, "First request").
+- The number *N* is written in decimal, without leading zeros.
+- **Date hints.** The first presence edition of each day, week, month and year (UTC) is followed by fred's USK date hints of that period, `SSK@<keys>/freechat-<room>-DATEHINT-<period>`, which hold its edition number. A node which never read the member in this room starts its search for the latest edition from them (section 3.1).
+  - They are inserted once the insert of the edition succeeded, after a random delay of 0 to 10 min. They name the periods of the moment of that success, even if a period ends during the delay.
+  - A **presence edition**, here, is an edition with `Presence=here` which has no new message and no new topic, and is not a follow-up (section 5). It may repeat messages. No other edition is followed by hints (section 7.1).
+  - An SSK cannot be replaced: the first hint of a period stays. After a restart, a node may insert the hints of the current periods again. The collision is ignored.
+
+**Format of the date hints.** It is the one of fred's `USKDateHint`. The periods are written without leading zeros:
+
+| Period | `<period>` | On 2026-12-31 | On 2027-01-03 |
+|---|---|---|---|
+| Year | `<year>` | `2026` | `2027` |
+| Month | `<year>-<month>`, where **January is 0** | `2026-11` | `2027-0` |
+| Day | `<year>-<month>-<day>`, with the same month | `2026-11-31` | `2027-0-3` |
+| Week | `<year of the week>-WEEK-<week>` | `2027-WEEK-1` | `2027-WEEK-2` |
+
+The weeks are those of the USA: a week starts on Sunday, and week 1 is the one which holds January 1st. The content of the four hints is the same three lines, each ended by a line feed: `HINT`, the edition number, and the day written as in the table. For example `HINT`, `1234`, `2026-11-31`.
+
+### 3.1 Looking up the latest edition
+
+Several rules of section 6 need the latest edition of a member, searched from a given edition *F*:
+
+1. The node requests the four date hints of the current periods. A hint which is missing or invalid is ignored, and so is one which names an edition before *F*.
+2. It requests the editions which the hints name, the highest first, then *F*, until one is found. If none is, the lookup found nothing.
+3. From the edition found, it requests the editions 1 further, then 2, 4, 8 and so on further from the last one found, until one is missing.
+4. It searches by halves between the last edition found and the first one missing.
+
+Only "not found" means that an edition is missing. If the request of an edition fails for another reason, for example when the node has too few peers, the lookup ends without a result and is tried again later.
+
+This assumes that the editions have no gap. If one is lost, the lookup may end on an edition which is not the latest: the node then goes on as usual from there. Another way to search is allowed: only the keys and the format of the hints matter to the other nodes.
 
 ## 4. Editions
 
@@ -49,10 +77,13 @@ USK@<routing key>,<crypto key>,<extra>/freechat-<room>/<edition>
 
 An edition is a text in UTF-8 made of lines `key=value`, separated by a line feed and ended by a line `End`. This is the format of fred's `SimpleFieldSet`, written and read without Base64 and without multiple values. Reading without Base64 matters: a text which starts with `=` is written `Text==…`, which a reader with Base64 enabled would misread.
 
-- **Keys:** printable ASCII, without spaces: fred's `SimpleFieldSet` trims them. A key appears at most once.
+- **UTF-8:** malformed UTF-8 is refused, not repaired.
+- **Keys:** printable ASCII, without spaces: fred's `SimpleFieldSet` trims them. A key is made of one or more parts separated by dots, none of them empty. Upper and lower case differ. A key appears at most once.
+- **Order:** the lines may come in any order, except `End`. Freechat writes them in the order of the table of section 4.2.
 - **Values:** everything after the first `=`. A value never contains a line feed or a carriage return.
-- **Unknown keys:** a reader ignores them. A later minor change can therefore add keys.
-- **Strict format:** no carriage return, no empty line, no comment line starting with `#`, and nothing after the line `End`. The final line feed after `End` is optional. Numbers may have leading zeros, `Version` included, except the indices `<i>` and `<j>`.
+- **Unknown keys:** a reader ignores them. A later minor change can therefore add keys. After `Message.` or `Seen.`, a part which is not made of digits, as in `Message.Foo.Bar`, makes an unknown key, while a number is always an index: `Message.2.Foo` belongs to message 2, which must then have its other fields.
+- **Strict format:** no carriage return, no empty line, no comment line starting with `#`, and nothing after the line `End`. The final line feed after `End` is optional.
+- **Numbers:** decimal digits only, without a sign, from 0 to 2^63 − 1. They may have leading zeros, `Version` included, except the indices `<i>` and `<j>`.
 
 **Filling order.** When everything does not fit, an edition keeps, in this order: the fields which are always there, the topic, the new messages, the repeated messages, then the `Seen` entries.
 
@@ -60,7 +91,7 @@ An edition is a text in UTF-8 made of lines `key=value`, separated by a line fee
 - **Repeated messages:** the most recent first.
 - **Space left:** once a category stops, the next ones may still use the space left. A short repeated message or `Seen` entries may follow a new message that waited.
 
-**Size.** An edition is at most **1024 bytes before compression**. It then always fits in one SSK block (`SSKBlock.DATA_LENGTH`), whatever the compression. It is inserted as a single SSK: never through a redirect to a CHK.
+**Size.** An edition is at most **1024 bytes before compression**. It then always fits in one SSK block (`SSKBlock.DATA_LENGTH`). It is inserted as a single SSK, as raw data: without compression, without metadata or MIME type, and never through a redirect to a CHK. A reader does not follow a redirect.
 
 ### 4.2 Fields
 
@@ -68,7 +99,7 @@ An edition is a text in UTF-8 made of lines `key=value`, separated by a line fee
 |---|---|---|
 | `Version` | always | `1`. A reader ignores an edition with another value. |
 | `Room` | always | The room name. It must equal the one of the key, otherwise the edition is invalid. |
-| `Time` | always | Time of the insert, in seconds since 1970-01-01 UTC, rounded down to the minute (section 7). |
+| `Time` | always | When the edition was composed, just before its first insert, in seconds since 1970-01-01 UTC, rounded down to the minute (section 7.1). |
 | `Presence` | always | `here`, or `leaving` when the member leaves the room. |
 | `Topic` | optional | The topic which the member sets: at most 200 bytes, with the rules of section 4.4. An empty topic clears it. |
 | `TopicTime` | with `Topic` | When the member set it, in seconds UTC, rounded down to the minute. `Topic` and `TopicTime` always come together. |
@@ -76,9 +107,11 @@ An edition is a text in UTF-8 made of lines `key=value`, separated by a line fee
 | `Message.<i>.Number` | per message | The number of the message: see 4.3. |
 | `Message.<i>.Time` | per message | When the member sent it, in seconds UTC, rounded down to the minute. |
 | `Message.<i>.Text` | per message | The text: see 4.4. |
-| `Message.<i>.Action` | optional | `true` for an action, IRC `/me`, or `false`. |
+| `Message.<i>.Action` | optional | `true` for an action, IRC `/me`, or `false`. `false` if absent. |
 
 Within an edition, `<i>` counts the messages from 0 to *n* − 1 without gaps, in the order of their `Number`. The indices `<j>` of `Seen` may have gaps: a reader reads them in increasing order, keeps the first 8 valid entries, and ignores the duplicates.
+
+**Identity ID.** It is the routing key of the member's request URI, 32 bytes, in fred's Base64: the alphabet `A-Z a-z 0-9 ~ -`, without padding, so 43 characters. The 2 unused bits of the last character are 0, so that a member has a single ID.
 
 **Example:**
 
@@ -98,7 +131,7 @@ End
 
 ### 4.3 Message numbers and repetition
 
-Each member numbers its messages in a room from 0, growing by 1 per message. The number never goes back, even across restarts of the node.
+Each member numbers its messages in a room from 0, growing by 1 per message. The number never goes back, even across restarts of the node. A number may stay unused, after a collision or a failed insert (section 5): a reader must not wait for it.
 
 **What an edition holds:**
 
@@ -107,12 +140,13 @@ Each member numbers its messages in a room from 0, growing by 1 per message. The
 
 A reader drops a message whose `Number` it has already shown. Repeating messages means that a lost edition loses nothing when the next one arrives soon.
 
-**Gaps.** If a reader sees a gap in the numbers, it fetches the editions it skipped. They stay on the network for a while.
+**Gaps.** If a reader sees a gap in the numbers, it fetches the editions it skipped. They stay on the network for a while. Section 6, "Lost editions", bounds this.
 
 ### 4.4 Text of a message
 
 - UTF-8, at most **400 bytes**.
-- No control character: the author's node removes the characters U+0000 to U+001F and U+007F. The IRC colour codes are removed with their parameters: `\x03` followed by a foreground colour and an optional background colour, and `\x04` followed by a hexadecimal colour. Otherwise the digits of the colour would stay in the text.
+- No control character: the author's node removes the characters U+0000 to U+001F and U+007F. The IRC colour codes are removed with their parameters: `\x03` followed by a foreground colour of 1 or 2 digits and an optional background colour, and `\x04` followed by a hexadecimal colour of 6 digits and an optional second one. Otherwise the digits of the colour would stay in the text.
+- Every other character is allowed. A reader must therefore escape the text for the interface which shows it.
 - A text may be empty, for example an action without text.
 - An IRC CTCP `ACTION` becomes `Action=true`, without its `\x01` delimiters. No other CTCP is published.
 
@@ -132,11 +166,20 @@ Only the active own identity publishes (section 7.2).
 | The node starts, for each room the active identity was in | One edition with `Presence=here`, after a random delay of 0 to 5 min (section 7.1). The delay is drawn once per start, for all the rooms. The messages and the topic sent during the delay go into that edition. When a switch of identity ends (section 7.2), the new identity publishes this edition in each room at once, since the switch already ends with a random delay. |
 | The member is in the room and has published nothing for **10 min** ± 1 min (*initial*) since the insert of its last edition succeeded | One presence edition. This goes on for as long as the node runs, even when no IRC client is connected (section 7.1). |
 | The user leaves the room explicitly | One edition with `Presence=leaving`, at once, with the messages not published yet; if they do not all fit, an edition with `Presence=here` publishes them first. Nothing is published when the node or Freechat shuts down, nor when the user switches to another own identity: the member then expires after 25 min (section 7.2). A part before the first edition of the member in the room since the node started or since the switch, for example during the delay at startup, publishes nothing either. |
-| The user sets the topic | One edition with `Topic` and `TopicTime`, 2 to 8 s after, at random, as for a message: it holds the messages sent during that delay. Every later edition repeats the topic, after a restart of the node too, until the member leaves the room. The `leaving` edition still repeats the topic; a member who joins the room again has no topic until it sets one. The topic belongs to the identity: after a switch (section 7.2), the editions repeat the topic which the new identity set in the room, if any. |
+| The user sets the topic | One edition with `Topic` and `TopicTime`, 2 to 8 s after, at random, as for a message: it holds the messages sent during that delay. A topic which is too long is cut to 200 bytes, between two characters. Every later edition repeats the topic, after a restart of the node too, until the member leaves the room. The `leaving` edition still repeats the topic; a member who joins the room again has no topic until it sets one. The topic belongs to the identity: after a switch (section 7.2), the editions repeat the topic which the new identity set in the room, if any. |
 
-**Failed inserts.** An edition whose insert failed for a transient reason is inserted again at the same edition number. For 10 min after its `Time` it is inserted unchanged: if the failed insert reached the network after all, the same data under the same key is accepted, where other data would collide. Later it is composed again, with a fresh `Time` and the same messages and numbers, so that readers do not take it for an old edition.
+**One insert at a time.** In a room, an edition is inserted only once the insert of the previous one has ended. Messages which did not fit in an edition (section 4.1) go into the next one, which is inserted as soon as that insert succeeded.
 
-**Late messages.** A message which could not be published within 20 min of being sent gets the time of the edition as its `Message.<i>.Time`, so that readers still show it. The clocks of the nodes must therefore agree within about 20 min.
+**Failed inserts.** An edition whose insert failed for a transient reason is inserted again at the same edition number. For 10 min after its `Time`, or until one of its new messages is more than 5 min old, it is inserted unchanged: if the failed insert reached the network after all, the same data under the same key is accepted, where other data would collide. Later it is composed again, with a fresh `Time` and the same messages and numbers, so that readers do not take it for an old edition. The first retry comes after 15 s, and the delay doubles after each failure in a row, up to 5 min, always ± 20 % at random. If the insert can never succeed, for example because the key is refused, the edition is dropped, its new messages are reported to the user as failed, and the next edition takes the same edition number.
+
+**Collisions.** An insert collides when its edition number already holds other data: an earlier attempt which reached the network, an edition inserted before a crash, or the same identity used on another node. The node then looks up its own latest edition from that number (section 3.1) and reads it.
+
+- If the edition which collided is the latest one, and holds the presence and the new messages of the attempt, it was an earlier attempt: it counts as inserted.
+- Otherwise the node goes on after the latest edition. The messages of the attempt, and those which wait, get new numbers, after the highest one of that edition.
+
+**Lost counters.** A node which has no record of publishing with an identity in a room, for example after the loss of its files, does the same lookup from edition 0 before its first insert there. It goes on after the edition found and after its highest message number, or starts from 0 if it finds nothing. If the lookup fails, it is tried again with the delays above. Nothing is published in the room meanwhile.
+
+**Late messages.** A message which could not be published within 5 min of being sent gets the time of the edition as its `Message.<i>.Time`, so that readers still show it.
 
 ## 6. Reading
 
@@ -147,12 +190,16 @@ Only the active own identity publishes (section 7.2).
 
 **Old editions.** An edition whose `Time` is more than 25 min before its reception is old: for example the latest edition of a member who left long ago, which the first request of section 6.1 finds, or the editions which the node catches up with after it was off. An old edition does not make its author present, and its `Seen` entries are ignored. In the same way, a message whose `Time` is more than 25 min before its reception is not shown, but its number counts as shown (4.3): it is a message repeated by an edition which the node reads for the first time. An old edition still counts for the topic and for the members known in the room (6.1).
 
-**Clocks.** The clocks of the nodes must therefore agree within about 20 min. A member whose clock is late by 25 min or more is never present, and none of its messages are shown. A clock which is early does no harm, since a `Time` in the future is treated as the time of reception. In the same way, every reader ignores an edition inserted more than 25 min after its `Time`, and a message inserted more than 25 min after its own `Time`: section 5 says what the author's node does with a message which waited that long.
+**Skipped editions.** When a node reads an edition after a later one of the same member ("Lost editions" below), its messages and its topic count, but neither its `Presence` nor its `Seen` entries do.
+
+**Clocks.** The clocks of the nodes should therefore agree within a few minutes. The insert of a message may start up to 5 min after its `Time`, and the one of an edition without new messages up to 10 min after its own (section 5), plus the rounding: this leaves about 19 min and 14 min for the insert, the request and the difference of the clocks. A member whose clock is late by 25 min or more is never present, and none of its messages are shown. A member whose clock is early is not present for longer, since its 25 min count from the reception at the latest, and a time more than 10 min in the future is replaced ("Validation" below). Only the order of its messages may suffer. In the same way, every reader ignores an edition inserted more than 25 min after its `Time`, and a message inserted more than 25 min after its own `Time`: section 5 says what the author's node does with a message which waited that long.
 
 **Requests.** For each member present, the node requests the next edition itself. It does not rely on fred's background polling of the USK (30 min, doubled after each empty round).
 
 - Every **20 to 30 s**, at random, while the room is active: a message was received or sent in the last 5 min (*initial*).
 - Every **1 to 2 min**, at random, otherwise.
+- When a message received makes the room active, the faster rate applies at once. When a message sent does, the requests already planned do not move, and the faster rate starts after them: the requests must not follow the user's own action.
+- Each request is tried once, without fred's own retries: the next one is the retry.
 - All the requests use `RealTimeFlag=true`.
 
 A request for an edition that does not exist yet fails at once. It leaves ULPR entries on its path, and these offer the edition as soon as it is inserted. Requesting again within about 14 min keeps them alive.
@@ -162,12 +209,12 @@ A request for an edition that does not exist yet fails at once. It leaves ULPR e
 **Lost editions.** An edition which is never found must not hide its author:
 
 - when a present member has published nothing for **12 min**, more than the interval of its presence editions, the node requests once the edition after the one it waits for;
-- when a member expires, the node looks up its latest edition from the edition after the one it waits for;
+- when a member expires, the node looks up its latest edition (section 3.1) from the edition after the one it waits for;
 - a request started by a `Seen` entry (6.1) which finds nothing also requests the edition after, at most once per 10 min.
 
 When this finds a later edition, the node reads it, then the editions it skipped, newest first, while they are not old, some message numbers are missing (4.3, "Gaps"), and at most 8 of them.
 
-**Topic.** The topic of a room is the one with the latest `TopicTime` among the editions received, and the one received last if several have the same `TopicTime`. A topic which the later editions of the same member repeat keeps the moment it was first received: otherwise two topics of the same minute would take turns. It carries no authority.
+**Topic.** The topic of a room is the one with the latest `TopicTime` among the editions received, and the one received last if several have the same `TopicTime`. A topic which the later editions of the same member repeat keeps the moment it was first received: otherwise two topics of the same minute would take turns, and a topic with a `TopicTime` far in the future would always be the latest. In the first edition which the node reads of a member, nothing tells when such a topic was set: it gives way to any topic whose time is known. The topic which the user set takes part too, and wins over another one of the same minute. A topic carries no authority.
 
 **Order.** Messages are shown by their `Time`, then in the order of reception within the same minute.
 
@@ -176,7 +223,8 @@ When this finds a later edition, the node reads it, then the editions it skipped
 **Validation.** A node drops an edition, and logs it, if:
 
 - it is larger than 1024 bytes once decompressed;
-- it is not a valid encoding (4.1);
+- it is not a valid encoding (4.1), or a field which must be there is missing;
+- its `Presence` is neither `here` nor `leaving`, or a number or a time is not a number (4.1);
 - its `Version` is not `1`;
 - its `Room` does not match its key;
 - a text or the topic breaks 4.4, or the topic is longer than 200 bytes;
@@ -185,7 +233,7 @@ When this finds a later edition, the node reads it, then the editions it skipped
 - a `Seen` entry is not a valid identity ID, is a duplicate, or comes after 8 valid entries: only that entry is ignored, not the edition;
 - its message numbers are not increasing.
 
-A `Time` more than 10 min in the future is treated as the time of reception. A time which is not a multiple of 60 is rounded down.
+A `Time`, `Message.<i>.Time` or `TopicTime` more than 10 min in the future is treated as the time of reception. A time which is not a multiple of 60 is rounded down. An edition which is dropped still uses its number: the node goes on with the next one.
 
 ### 6.1 Discovering the members who join
 
@@ -200,9 +248,10 @@ A node must notice that a member joined, without following everybody at the rate
 
 - **Known members:** polling every 10 min keeps the ULPR entries alive (about 14 min). The first edition of a known member who joins therefore reaches the node within about 20 s, as for a present member.
 - **Others:** they are polled less often, so that the cost stays bounded. Each node polls at a random phase, so with *k* nodes in the room, one of them notices a newcomer after about 60/(*k* + 1) min on average.
-- **First request:** for a member the node has never read in this room, it first looks up the latest edition, with a USK lookup. If such a lookup found no edition less than a day before, even before a restart of the node, it requests edition 0 instead, and looks the member up again a day after that lookup. Later it requests the edition after the last one it knows. Once a day, a member who is not present is looked up again from that edition: if that edition was lost, the date hints still find the later ones.
+- **First request:** for a member the node has never read in this room, it first looks up the latest edition, from edition 0 (section 3.1). If such a lookup found no edition less than a day before, even before a restart of the node, it requests edition 0 instead, and looks the member up again a day after that lookup. Later it requests the edition after the last one it knows. Once a day, a member who is not present is looked up again from that edition: if that edition was lost, the date hints still find the later ones.
+- **Start:** when the node starts or the user joins a room, the first requests of the known members are spread over 1 min, and those of the others over 60 min. A member accepted later, for example after a switch of identity, is first requested at a random moment of its interval.
 
-**Members seen by the others.** An edition may list, in `Seen.<j>`, the IDs of the members which the author's node sees present in the room. It lists the most recent arrivals first, then the others in turn from one edition to the next, within the space left (section 4.1).
+**Members seen by the others.** An edition may list, in `Seen.<j>`, the IDs of the members which the author's node sees present in the room. It lists the most recent arrivals first, then the others in turn from one edition to the next, within the space left (section 4.1). The members whom the user ignores are listed too: leaving them out would publish the ignore list.
 
 A node acts on the `Seen` entries of a member once it has read the member's latest edition, that is when the request of the next one finds nothing: a member whose editions it catches up with does not start requests for each of them. Of these entries, at most **2** per edition and **8** per room and minute start a request. For the ID of a member which the node does not see present in the room:
 
@@ -235,8 +284,9 @@ A node may hold several own identities with the context `Freechat`, but **only o
 - **Only the active identity publishes:** editions of every kind, in every room. The IRC server accepts a login only as the active identity.
 - **Switching to another identity:**
   - the old identity stops publishing, without `leaving`, and expires in each room after its 25 min of silence;
+  - the date hints of the old identity which are not inserted yet are cancelled;
   - the new identity publishes nothing until the old one has expired everywhere, plus a random delay of 0 to 5 min;
-  - a switch therefore takes **25 to 30 min**. Meanwhile the node keeps reading the rooms, with the trust view of the new identity, but nothing can be sent.
+  - a switch therefore ends **25 to 30 min** after the last insert of the old identity, in any room. Asking for the switch again does not draw a shorter delay. An identity which never published has nothing to expire: leaving it takes no time. Switching back to the old identity before the end cancels the switch, and that identity publishes again at once. Meanwhile the node keeps reading the rooms, with the trust view of the new identity, but nothing can be sent.
 - **No `leaving` at shutdown:** a `leaving` would publish the exact moment the node stops, or the exact moment of a switch.
 - **Data from the node's view:** since two own identities are never in use at the same time, an edition may hold data that reflects what the node sees, such as the members it sees present in the room: every node in a room sees about the same.
 
@@ -258,7 +308,7 @@ With *p* members present, each publishing *m* editions per minute:
 - **Requests:** about *p*·(*p* − 1) requests every 20 s to 2 min.
 - **Discovery:** for each node, one request per 10 min for each member known in the room, and one per 60 min for each other identity with the context `Freechat`. `Seen` entries add at most 8 requests per room and minute.
 - **Catching up:** one more request per edition received, which usually finds nothing.
-- **Lookups:** about 5 requests each, the 4 date hints and an edition, for each identity and room at its first request, at startup for the members whose last edition read is old, once a day for each member who is not present, and when a member expires. A restart does not repeat the lookups which found no edition in the last day: each costs a single request of edition 0 instead.
+- **Lookups:** about 5 requests when they find nothing, the 4 date hints and an edition. Otherwise about 2·log2(*n*) more, where *n* is the number of editions since the best hint: about 15 for a member present all day. There is one for each identity and room at its first request, at startup for the members whose last edition read is old, once a day for each member who is not present, and when a member expires. A restart does not repeat the lookups which found no edition in the last day: each costs a single request of edition 0 instead.
 - **Presence:** one edition per 10 min and per room, for the active identity, for as long as the node runs (section 7.1). Members who stay present all day also stay in the requests of the others.
 
 The load measurement (#6) will give the limit of members present per room, expected between a few dozen and about a hundred.
