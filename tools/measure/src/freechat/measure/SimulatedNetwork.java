@@ -26,11 +26,17 @@ final class SimulatedNetwork implements Transport {
 	/** How long a request takes: an assumption, never measured. */
 	static final long REQUEST = 2 * 1000;
 
+	/** How long a look in the datastore takes. */
+	static final long LOCAL = 5;
+
 	private final EngineExecutor executor;
 
 	/** The data by {@link #keyOf(String)}, and since when it can be fetched. */
 	private final Map<String, byte[]> data = new HashMap<String, byte[]>();
 	private final Map<String, Long> availableFrom = new HashMap<String, Long>();
+
+	/** The keys requested before: once available, ULPR brings them to the datastore. */
+	private final Set<String> requested = new HashSet<String>();
 
 	/** The keys which are inserted but never found, for the tests. */
 	final Set<String> lost = new HashSet<String>();
@@ -70,7 +76,12 @@ final class SimulatedNetwork implements Transport {
 		Long from = availableFrom.get(uri);
 		boolean found = from != null && from <= executor.currentTimeMillis()
 			&& !lost.contains(uri);
-		return done(callback, REQUEST, found
+		boolean local = kind == FetchKind.LOCAL_EDITION;
+		if(local)
+			found &= requested.contains(uri);
+		else
+			requested.add(uri);
+		return done(callback, local ? LOCAL : REQUEST, found
 			? new Outcome(Outcome.SUCCESS, false, data.get(uri))
 			: new Outcome(Outcome.GET_DATA_NOT_FOUND, false, null));
 	}

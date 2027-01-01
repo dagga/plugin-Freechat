@@ -165,6 +165,7 @@ public final class RunTest {
 	}
 
 	@Test public void readerIsFasterInAnActiveRoom() throws IOException {
+		settings.localChecks = false; // A message found between two rounds moves the next one.
 		addOneMessage(1800000);
 		List<String[]> events = run(network);
 		long received = time(select(events, "received", null).get(0));
@@ -200,6 +201,26 @@ public final class RunTest {
 		}
 		for(int count : quarters)
 			assertTrue(Arrays.toString(quarters), count >= 20);
+	}
+
+	/** An edition which ULPR brought is read before the next round, and no request is added. */
+	@Test public void localChecksFindWhatArrivedWithoutMoreRequests() throws IOException {
+		settings.localChecks = false;
+		settings.addIsolatedStream("15m", 0, 15 * 60000, 40);
+		double[] latency = new double[2];
+		long[] requests = new long[2];
+		for(int i = 0; i < 2; i++) {
+			settings.localChecks = i == 1;
+			List<String[]> received = select(run(network), "received", null);
+			assertEquals(40, received.size());
+			for(String[] event : received)
+				latency[i] += Long.parseLong(event[6]) / 40000.0;
+			requests[i] = recorder.getRequests();
+		}
+		assertTrue(latency[0] + " s without", latency[0] > 40);
+		// 18 s to arrive, then at most 5 s, unless no request was made before.
+		assertTrue(latency[1] + " s with", latency[1] < 30);
+		assertTrue(requests[0] + " then " + requests[1], requests[1] <= requests[0] * 1.05);
 	}
 
 	/** The reader of the plugin only finds a follow-up through the probe after 12 min. */

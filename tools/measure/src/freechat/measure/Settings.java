@@ -83,6 +83,15 @@ final class Settings {
 	 */
 	boolean lookAhead = false;
 
+	/**
+	 * True: as the plugin does, the awaited edition is looked for in the datastore of the node
+	 * between two rounds, which sends nothing to the network. False: only in the rounds, as the
+	 * plugin did before.
+	 */
+	boolean localChecks = true;
+	long minLocalCheck = RoomReader.LOCAL_CHECK_MIN;
+	long maxLocalCheck = RoomReader.LOCAL_CHECK_MAX;
+
 	// The end of the run.
 
 	/** A message not received this long after its insert started is lost. */

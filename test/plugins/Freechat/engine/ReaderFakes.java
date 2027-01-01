@@ -117,6 +117,25 @@ final class ReaderFakes {
 			return fetch;
 		}
 
+		/** The looks in the datastore, apart from the requests to the network. */
+		final List<Fetch> local = new ArrayList<Fetch>();
+
+		@Override public Cancellable fetchLocally(FreenetURI uri, String room, long edition,
+				Callback callback) {
+			Fetch fetch = new Fetch(uri, room, edition, callback);
+			local.add(fetch);
+			return fetch;
+		}
+
+		List<Fetch> pendingLocal() {
+			List<Fetch> pending = new ArrayList<Fetch>();
+			for(Fetch fetch : local) {
+				if(fetch.isPending())
+					pending.add(fetch);
+			}
+			return pending;
+		}
+
 		List<Long> editions(Member member) {
 			List<Long> editions = new ArrayList<Long>();
 			for(Fetch fetch : requests) {

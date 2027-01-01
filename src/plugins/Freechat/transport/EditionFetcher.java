@@ -10,8 +10,9 @@ import freenet.keys.FreenetURI;
  *
  * A request tries the network once and fails at once if the edition does not exist yet. It leaves
  * ULPR entries on its path, which offer the edition to the node as soon as it is inserted: the
- * room engine requests the next edition of each member again every 20 s to 2 min, and finds the
- * offered edition in the datastore of the node. Freechat does not rely on fred's background
+ * room engine requests the next edition of each member again every 20 s to 2 min. Between two
+ * requests, it looks for the offered edition in the datastore of the node, see
+ * {@link #fetchLocally}. Freechat does not rely on fred's background
  * polling of USKs, which waits 30 min and more between rounds.
  */
 public interface EditionFetcher {
@@ -34,6 +35,14 @@ public interface EditionFetcher {
 	 * @throws IllegalStateException If the transport was terminated.
 	 */
 	Cancellable fetch(FreenetURI identityRequestURI, String room, long edition, Callback callback);
+
+	/**
+	 * The same as {@link #fetch}, but only looks in the datastore of the node: nothing is sent to
+	 * the network, whatever the result. An edition which is not in the datastore is "not found",
+	 * which does not tell whether it exists.
+	 */
+	Cancellable fetchLocally(FreenetURI identityRequestURI, String room, long edition,
+		Callback callback);
 
 	/**
 	 * The result of a request, given at most once per request, never after

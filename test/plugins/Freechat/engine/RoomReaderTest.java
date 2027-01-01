@@ -398,6 +398,112 @@ public final class RoomReaderTest {
 			RoomReader.PRESENT_ACTIVE_MAX);
 	}
 
+	/** Answers the pending look in the datastore. */
+	private void local(byte[] dataOrNull) {
+		assertEquals(1, fetcher.pendingLocal().size());
+		Fetch check = fetcher.pendingLocal().get(0);
+		check.answered = true;
+		if(dataOrNull == null)
+			check.callback.onNotFound(check.edition);
+		else
+			check.callback.onFetched(check.edition, dataOrNull);
+		executor.runReady();
+	}
+
+	/** An edition which arrives between two polls is read within seconds, and the polls stay as
+	 *  they were: nothing on the network tells when it arrived. */
+	@Test
+	public void editionInTheDatastoreIsReadBeforeTheNextPollWithoutMovingIt() {
+		alicePresent();
+		fetched(ALICE, here(message(0, nowSeconds(), "one")));
+		notFound(ALICE); // The room is active: next poll in 20 to 30 s.
+		listener.take();
+		int requests = fetcher.requests.size();
+		executor.advance(RoomReader.LOCAL_CHECK_MIN - 1);
+		assertTrue(fetcher.pendingLocal().isEmpty());
+		executor.advance(RoomReader.LOCAL_CHECK_MAX - RoomReader.LOCAL_CHECK_MIN + 1);
+		assertEquals(7, fetcher.pendingLocal().get(0).edition);
+		local(null);
+		executor.advance(RoomReader.LOCAL_CHECK_MAX);
+		local(here(message(1, nowSeconds(), "two")));
+		assertEquals(Arrays.asList("message #hyphanet alice 1 two"), listener.take());
+		// The next one may be there too: looked for at once, in the datastore only.
+		assertEquals(8, fetcher.pendingLocal().get(0).edition);
+		local(here(message(2, nowSeconds(), "three")));
+		assertEquals(Arrays.asList("message #hyphanet alice 2 three"), listener.take());
+		local(null);
+		assertEquals(requests, fetcher.requests.size());
+		// 10 s passed since the last poll: the next one is still due 20 to 30 s after it.
+		assertNextFetchWithin(ALICE, 10 * SECOND, 20 * SECOND);
+		assertEquals(9, onlyFetch(ALICE).edition);
+		assertTrue("No local check during a request", fetcher.pendingLocal().isEmpty());
+	}
+
+	@Test
+	public void onlyPresentMembersAreLookedForInTheDatastore() {
+		known(ALICE, 4);
+		known(BOB, 2);
+		start(ALICE, BOB);
+		executor.advance(RoomReader.FIRST_KNOWN_POLL_SPREAD);
+		fetched(ALICE, here());
+		notFound(ALICE);
+		notFound(BOB);
+		executor.advance(RoomReader.LOCAL_CHECK_MAX);
+		assertEquals(1, fetcher.local.size());
+		assertEquals(ALICE.requestURI, fetcher.local.get(0).uri);
+		// Alice leaves: her next editions are only polled.
+		local(edition(nowSeconds(), Presence.LEAVING, null, Collections.<Message>emptyList(),
+			Collections.<String>emptyList()));
+		executor.advance(RoomReader.PRESENT_IDLE_MIN - RoomReader.LOCAL_CHECK_MAX - 1);
+		assertEquals(1, fetcher.local.size());
+	}
+
+	/** A look in the datastore says nothing about the network, nor about a lost edition. */
+	@Test
+	public void failedLocalChecksDoNotCountAsNetworkFailures() {
+		alicePresent();
+		notFound(ALICE);
+		listener.take();
+		int requests = fetcher.requests.size();
+		for(int i = 0; i < 10; i++) {
+			executor.advance(RoomReader.LOCAL_CHECK_MAX);
+			assertEquals(1, fetcher.pendingLocal().size());
+			Fetch check = fetcher.pendingLocal().get(0);
+			check.answered = true;
+			check.callback.onFailed(check.edition,
+				new TransportFailure(TransportFailure.Kind.TRANSIENT, "test"));
+			executor.runReady();
+		}
+		assertEquals(Collections.emptyList(), listener.take());
+		assertEquals(requests, fetcher.requests.size());
+		// Unreadable: left to the next poll, which drops it.
+		executor.advance(RoomReader.LOCAL_CHECK_MAX);
+		Fetch check = fetcher.pendingLocal().get(0);
+		check.answered = true;
+		check.callback.onFailed(check.edition,
+			new TransportFailure(TransportFailure.Kind.FATAL, "test"));
+		int checks = fetcher.local.size();
+		executor.advance(RoomReader.PRESENT_IDLE_MAX);
+		assertEquals(checks, fetcher.local.size());
+		assertEquals(6, onlyFetch(ALICE).edition);
+	}
+
+	/** A result which comes after the poll started is that of an edition requested already. */
+	@Test
+	public void localResultAfterThePollStartedIsIgnored() {
+		alicePresent();
+		notFound(ALICE);
+		executor.advance(RoomReader.LOCAL_CHECK_MAX);
+		Fetch check = fetcher.pendingLocal().get(0);
+		executor.advance(RoomReader.PRESENT_IDLE_MAX);
+		assertTrue(check.cancelled);
+		check.callback.onFetched(check.edition, here(message(0, nowSeconds(), "hi")));
+		executor.runReady();
+		assertEquals(Collections.emptyList(), listener.take());
+		fetched(ALICE, here(message(0, nowSeconds(), "hi")));
+		assertEquals(Arrays.asList("message #hyphanet alice 0 hi"), listener.take());
+	}
+
 	@Test
 	public void receivedMessageSpeedsUpThePollsOfThePresentMembers() {
 		known(BOB, 2);
@@ -1279,6 +1385,23 @@ public final class RoomReaderTest {
 		reader.roomJoined(OTHER_ROOM);
 		executor.advance(DAY);
 		assertEquals(1, directory.memberReplies.size());
+	}
+
+	@Test
+	public void terminateAndLeavingARoomCancelALocalCheck() {
+		alicePresent();
+		notFound(ALICE);
+		executor.advance(RoomReader.LOCAL_CHECK_MAX);
+		Fetch check = fetcher.pendingLocal().get(0);
+		reader.roomLeft(ROOM);
+		executor.runReady();
+		assertTrue(check.cancelled);
+		check.callback.onNotFound(check.edition);
+		executor.advance(RoomReader.PRESENT_IDLE_MAX);
+		assertEquals(1, fetcher.local.size());
+		reader.terminate();
+		executor.runReady();
+		assertEquals(0, executor.pendingCount());
 	}
 
 	@Test

@@ -205,6 +205,16 @@ final class EngineFakes {
 			return fetch;
 		}
 
+		/** The looks in the datastore, which the tests leave without an answer. */
+		final List<Fetch> localFetches = Collections.synchronizedList(new ArrayList<Fetch>());
+
+		@Override public Cancellable fetchLocally(FreenetURI identityRequestURI, String room,
+				long edition, EditionFetcher.Callback callback) {
+			Fetch fetch = new Fetch(identityRequestURI, room, edition, callback);
+			localFetches.add(fetch);
+			return fetch;
+		}
+
 		@Override public Cancellable lookUp(FreenetURI identityRequestURI, String room,
 				long fromEdition, long timeoutMillis, LatestEditionLookup.Callback callback) {
 			Lookup lookup = new Lookup(identityRequestURI, room, fromEdition, callback);
@@ -231,6 +241,7 @@ final class EngineFakes {
 		/** Every request ended or was cancelled. */
 		boolean allStopped() {
 			return pending(inserts).isEmpty() && pending(fetches).isEmpty()
+				&& pending(localFetches).isEmpty()
 				&& pending(lookups).isEmpty();
 		}
 
