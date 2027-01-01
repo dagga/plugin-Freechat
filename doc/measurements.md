@@ -69,11 +69,11 @@ Without `--yes-insert-on-the-real-network`, each command below only prints its p
 **Short run, for #5.** Made on 2027-01-01 (section 8); another one needs a new approval. First the pilot, then the two variants at the same time, in two terminals:
 
 ```
-measure latency $A --streams=20s:4 --overlap --look-ahead \
+measure latency $A --streams=20s:4 --overlap --look-ahead --no-local-checks \
   --max-inserts=8 --max-requests=60 --max-duration=8m --out=../freechat-results/short-pilot
-measure latency $A --streams=20s:15,2m:8,12m:2x4 \
+measure latency $A --streams=20s:15,2m:8,12m:2x4 --no-local-checks \
   --max-inserts=54 --max-requests=600 --max-duration=52m --out=../freechat-results/short-p
-measure latency $A --streams=20s:15,2m:8,12m:2x4 --overlap --look-ahead \
+measure latency $A --streams=20s:15,2m:8,12m:2x4 --overlap --look-ahead --no-local-checks \
   --max-inserts=68 --max-requests=940 --max-duration=52m --out=../freechat-results/short-o
 ```
 
@@ -85,6 +85,15 @@ measure latency $A --streams=20s:15,2m:8,12m:2x4 --overlap --look-ahead \
 | **Total** | **about 40 min, at most 1 h** | **116 / 130** | **786 / 1600** |
 
 It compares the two variants in an active room, with 15 and 8 messages each. It gives only 8 messages after a silence per variant, none after 90 min, and too few for a p99 or for the rate of losses: the criteria of section 6 need the long run below. Messages sent in the last 20 min before a stop may stay "open".
+
+**Local checks, next run.** Since this run, the plugin looks for the next edition in the datastore every 3 to 5 s between two requests (section 6 of `protocol.md`), and so does the tool, unless `--no-local-checks` is given. These looks send nothing, and the limits do not count them. To measure the gain, run variant P with and without them at the same time. **Not approved yet:**
+
+```
+measure latency $A --streams=20s:15,2m:8,12m:2x4 --no-local-checks \
+  --max-inserts=54 --max-requests=600 --max-duration=52m --out=../freechat-results/local-off
+measure latency $A --streams=20s:15,2m:8,12m:2x4 \
+  --max-inserts=54 --max-requests=600 --max-duration=52m --out=../freechat-results/local-on
+```
 
 The steps below are the long version, **not approved**.
 
@@ -217,7 +226,7 @@ With 8 or 15 messages, one message is 7 to 13 % of a row: the differences betwee
 - **H3:** 57 of the 602 requests, about 1 in 10, ended with code 30, most of them at once: they did not leave the node. Most of the unsuccessful ones were real requests (code 13).
 - **Code 15** (overload) ended 5 % of the requests, after about 24 s. It happens even at this low load: to watch in #6.
 
-**To try next:** look for the next edition in the local datastore only (`DSOnly`) every few seconds, between two normal rounds. It sends nothing on the network, and should show an edition soon after it arrives. Until this is measured, there is no reason to overlap the inserts or to look ahead.
+**Done since:** the plugin looks for the next edition in the local datastore only, every 3 to 5 s between two normal rounds. It sends nothing on the network, and should show an edition soon after it arrives. **The gain is not measured yet** (section 3, "Local checks, next run"). Until then, there is no reason to overlap the inserts or to look ahead.
 
 ### Long runs
 

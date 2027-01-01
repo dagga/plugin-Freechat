@@ -55,6 +55,21 @@ public final class FredEditionFetcherTest {
 	}
 
 	@Test
+	public void testLocalFetchNeverGoesToTheNetwork() {
+		fetcher.fetchLocally(identity.requestURI, "hyphanet", 42, callback);
+
+		FakeFredNode.Fetch fetch = node.fetches.get(0);
+		assertEquals(RoomKeys.editionRequestURI(identity.requestURI, "hyphanet", 42), fetch.uri);
+		assertTrue(fetch.context.localRequestOnly);
+		assertFalse(fetch.context.ignoreStore);
+		assertEquals(EditionFetcher.MAX_EDITION_SIZE, fetch.context.maxOutputLength);
+		assertEquals(0, fetch.context.maxNonSplitfileRetries);
+		// What fred answers when the block is not in the datastore.
+		fetch.callback.onFailure(new FetchException(FetchExceptionMode.DATA_NOT_FOUND), null);
+		assertEquals("[not found 42]", callback.results.toString());
+	}
+
+	@Test
 	public void testInvalidRoomIsRefused() {
 		try {
 			fetcher.fetch(identity.requestURI, "Hyphanet", 42, callback);
