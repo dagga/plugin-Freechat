@@ -26,6 +26,7 @@ import plugins.Freechat.chat.ChatException;
 import plugins.Freechat.chat.ChatListener;
 import plugins.Freechat.chat.ChatMember;
 import plugins.Freechat.chat.ChatMessage;
+import plugins.Freechat.chat.ChatOwnIdentity;
 import plugins.Freechat.chat.ChatService;
 import plugins.Freechat.chat.ChatStatus;
 import plugins.Freechat.chat.ChatTopic;
@@ -69,9 +70,20 @@ import plugins.Freechat.protocol.TextRules;
  * answer to a CTCP, and RFC 1459 forbids answering them. Private messages are refused (issue
  * #9). The user's own messages come back from the service: the client which wrote one does not
  * get it twice, unless it asked for {@code echo-message}; the other clients get it. A message
- * whose insert failed or may have failed is shown as a NOTICE from the server. The live
- * messages carry no {@code server-time} tag: their times are rounded to the minute, and the
- * client's own time of reception is closer.
+ * whose insert failed or may have failed is shown as a NOTICE from the server.
+ *
+ * A live message which comes late, {@link IrcServer.Limits#lateMessageMillis} or more after its
+ * time, carries that time in a {@code server-time} tag if the client asked for the capability:
+ * the messages of a lost edition may come up to 25 min late (section 6). The others carry none:
+ * their times are rounded to the minute, and the client's own time of reception is closer.
+ *
+ * <h3>KICK and bans</h3>
+ * Freechat has no operators. KICK, and MODE {@code +b} with the mask of one member, only ignore
+ * that member: on this node, in every room, without publishing anything nor changing any trust
+ * of the Web of Trust. The member stays in the channel, since it is still present: no KICK is
+ * sent back. MODE {@code -b} stops ignoring it, and the ban list of every channel is the list of
+ * the members ignored. A mask names a member by its host, the identity ID, or else by its whole
+ * nickname; one which may match several members is refused.
  *
  * <h3>Events</h3>
  * At registration the client gets the state of the service, {@link ChatStatus}: its identity,
@@ -86,7 +98,9 @@ import plugins.Freechat.protocol.TextRules;
  * hold IRC lines which write as the user. Before registration, a client whose first line is an
  * HTTP request, or which sends a header line ({@code Name: value}), is dropped at once, and
  * then it may send only {@link IrcServer.Limits#maxLinesBeforeRegistration} lines. A browser
- * always sends the request line and its headers before the body.
+ * always sends the request line and its headers before the body. So is a client which sends a
+ * line too long, such as a long request line, or a command with a control character: the first
+ * message of TLS, which starts with one, holds data which a web page may choose.
  */
 final class IrcSession {
 
@@ -129,6 +143,10 @@ final class IrcSession {
 		"joins its channels again when it reconnects also joins again",
 		"the rooms you left meanwhile from the web interface.",
 		"",
+		"There are no operators. KICK and ban (MODE +b) only make you",
+		"ignore a member, in every room: nobody else is told, and your",
+		"trust in it does not change. MODE -b stops ignoring it.",
+		"",
 		"What Freechat cannot hide:",
 		"- Source tracing: an attacker near your node, tracing where",
 		"  the inserts come from, can find which node uses an identity.",
@@ -153,6 +171,8 @@ final class IrcSession {
 
 	static final String NO_IDENTITY = "No identity is active: choose one on the Freechat page of"
 		+ " the node's web interface. Until then you cannot join rooms or write.";
+
+	static final String IGNORE_SELF = "You cannot ignore your own identity.";
 
 	/** The most own messages waiting to come back from the service, see {@link #sent}. */
 	private static final int MAX_SENT = 256;
@@ -381,10 +401,12 @@ final class IrcSession {
 	 */
 	private boolean acceptBeforeRegistration(String command) {
 		linesBeforeRegistration++;
+		String printable = IrcLine.removeControls(command);
 		if((linesBeforeRegistration == 1 && HTTP_METHODS.contains(command))
-				|| command.endsWith(":")) {
-			Logger.warning(this, "Refused a client of the IRC server which speaks HTTP, maybe a"
-				+ " web page: " + (command.length() > 20 ? command.substring(0, 20) : command));
+				|| command.endsWith(":") || !printable.equals(command)) {
+			Logger.warning(this, "Refused a client of the IRC server which speaks HTTP or TLS,"
+				+ " maybe a web page: "
+				+ (printable.length() > 20 ? printable.substring(0, 20) : printable));
 			connection.closeNow(null);
 			return false;
 		}
@@ -407,6 +429,8 @@ final class IrcSession {
 			// Ignored, see the class comment.
 		} else if(command.equals("TOPIC"))
 			topic(line);
+		else if(command.equals("KICK"))
+			kick(line);
 		else if(command.equals("NAMES"))
 			names(line);
 		else if(command.equals("LIST"))
@@ -426,8 +450,12 @@ final class IrcSession {
 			numeric("421", command, "Unknown command");
 	}
 
-	/** A line was too long: it was dropped. */
+	/** A line was too long: it was dropped. No IRC client sends one before it registers. */
 	void lineTooLong() {
+		if(!registered) {
+			connection.close("Line too long before registration");
+			return;
+		}
 		numeric("417", "Input line was too long");
 	}
 
@@ -867,16 +895,13 @@ final class IrcSession {
 
 	private void replay(Channel channel, List<ChatMessage> messages) {
 		int start = Math.max(0, messages.size() - limits.maxReplay);
-		boolean serverTime = capabilities.contains(SERVER_TIME);
 		for(ChatMessage message : messages.subList(start, messages.size())) {
 			follow(message);
 			String text = clean(message.getText());
-			if(serverTime) {
-				String tags = "@time=" + IrcLine.escapeTagValue(SERVER_TIME_FORMAT.format(
-					Instant.ofEpochMilli(message.getTime()))) + " ";
-				for(String line : IrcLine.formatText(prefixOf(message.getAuthor()), "PRIVMSG",
-						channel.name, text, message.isAction()))
-					send(tags + line);
+			if(capabilities.contains(SERVER_TIME)) {
+				sendWithTime(message.getTime(), IrcLine.formatText(
+					prefixOf(message.getAuthor()), "PRIVMSG", channel.name, text,
+					message.isAction()));
 			} else {
 				String time = formatTime(message.getTime());
 				String author = message.isOwn() ? me() : nickOf(message.getAuthor());
@@ -885,6 +910,14 @@ final class IrcSession {
 			}
 			noticeFailure(message);
 		}
+	}
+
+	/** Sends the lines of a message with its time, for a client which has server-time. */
+	private void sendWithTime(long time, List<String> lines) {
+		String tags = "@time=" + IrcLine.escapeTagValue(SERVER_TIME_FORMAT.format(
+			Instant.ofEpochMilli(time))) + " ";
+		for(String line : lines)
+			send(tags + line);
 	}
 
 	private void noticeWaiting(Channel channel) {
@@ -1173,20 +1206,173 @@ final class IrcSession {
 			RoomName room = parseChannel(target);
 			if(room == null)
 				return;
-			String name = channelName(room);
-			String modes = line.get(1);
-			if(modes == null)
-				numeric("324", name, "+n");
-			else if((modes.equals("b") || modes.equals("+b")) && line.size() == 2)
-				numeric("368", name, "End of channel ban list");
-			else
-				numeric("482", name, "Freechat has no channel operators");
+			channelMode(room, line);
 		} else if(nicks.isOwnNick(target)) {
 			if(line.size() == 1)
 				numeric("221", "+");
 			// Setting a user mode is accepted and does nothing.
 		} else
 			numeric("502", "Cannot change mode for other users");
+	}
+
+	/** The modes of a channel: only the bans can change, see the class comment. */
+	private void channelMode(RoomName room, IrcLine line) {
+		String name = channelName(room);
+		String modes = line.get(1);
+		if(modes == null || modes.isEmpty()) {
+			numeric("324", name, "+n");
+			return;
+		}
+		for(char mode : modes.toCharArray()) {
+			if("+-b".indexOf(mode) < 0) {
+				numeric("482", name, "Freechat has no channel operators");
+				return;
+			}
+		}
+		boolean add = true;
+		int next = 2;
+		for(char mode : modes.toCharArray()) {
+			if(mode != 'b') {
+				add = mode == '+';
+				continue;
+			}
+			String mask = line.get(next++);
+			if(mask == null) {
+				sendBans(name);
+				return;
+			}
+			if(!channels.containsKey(room)) {
+				numeric("442", name, "You're not on that channel");
+				return;
+			}
+			ChatMember member = memberOfMask(mask);
+			if(member == null) {
+				notice(name, "No ban changed for " + clean(mask) + ": give the nickname of one"
+					+ " member, or *!*@ and its identity ID.");
+			} else
+				setIgnored(member, add, room);
+		}
+	}
+
+	/** The ban list of any channel: the members ignored, in every room. */
+	private void sendBans(String channel) {
+		if(ignored != null) {
+			for(ChatMember member : ignored)
+				numeric("367", channel, banMask(member));
+		}
+		numeric("368", channel, "End of channel ban list");
+	}
+
+	private static String banMask(ChatMember member) {
+		return "*!*@" + member.getID();
+	}
+
+	/**
+	 * @return The only member which a ban mask names, among those which the client met and
+	 *     those ignored: by its host if it gives one, which clients may start with {@code *} or
+	 *     {@code *.}, else by its nickname. Null if there is none, or if the mask is wider.
+	 */
+	private ChatMember memberOfMask(String mask) {
+		int at = mask.lastIndexOf('@');
+		String host = mask.substring(at + 1);
+		if(host.startsWith("*"))
+			host = host.substring(1);
+		if(host.startsWith("."))
+			host = host.substring(1);
+		ChatMember member = nicks.getMemberByID(host);
+		if(member == null && ignored != null) {
+			for(ChatMember candidate : ignored) {
+				if(candidate.getID().equals(host))
+					member = candidate;
+			}
+		}
+		if(member != null || (at >= 0 && !host.isEmpty()))
+			return member;
+		String nick = at >= 0 ? mask.substring(0, at) : mask;
+		int user = nick.indexOf('!');
+		return nicks.getMember(user >= 0 ? nick.substring(0, user) : nick);
+	}
+
+	/** KICK only ignores the members, see the class comment. The reason is dropped. */
+	private void kick(IrcLine line) {
+		if(line.size() < 2) {
+			numeric("461", "KICK", "Not enough parameters");
+			return;
+		}
+		RoomName room = parseChannel(line.get(0));
+		if(room == null)
+			return;
+		Channel channel = channels.get(room);
+		if(channel == null) {
+			numeric("442", channelName(room), "You're not on that channel");
+			return;
+		}
+		for(String target : line.get(1).split(",")) {
+			if(target.isEmpty())
+				continue;
+			ChatMember member = nicks.getMember(target);
+			if(nicks.isOwnNick(target))
+				notice(channel.name, IGNORE_SELF);
+			else if(member == null)
+				numeric("401", target, "No such nick/channel");
+			else if(!channel.members.contains(member.getID()))
+				numeric("441", target, channel.name, "They aren't on that channel");
+			else
+				setIgnored(member, true, null);
+		}
+	}
+
+	/**
+	 * Ignores a member, unless it is one of the user's own identities, or stops ignoring it. The
+	 * event of the service then tells the user, see {@link #ignoreListChanged}.
+	 *
+	 * @param banned The room whose ban list changes, to confirm it to the client, or null.
+	 */
+	private void setIgnored(final ChatMember member, final boolean ignore,
+			final RoomName banned) {
+		if(!ignore) {
+			changeIgnored(member, false, banned);
+			return;
+		}
+		if(isOwnIdentity(member)) {
+			notice(IGNORE_SELF);
+			return;
+		}
+		whenDone(service.getOwnIdentities(), new Result<List<ChatOwnIdentity>>() {
+			@Override public void done(List<ChatOwnIdentity> result, Throwable failure) {
+				// Without the Web of Trust, only the identity in use is known as the user's.
+				if(failure == null) {
+					for(ChatOwnIdentity own : result) {
+						if(own.getMember().equals(member)) {
+							notice(IGNORE_SELF);
+							return;
+						}
+					}
+				}
+				changeIgnored(member, true, banned);
+			}
+		});
+	}
+
+	private void changeIgnored(final ChatMember member, final boolean ignore,
+			final RoomName banned) {
+		if(ignored != null && ignored.contains(member) == ignore) {
+			// No event will come: nothing changes.
+			notice("You " + (ignore ? "ignore " + displayOf(member) + " already."
+				: "do not ignore " + displayOf(member) + "."));
+		}
+		whenDone(ignore ? service.ignore(member.getID()) : service.unignore(member.getID()),
+				new Result<Void>() {
+			@Override public void done(Void result, Throwable failure) {
+				if(failure != null) {
+					notice("Cannot " + (ignore ? "ignore " : "stop ignoring ")
+						+ displayOf(member) + ": " + describe(failure));
+				} else if(banned != null && channels.containsKey(banned)) {
+					send(IrcLine.format(ownPrefix(), "MODE", channelName(banned),
+						ignore ? "+b" : "-b", banMask(member)));
+				}
+			}
+		});
 	}
 
 	// The events of the service, each with its seq
@@ -1252,8 +1438,13 @@ final class IrcSession {
 		if(message.isOwn() && !capabilities.contains(ECHO_MESSAGE) && takeSent(message))
 			return;
 		String prefix = message.isOwn() ? ownPrefix() : prefixOf(message.getAuthor());
-		send(IrcLine.formatText(prefix, "PRIVMSG", channel.name, clean(message.getText()),
-			message.isAction()));
+		List<String> lines = IrcLine.formatText(prefix, "PRIVMSG", channel.name,
+			clean(message.getText()), message.isAction());
+		if(capabilities.contains(SERVER_TIME) && System.currentTimeMillis() - message.getTime()
+				>= limits.lateMessageMillis)
+			sendWithTime(message.getTime(), lines);
+		else
+			send(lines);
 	}
 
 	/**
@@ -1293,7 +1484,7 @@ final class IrcSession {
 		if(topic == null) {
 			if(previous != null && !previous.getText().isEmpty())
 				send(IrcLine.formatTrailing(SERVER, "TOPIC", channel.name, ""));
-		} else {
+		} else if(!topic.equals(previous)) { // Else only the member who set it was renamed.
 			send(IrcLine.formatTrailing(prefixOf(topic.getSetBy()), "TOPIC", channel.name,
 				clean(topic.getText())));
 		}
@@ -1368,7 +1559,7 @@ final class IrcSession {
 		for(ChatMember member : newIgnored) {
 			if(!previous.contains(member)) {
 				notice("You ignore " + displayOf(member) + ": its messages and topics are no"
-					+ " longer shown.");
+					+ " longer shown, in any room. Only your node knows.");
 			}
 		}
 		for(ChatMember member : previous) {

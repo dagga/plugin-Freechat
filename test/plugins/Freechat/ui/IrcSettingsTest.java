@@ -15,7 +15,7 @@ public final class IrcSettingsTest {
 
 	@Test
 	public void testDefault() {
-		assertTrue(IrcSettings.DEFAULT.isEnabled());
+		assertFalse(IrcSettings.DEFAULT.isEnabled());
 		assertEquals(6667, IrcSettings.DEFAULT.getPort());
 		assertFalse(IrcSettings.DEFAULT.isPrivilegedPort());
 	}
@@ -43,9 +43,9 @@ public final class IrcSettingsTest {
 
 	@Test
 	public void testEquals() {
-		assertEquals(new IrcSettings(true, 6667), IrcSettings.DEFAULT);
-		assertEquals(IrcSettings.DEFAULT.hashCode(), new IrcSettings(true, 6667).hashCode());
-		assertNotEquals(new IrcSettings(false, 6667), IrcSettings.DEFAULT);
-		assertNotEquals(new IrcSettings(true, 6668), IrcSettings.DEFAULT);
+		assertEquals(new IrcSettings(false, 6667), IrcSettings.DEFAULT);
+		assertEquals(IrcSettings.DEFAULT.hashCode(), new IrcSettings(false, 6667).hashCode());
+		assertNotEquals(new IrcSettings(true, 6667), IrcSettings.DEFAULT);
+		assertNotEquals(new IrcSettings(false, 6668), IrcSettings.DEFAULT);
 	}
 }

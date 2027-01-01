@@ -17,8 +17,9 @@ public final class IrcSettings {
 	/** The ports below this one usually need the rights of an administrator. */
 	public static final int FIRST_UNPRIVILEGED_PORT = 1024;
 
-	/** On, on the usual port of IRC: the settings until the user changes them. */
-	public static final IrcSettings DEFAULT = new IrcSettings(true, DEFAULT_PORT);
+	/** Off, with the usual port of IRC: the settings until the user changes them. The server has
+	 *  no password, so it only opens a port once the user wants it. */
+	public static final IrcSettings DEFAULT = new IrcSettings(false, DEFAULT_PORT);
 
 	private final boolean enabled;
 	private final int port;

@@ -33,9 +33,10 @@ import plugins.Freechat.wot.WoTClient;
  * It creates the parts of Freechat, the state store, the transport over fred, the client of the
  * Web of Trust and the engine's thread, and starts the {@link ChatEngine}, which the user
  * interfaces use through {@link #getChatService()}. Then it adds the web pages to the node's web
- * interface, and starts the IRC server on the loopback address, without a password: only the
- * programs of this machine reach it. The settings page of the web interface chooses its port, or
- * turns it off, and the pages tell whether it runs: see {@link IrcRunner}.
+ * interface, and starts the IRC server if the user turned it on. It listens on the loopback
+ * address, without a password: only the programs of this machine reach it. The settings page of
+ * the web interface turns it on or off and chooses its port, and the pages tell whether it runs:
+ * see {@link IrcRunner}.
  */
 public final class Freechat implements FredPlugin, FredPluginThreadless, FredPluginVersioned,
 		FredPluginRealVersioned {
