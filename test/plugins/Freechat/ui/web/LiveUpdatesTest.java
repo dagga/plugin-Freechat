@@ -14,6 +14,7 @@ import java.util.regex.Pattern;
 import org.junit.Test;
 
 import plugins.Freechat.chat.ChatException;
+import plugins.Freechat.chat.ChatListener;
 import plugins.Freechat.chat.ChatMessage;
 import plugins.Freechat.chat.ChatStatus;
 import plugins.Freechat.chat.FakeChatService;
@@ -23,7 +24,8 @@ import plugins.Freechat.protocol.RoomName;
 public final class LiveUpdatesTest {
 
 	private final WebFixture web = new WebFixture().inLobby();
-	private final LiveUpdates updates = new LiveUpdates(web.service, web.log);
+	private final LiveUpdates updates = new LiveUpdates(web.service, web.log,
+		web.scores);
 
 	private long viewSeq() {
 		return web.service.getRoomView(web.lobby).join().getEventSeq();
@@ -166,7 +168,7 @@ public final class LiveUpdatesTest {
 				return future;
 			}
 		};
-		assertEquals(LiveUpdates.RETRY, new LiveUpdates(starting, web.log).get(
+		assertEquals(LiveUpdates.RETRY, new LiveUpdates(starting, web.log, web.scores).get(
 			WebFixture.form(WebInterface.ROOM, "lobby", "after", "1", "session", "42")));
 
 		long after = viewSeq();
@@ -192,5 +194,54 @@ public final class LiveUpdatesTest {
 		assertTrue(html, html.contains("id=\"freechat-time-note\""));
 		assertTrue(html, RoomPageTest.hasTag(html, "div", "id=\"freechat-log\"",
 			"data-max-lines=\"" + RoomPage.MAX_LINES + "\""));
+	}
+
+	@Test
+	public void testNoNoticesOfIgnoredMembers() {
+		web.service.simulateMemberJoined(web.lobby, WebFixture.BOB, "bob");
+		web.service.ignore(WebFixture.EVE);
+		long after = viewSeq();
+		web.service.simulateMemberJoined(web.lobby, WebFixture.EVE, "eve");
+		web.service.simulateMemberLeft(web.lobby, WebFixture.BOB, ChatListener.Departure.LEFT);
+		String lines = RoomPageTest.text(field(poll(after), "lines"));
+		assertTrue(lines, lines.contains("bob|BOB1 left #lobby"));
+		// As the page loaded anew, which hides them.
+		assertFalse(lines, lines.contains("eve|EVE1"));
+	}
+
+	@Test
+	public void testScoresInTheMembers() {
+		long after = viewSeq();
+		web.scoresByID.put(WebFixture.BOB, 42);
+		web.service.simulateMemberJoined(web.lobby, WebFixture.BOB, "bob");
+		String members = field(poll(after), "members");
+		assertTrue(members, RoomPageTest.text(members).contains("bob|BOB1 (42)"));
+	}
+
+	@Test
+	public void testStatusChangedWhileThePageWasMade() {
+		// The status changes between the status and the view which the page takes.
+		FakeChatService service = new FakeChatService() {
+			@Override public CompletableFuture<RoomView> getRoomView(RoomName room) {
+				simulateProblem(ChatStatus.Problem.NETWORK_UNREACHABLE, true);
+				return super.getRoomView(room);
+			}
+		};
+		EventLog log = new EventLog(new EventLog.Clock() {
+			@Override public long now() {
+				return web.now;
+			}
+		});
+		service.addListener(log);
+		service.join(web.lobby);
+		String html = new RoomPage(service, log, web.actions, WebFixture.PASSWORD, web.scores)
+			.get(WebFixture.form(WebInterface.ROOM, "lobby")).getContent().generate();
+		assertFalse(html, html.contains(Text.get("Problem.NETWORK_UNREACHABLE")));
+		Matcher seq = Pattern.compile("data-seq=\"(\\d+)\"").matcher(html);
+		assertTrue(html, seq.find());
+		// The page does not show the problem: the script must reload it.
+		assertEquals(LiveUpdates.RELOAD, new LiveUpdates(service, log, web.scores).get(
+			WebFixture.form(WebInterface.ROOM, "lobby", "after", seq.group(1), "session",
+				Long.toString(FakeChatService.SESSION))));
 	}
 }

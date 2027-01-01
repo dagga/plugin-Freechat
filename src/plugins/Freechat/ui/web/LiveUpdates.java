@@ -44,10 +44,12 @@ final class LiveUpdates {
 
 	private final ChatService service;
 	private final EventLog log;
+	private final MemberScores scores;
 
-	LiveUpdates(ChatService service, EventLog log) {
+	LiveUpdates(ChatService service, EventLog log, MemberScores scores) {
 		this.service = service;
 		this.log = log;
+		this.scores = scores;
 	}
 
 	/** @return The JSON of the answer. */
@@ -97,14 +99,14 @@ final class LiveUpdates {
 				HTMLNode line = LogLines.message(lines, entry.message);
 				if(entry.update)
 					line.addAttribute("data-update", "1");
-			} else {
+			} else if(!RoomPage.isOfIgnored(entry.notice, status.getIgnored())) {
 				LogLines.notice(lines, entry.notice, room);
 			}
 		}
 		HTMLNode topic = new HTMLNode("span");
 		RoomPage.topic(topic, view.getTopic());
 		HTMLNode members = new HTMLNode("div");
-		RoomPage.members(members, status, view);
+		RoomPage.members(members, status, view, scores);
 		HTMLNode presence = new HTMLNode("div");
 		RoomPage.presence(presence, status, view);
 

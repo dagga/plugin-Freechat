@@ -104,7 +104,8 @@ public final class Freechat implements FredPlugin, FredPluginThreadless, FredPlu
 			chat.start();
 			IrcRunner ircRunner = new IrcRunner(chat, new SettingsFile(directory));
 			irc = ircRunner;
-			WebInterface pages = new WebInterface(pr, chat, ircRunner, ircRunner);
+			WebInterface pages = new WebInterface(pr, chat, ircRunner, ircRunner,
+				chat::getScore);
 			web = pages;
 			pages.register();
 			// If its port cannot be opened, Freechat runs without it: the pages say why.

@@ -95,6 +95,12 @@ final class EventLog implements ChatListener {
 		}
 	}
 
+	/**
+	 * How much earlier than the join a topic must have been set to be told as an earlier one, in
+	 * ms: its time is rounded to the minute, by the clock of another node.
+	 */
+	static final long TOPIC_AGE_MILLIS = 5 * 60 * 1000;
+
 	/** The clock of the node, in ms since 1970: replaced by the tests. */
 	interface Clock {
 		long now();
@@ -123,8 +129,12 @@ final class EventLog implements ChatListener {
 	 * which the box at the top of the page shows, or the joined rooms, which it lists.
 	 */
 	private long reloadSeq = 0;
-	/** The time of the latest topic shown per room, to tell an earlier topic shown again. */
-	private final Map<RoomName, Long> topicTimes = new HashMap<RoomName, Long>();
+	/** The latest topic shown per room, to tell an earlier topic shown again. */
+	private final Map<RoomName, ChatTopic> topics = new HashMap<RoomName, ChatTopic>();
+	/** When this log started, in ms since 1970. */
+	private final long startTime;
+	/** When each room was joined, in ms since 1970, if it was after {@link #startTime}. */
+	private final Map<RoomName, Long> joinTimes = new HashMap<RoomName, Long>();
 	/**
 	 * The seq of the last ignoreListChanged, or of the topicChanged which followed it without
 	 * another event between: the topics which an ignore brings back.
@@ -133,6 +143,7 @@ final class EventLog implements ChatListener {
 
 	EventLog(Clock clock) {
 		this.clock = clock;
+		this.startTime = clock.now();
 	}
 
 	/** @return The notices of a room, or of the status window for null, oldest first. */
@@ -249,12 +260,20 @@ final class EventLog implements ChatListener {
 		add(seq, room, Notice.Type.LEFT, member, departure, null, null);
 	}
 
+	/** The notices kept name the member as it is named now, as the messages do. */
 	@Override public synchronized void memberRenamed(long seq, ChatMember previous,
 			ChatMember member) {
 		seen(seq);
 		renames.addLast(new Entry(seq, null, false, null, member));
 		while(renames.size() > MAX_ENTRIES)
 			renameResetSeq = renames.removeFirst().seq;
+		for(Map.Entry<RoomName, Deque<Notice>> room : rooms.entrySet()) {
+			Deque<Notice> notices = new ArrayDeque<Notice>();
+			for(Notice notice : room.getValue())
+				notices.addLast(member.equals(notice.getMember()) ? notice.withMember(member)
+					: notice);
+			room.setValue(notices);
+		}
 	}
 
 	@Override public synchronized void messageAdded(long seq, ChatMessage message) {
@@ -271,20 +290,28 @@ final class EventLog implements ChatListener {
 	 * A topic set by a member says so. A topic shown again, because the user ignored or
 	 * unignored a member, or one is no longer accepted, only says what the topic is now: its
 	 * member did not change it now. It is told by an event which follows ignoreListChanged, or
-	 * by a topic older than the one shown.
+	 * by a topic older than the one shown. The same goes for a topic set before the user joined
+	 * the room. The service also tells the topic shown again when its member is renamed: there
+	 * is nothing to say then.
 	 */
 	@Override public synchronized void topicChanged(long seq, RoomName room, ChatTopic topic) {
 		boolean afterIgnore = ignoreSeq >= 0 && seq == ignoreSeq + 1;
 		if(afterIgnore)
 			ignoreSeq = seq;
-		Long shown = topicTimes.get(room);
+		ChatTopic shown = topics.get(room);
 		if(topic == null) {
-			topicTimes.remove(room);
+			topics.remove(room);
 			add(seq, room, Notice.Type.TOPIC_NOW, null, null, null, null);
 			return;
 		}
-		topicTimes.put(room, topic.getTime());
-		boolean older = shown != null && topic.getTime() < shown;
+		topics.put(room, topic);
+		if(topic.equals(shown)) {
+			seen(seq);
+			return;
+		}
+		Long joined = joinTimes.get(room);
+		boolean older = shown != null && topic.getTime() < shown.getTime()
+			|| topic.getTime() < (joined != null ? joined : startTime) - TOPIC_AGE_MILLIS;
 		add(seq, room, afterIgnore || older ? Notice.Type.TOPIC_NOW : Notice.Type.TOPIC,
 			topic.getSetBy(), null, null, topic.getText());
 	}
@@ -297,7 +324,8 @@ final class EventLog implements ChatListener {
 		left.remove(room);
 		reset(room, seq);
 		reloadSeq = seq; // Every page lists the joined rooms.
-		topicTimes.remove(room);
+		topics.remove(room);
+		joinTimes.put(room, clock.now());
 	}
 
 	@Override public synchronized void roomLeft(long seq, RoomName room) {
@@ -307,7 +335,8 @@ final class EventLog implements ChatListener {
 		left.add(room);
 		reset(room, seq);
 		reloadSeq = seq;
-		topicTimes.remove(room);
+		topics.remove(room);
+		joinTimes.remove(room);
 	}
 
 	@Override public synchronized void ownPresenceChanged(long seq, RoomName room,
