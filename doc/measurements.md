@@ -1,6 +1,6 @@
 # Measurements on the real network
 
-**Status: prepared, not run.** The short run of section 3 is approved (2027-01-01: 1 h, 130 inserts and 1600 requests in total); it still needs a second node. Issues #5 (latency with the mitigations) and #6 (load of a room with 10 to 30 members). Every run inserts from a real node, so **each one needs the user's approval first**. The result tables below are empty on purpose.
+**Status:** the short run of issue #5 (latency) was made on 2027-01-01, see section 8. The long runs of #5 and those of #6 (load of a room with 10 to 30 members) are prepared, not run. Every run inserts from a real node, so **each one needs the user's approval first**.
 
 The tool is in `tools/measure/`. It is never part of `Freechat.jar`.
 
@@ -66,7 +66,7 @@ Without `--yes-insert-on-the-real-network`, each command below only prints its p
 
 **Hard limits.** `--max-inserts`, `--max-requests` and `--max-duration` are never exceeded: the run stops instead of starting one more insert or request, retries included. Without them, a run stops at about twice its plan.
 
-**Short run, for #5.** The approved one. First the pilot, then the two variants at the same time, in two terminals:
+**Short run, for #5.** Made on 2027-01-01 (section 8); another one needs a new approval. First the pilot, then the two variants at the same time, in two terminals:
 
 ```
 measure latency $A --streams=20s:4 --overlap --look-ahead \
@@ -183,6 +183,44 @@ If 30 members pass, the limit is above 30: go on with `--members=50`, then 100, 
 
 ## 8. Results
 
+### Short run of 2027-01-01 (#5)
+
+The pilot, then the two variants at the same time. The author node had about 30 connected peers and had run for days. The subscriber was a new node with 18 peers, one hour old. Both ran on the same computer, and were not peers of each other. **In total 117 inserts and 613 requests in about 40 min.** Every insert succeeded, and all 66 messages were received.
+
+**Latency from the sending,** what the user feels:
+
+| Variant | Gap | Received | Lost | min | median | mean | p90 | max | within 1 min |
+|---|---|---|---|---|---|---|---|---|---|
+| P | 20 s | 15 | 0 | 31 s | 64 s | 75 s | 119 s | 128 s | 40 % |
+| P | 2 min | 8 | 0 | 15 s | 30 s | 43 s | 91 s | 91 s | 75 % |
+| P | 12 min | 8 | 0 | 25 s | 62 s | 74 s | 114 s | 114 s | 38 % |
+| O | 20 s | 15 | 0 | 26 s | 54 s | 59 s | 89 s | 114 s | 60 % |
+| O | 2 min | 8 | 0 | 33 s | 41 s | 48 s | 84 s | 84 s | 88 % |
+| O | 12 min | 8 | 0 | 14 s | 77 s | 81 s | 134 s | 134 s | 25 % |
+
+With 8 or 15 messages, one message is 7 to 13 % of a row: the differences between P and O are only an indication, and p90 is almost the maximum.
+
+**Inserts and requests:**
+
+| Variant | Inserts | Median insert | Requests | Found | Code 13 | Code 30 | Code 15 |
+|---|---|---|---|---|---|---|---|
+| P | 47 | 66 s | 255 | 47 | 163 | 31 | 13 |
+| O | 63 | 56 s | 347 | 62 | 237 | 26 | 19 |
+
+**What it says:**
+
+- **H1 does not hold** in either variant: p90 is 84 to 134 s, above the 60 s of section 6, in every stream.
+- **Variant P, active room:** a message waits up to 96 s (median 36 s) for the insert before it. It is received about 32 s after its own insert starts.
+- **Variant O gains less than the arithmetic said:** 60 % within 1 min, not 98 %. A request which finds nothing takes about 9 s, not the 2 s of the plan, and each round makes two of them, so the rounds are further apart. In the streams of 2 and 12 min, O was slower than P for 11 of the 16 messages.
+- **The edition is often already there.** 34 of the 47 editions found by P, and 42 of the 62 found by O, came in less than 50 ms: they were in the node before the request. fred's ULPR had brought them, and the reader only noticed at its next round. So **a good part of the latency is the wait for the next round, not the network.** How long they had been there was not measured.
+- **H2 was not tested:** nothing was lost. All messages but one were first received through the edition which carried them first, so the follow-ups were almost never needed.
+- **H3:** 57 of the 602 requests, about 1 in 10, ended with code 30, most of them at once: they did not leave the node. Most of the unsuccessful ones were real requests (code 13).
+- **Code 15** (overload) ended 5 % of the requests, after about 24 s. It happens even at this low load: to watch in #6.
+
+**To try next:** look for the next edition in the local datastore only (`DSOnly`) every few seconds, between two normal rounds. It sends nothing on the network, and should show an edition soon after it arrives. Until this is measured, there is no reason to overlap the inserts or to look ahead.
+
+### Long runs
+
 *Not measured yet.*
 
 | Run | Date | Peers (author / subscriber) | End |
@@ -214,4 +252,4 @@ If 30 members pass, the limit is above 30: go on with `--members=50`, then 100, 
 | 20 | | | | | | | | | | |
 | 30 | | | | | | | | | | |
 
-**Decisions:** none yet.
+**Decisions:** none yet. The short run does not support variant O as it is.
