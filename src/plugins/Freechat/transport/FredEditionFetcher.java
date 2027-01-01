@@ -17,7 +17,8 @@ import freenet.support.Logger;
 import freenet.support.io.ResumeFailedException;
 
 /**
- * {@link EditionFetcher} with fred: one real time request of the SSK block of the edition.
+ * {@link EditionFetcher} with fred: one real time request of the SSK block of the edition, or a
+ * look in the datastore only.
  */
 final class FredEditionFetcher implements EditionFetcher {
 
@@ -46,6 +47,17 @@ final class FredEditionFetcher implements EditionFetcher {
 			callback);
 	}
 
+	@Override
+	public Cancellable fetchLocally(FreenetURI identityRequestURI, String room, long edition,
+			Callback callback) {
+		FetchContext context = newFetchContext();
+		// Fred then ends the request with DATA_NOT_FOUND once the block is not in the datastore,
+		// instead of passing it on to the scheduler of the network requests.
+		context.localRequestOnly = true;
+		return fetchKey(RoomKeys.editionRequestURI(identityRequestURI, room, edition), edition,
+			context, callback);
+	}
+
 	/**
 	 * Requests any SSK of at most {@link #MAX_EDITION_SIZE} bytes as an edition: an edition, or a
 	 * date hint for {@link FredLatestEditionLookup}.
@@ -54,11 +66,16 @@ final class FredEditionFetcher implements EditionFetcher {
 	 * @throws IllegalStateException If the transport was terminated.
 	 */
 	Cancellable fetchKey(FreenetURI uri, long edition, Callback callback) {
+		return fetchKey(uri, edition, newFetchContext(), callback);
+	}
+
+	private Cancellable fetchKey(FreenetURI uri, long edition, FetchContext context,
+			Callback callback) {
 		if(callback == null)
 			throw new NullPointerException("callback");
 		Request request = new Request(uri, edition, callback);
 		try {
-			request.started(node.fetch(uri, newFetchContext(), FredRequest.PRIORITY, request));
+			request.started(node.fetch(uri, context, FredRequest.PRIORITY, request));
 		} catch(FetchException e) {
 			request.onFailure(e, null);
 		}

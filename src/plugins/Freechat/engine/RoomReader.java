@@ -93,6 +93,15 @@ import plugins.Freechat.wot.WoTException;
  * An older entry is ignored and the member looked up at once, since it may have published many
  * editions since.
  *
+ * <h3>Local checks</h3>
+ * The network often brings an edition between two polls: fred's ULPR offers it after a request
+ * which did not find it. So, between two polls of a present member, the reader looks for its next
+ * edition in the datastore of the node every {@link #LOCAL_CHECK_MIN} to
+ * {@link #LOCAL_CHECK_MAX}. This sends nothing to the network. An edition found so is read at
+ * once, but the next poll stays where it was: it then requests the edition after it, as it would
+ * have done after finding this one in the datastore itself.
+ *
+ * <h3>Lost editions</h3>
  * A lost edition must not hide a member (section 6, "Lost editions"). When a present member
  * published nothing for {@link #SILENCE_PROBE}, or when a request started by a {@code Seen}
  * entry finds nothing, the edition after the awaited one is requested once. When a member
@@ -112,7 +121,9 @@ import plugins.Freechat.wot.WoTException;
  * all the delays are random. A message sent by the user makes the room active, but does not
  * move the polls already scheduled: the faster rate only starts with the next ones, so that the
  * requests do not follow the user's own action. A message received makes the polls of the
- * present members faster at once: every node of the room receives it at about the same time.
+ * present members faster at once: every node of the room receives it at about the same time. A
+ * local check sends nothing, and an edition which it finds starts no request: otherwise the
+ * request of the next edition would tell the peers when this one arrived.
  */
 public final class RoomReader {
 
@@ -120,6 +131,13 @@ public final class RoomReader {
 	public static final long PRESENT_ACTIVE_MAX = TimeUnit.SECONDS.toMillis(30);
 	public static final long PRESENT_IDLE_MIN = TimeUnit.MINUTES.toMillis(1);
 	public static final long PRESENT_IDLE_MAX = TimeUnit.MINUTES.toMillis(2);
+
+	/** Between two polls of a present member, its next edition is looked for in the datastore
+	 *  after a delay drawn from this... */
+	public static final long LOCAL_CHECK_MIN = TimeUnit.SECONDS.toMillis(3);
+	/** ...to this, inclusive, again and again until the next poll. */
+	public static final long LOCAL_CHECK_MAX = TimeUnit.SECONDS.toMillis(5);
+
 	public static final long KNOWN_INTERVAL = TimeUnit.MINUTES.toMillis(10);
 	public static final long KNOWN_JITTER = TimeUnit.MINUTES.toMillis(1);
 	public static final long OTHER_INTERVAL = TimeUnit.MINUTES.toMillis(60);
@@ -222,6 +240,16 @@ public final class RoomReader {
 		GAP,
 		/** The edition after the awaited one, in case that one is lost. */
 		PROBE
+	}
+
+	/** How an edition was found, which tells what to request after it. */
+	private enum Source {
+		/** By a request which goes forward: the next one is requested at once. */
+		FORWARD,
+		/** By reading back an edition skipped: the one before it may be requested. */
+		GAP,
+		/** In the datastore, before the next poll: nothing is requested until that poll. */
+		LOCAL
 	}
 
 	private final EngineExecutor executor;
@@ -808,6 +836,51 @@ public final class RoomReader {
 				return "Poll " + member.id + " in #" + room.name;
 			}
 		}, delay);
+		scheduleLocalCheck(room, member);
+	}
+
+	/** Whether the next edition of a member may be looked for in the datastore now: the member is
+	 *  present and waits for its next poll, which will request that edition. */
+	private boolean mayCheckLocally(ReaderMember member) {
+		return !terminated && !member.removed && member.present && member.pollTimer != null
+			&& member.nextEdition >= 0 && member.lookupFrom < 0
+			&& accepted.containsKey(member.id);
+	}
+
+	/** Plans the next look in the datastore, unless the next poll comes first. */
+	private void scheduleLocalCheck(final ReaderRoom room, final ReaderMember member) {
+		member.cancelLocalCheck();
+		if(!mayCheckLocally(member))
+			return;
+		long delay = randomDelay(LOCAL_CHECK_MIN, LOCAL_CHECK_MAX);
+		if(elapsed() + delay >= member.pollDue)
+			return;
+		member.localCheck = later(new Runnable() {
+			@Override public void run() {
+				member.localCheck = null;
+				checkLocally(room, member);
+			}
+
+			@Override public String toString() {
+				return "Local check of " + member.id + " in #" + room.name;
+			}
+		}, delay);
+	}
+
+	/** Looks for the next edition of a member in the datastore. The next poll does not move. */
+	private void checkLocally(ReaderRoom room, ReaderMember member) {
+		member.cancelLocalCheck();
+		if(!mayCheckLocally(member))
+			return;
+		Object token = new Object();
+		member.localCheckToken = token;
+		try {
+			member.localCheck = fetcher.fetchLocally(requestURI(member), roomName(room),
+				member.nextEdition, new LocalCallback(room, member, token));
+		} catch(RuntimeException e) {
+			Logger.error(this, "Cannot look for " + member.id + " in #" + room.name, e);
+			member.cancelLocalCheck();
+		}
 	}
 
 	private void scheduleNormalPoll(ReaderRoom room, ReaderMember member) {
@@ -921,7 +994,8 @@ public final class RoomReader {
 					member.gapHigh = edition - 1;
 					member.gapFills = 0;
 				}
-				onEditionFetched(room, member, edition, data, step == Step.GAP);
+				onEditionFetched(room, member, edition, data,
+					step == Step.GAP ? Source.GAP : Source.FORWARD);
 				return null;
 			});
 		}
@@ -963,6 +1037,55 @@ public final class RoomReader {
 				member.endGap();
 				scheduleNormalPoll(room, member);
 				return null;
+			});
+		}
+	}
+
+	/** The result of a look in the datastore. It tells nothing about the network. */
+	private final class LocalCallback implements EditionFetcher.Callback {
+		private final ReaderRoom room;
+		private final ReaderMember member;
+		private final Object token;
+
+		LocalCallback(ReaderRoom room, ReaderMember member, Object token) {
+			this.room = room;
+			this.member = member;
+			this.token = token;
+		}
+
+		private void onLocalResult(final Runnable job) {
+			post(new Runnable() {
+				@Override public void run() {
+					if(member.removed || member.localCheckToken != token)
+						return;
+					member.localCheck = null;
+					member.localCheckToken = null;
+					job.run();
+				}
+
+				@Override public String toString() {
+					return "Result of a local check of " + member.id;
+				}
+			});
+		}
+
+		@Override public void onFetched(final long edition, final byte[] data) {
+			onLocalResult(() -> {
+				onEditionFetched(room, member, edition, data, Source.LOCAL);
+				// The edition after it may be there too.
+				checkLocally(room, member);
+			});
+		}
+
+		@Override public void onNotFound(long edition) {
+			onLocalResult(() -> scheduleLocalCheck(room, member));
+		}
+
+		@Override public void onFailed(long edition, TransportFailure failure) {
+			onLocalResult(() -> {
+				// An edition which cannot be read is dropped by the next poll.
+				if(failure.getKind() != TransportFailure.Kind.FATAL)
+					scheduleLocalCheck(room, member);
 			});
 		}
 	}
@@ -1101,7 +1224,8 @@ public final class RoomReader {
 	// Editions -------------------------------------------------------------------------------
 
 	private void onEditionFetched(ReaderRoom room, ReaderMember member, long number,
-			byte[] data, boolean gap) {
+			byte[] data, Source source) {
+		boolean gap = source == Source.GAP;
 		long now = now();
 		long nowSeconds = TimeUnit.MILLISECONDS.toSeconds(now);
 		boolean fromLookup = member.fromLookup;
@@ -1117,7 +1241,7 @@ public final class RoomReader {
 			if(gap) {
 				member.gapHigh = number - 1;
 				continueGap(room, member, true);
-			} else
+			} else if(source != Source.LOCAL)
 				requestNext(room, member, false);
 			return;
 		}
@@ -1156,6 +1280,8 @@ public final class RoomReader {
 			// Catching up with old editions: jump to the latest one.
 			member.lookupFrom = member.nextEdition;
 		}
+		if(source == Source.LOCAL)
+			return; // The next poll goes on, when it is due.
 		if(member.hasGap()) {
 			if(current && !member.missing.isEmpty()) {
 				startFetch(room, member, member.gapHigh, Step.GAP, false);

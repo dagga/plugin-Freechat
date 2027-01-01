@@ -63,6 +63,8 @@ final class Recorder implements Closeable {
 	private final List<Long> insertTimes = new ArrayList<Long>();
 	private long inserts = 0;
 	private String limitReached;
+	private long localChecks;
+	private long localFinds;
 	private long requests = 0;
 	private long editionBytes = 0;
 	private int runningInserts = 0;
@@ -172,6 +174,15 @@ final class Recorder implements Closeable {
 		requests++;
 		count(requestsPerMinute, (time - start) / 60000);
 		lastRequest.put(member, time);
+	}
+
+	/** A look in the datastore ended. It is no request: the limits do not count it. */
+	void localCheckEnded(String member, long edition, long started, long time, int code) {
+		localChecks++;
+		if(code == Transport.Outcome.SUCCESS) {
+			localFinds++;
+			event(time, "local-find", member, edition, "", -1, time - started, "0");
+		}
 	}
 
 	void requestEnded(String member, long edition, String kind, long started, long time,
@@ -307,6 +318,8 @@ final class Recorder implements Closeable {
 		out.println("  by kind: " + requestKinds);
 		out.println("  by result (0 found, 13 not found, 30 recently failed, else fred's"
 			+ " FetchExceptionMode): " + requestCodes);
+		out.println("Looks in the datastore, which send nothing: " + localChecks + ", which found "
+			+ localFinds + " editions");
 		return text.toString();
 	}
 

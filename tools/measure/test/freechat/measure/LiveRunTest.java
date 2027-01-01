@@ -87,8 +87,21 @@ public final class LiveRunTest {
 	@Test(timeout = 30000) public void measuresEveryMessage() throws Exception {
 		settings.addIsolatedStream("a", 0, 200, 4);
 		settings.addRoom(3, 300, 900);
+		settings.minLocalCheck = 5;
+		settings.maxLocalCheck = 10;
 		assertEquals("complete", newRun().execute());
 		checkNodes();
+
+		int local = 0;
+		for(SimpleFieldSet get : subscriber.gets)
+			local += get.get("DSOnly").equals("true") ? 1 : 0;
+		assertTrue(local > 10);
+		// The requests which the summary tells, and the limits count, are all those which may
+		// reach the network.
+		assertTrue(read("summary.txt"), read("summary.txt").contains(
+			"Requests of the reader: " + (subscriber.gets.size() - local) + ","));
+		assertTrue(read("summary.txt"), read("summary.txt").contains(
+			"Looks in the datastore, which send nothing: "));
 
 		List<String> messages = Files.readAllLines(directory.resolve("messages.csv"),
 			StandardCharsets.UTF_8);

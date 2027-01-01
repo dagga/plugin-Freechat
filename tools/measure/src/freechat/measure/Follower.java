@@ -59,6 +59,11 @@ final class Follower {
 
 	private Cancellable timer;
 	private long timerDue;
+	/** The next look in the datastore, or null. */
+	private Cancellable localTimer;
+	/** Of its own, so that the local checks do not change the other delays of a seed. */
+	private final Random localRandom;
+	private boolean localRunning = false;
 	private boolean stopped = false;
 
 	Follower(String name, FreenetURI requestURI, RoomName roomName, Room room, Settings settings,
@@ -72,6 +77,7 @@ final class Follower {
 		this.transport = transport;
 		this.recorder = recorder;
 		this.random = random;
+		localRandom = settings.random("local " + name, 0);
 	}
 
 	void start() {
@@ -83,6 +89,8 @@ final class Follower {
 		stopped = true;
 		if(timer != null)
 			timer.cancel();
+		if(localTimer != null)
+			localTimer.cancel();
 	}
 
 	private boolean isRoomActive() {
@@ -102,6 +110,56 @@ final class Follower {
 				fetch(nextEdition, "next");
 			}
 		}, delay);
+		scheduleLocalCheck();
+	}
+
+	/** As the plugin: looks for the awaited edition in the datastore until the next round. */
+	private void scheduleLocalCheck() {
+		if(localTimer != null)
+			localTimer.cancel();
+		localTimer = null;
+		if(stopped || !settings.localChecks || localRunning || timer == null)
+			return;
+		long delay =
+			Settings.between(localRandom, settings.minLocalCheck, settings.maxLocalCheck);
+		if(now() + delay >= timerDue)
+			return;
+		localTimer = executor.schedule(new Runnable() {
+			@Override public void run() {
+				localTimer = null;
+				checkLocally();
+			}
+		}, delay);
+	}
+
+	private void checkLocally() {
+		if(stopped || localRunning || timer == null)
+			return;
+		localRunning = true;
+		final long edition = nextEdition;
+		String uri = RoomKeys.editionRequestURI(requestURI, roomName.toString(), edition)
+			.toString();
+		final long start = now();
+		transport.fetch(uri, Transport.FetchKind.LOCAL_EDITION, new Transport.Callback() {
+			@Override public void onDone(Transport.Outcome outcome) {
+				localRunning = false;
+				if(stopped)
+					return;
+				recorder.localCheckEnded(name, edition, start, now(), outcome.code);
+				if(timer == null)
+					return; // A round runs: it requests this edition.
+				if(!outcome.isSuccess() || edition != nextEdition) {
+					scheduleLocalCheck();
+					return;
+				}
+				// The next round stays where it was, and requests the edition after this one.
+				lastEditionTime = now();
+				probed = false;
+				nextEdition = edition + 1;
+				read(edition, outcome.data);
+				checkLocally();
+			}
+		});
 	}
 
 	private void scheduleNextRound() {

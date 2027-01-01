@@ -141,7 +141,7 @@ final class FcpTransport implements Transport, Closeable {
 			.put("Global", false)
 			.put("RealTimeFlag", kind.realTime)
 			.put("IgnoreDS", false) // The offered editions are found in the datastore.
-			.put("DSOnly", false)
+			.put("DSOnly", kind == FetchKind.LOCAL_EDITION)
 			.put("ReturnType", "direct"), callback);
 	}
 

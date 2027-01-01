@@ -85,6 +85,12 @@ final class ReaderMember {
 
 	long pollDue = NONE;
 
+	/** The next look in the datastore before the next poll, or the one running, or null. */
+	Cancellable localCheck;
+
+	/** Identifies {@link #localCheck} while it runs: a callback of an older one is ignored. */
+	Object localCheckToken;
+
 	boolean present;
 
 	/** Present until then, by {@link EngineExecutor#elapsedMillis()} as every time below and above
@@ -146,6 +152,15 @@ final class ReaderMember {
 			pollTimer.cancel();
 			pollTimer = null;
 		}
+		cancelLocalCheck();
+	}
+
+	void cancelLocalCheck() {
+		if(localCheck != null) {
+			localCheck.cancel();
+			localCheck = null;
+		}
+		localCheckToken = null;
 	}
 
 	void cancelRequest() {

@@ -27,6 +27,8 @@ interface Transport {
 		/** An edition of Freechat: at most 1024 bytes, in real time, at the priority of
 		 *  Freechat. */
 		EDITION(1024, true, 1),
+		/** The same, but only in the datastore of the node: nothing is sent to the network. */
+		LOCAL_EDITION(1024, true, 1),
 		/** An announcement of FLIP: at most 512 bytes as FLIP itself requests, bulk, at a low
 		 *  priority, since nobody waits for it. */
 		ANNOUNCEMENT(512, false, 3);

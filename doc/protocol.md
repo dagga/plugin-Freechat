@@ -204,6 +204,8 @@ Only the active own identity publishes (section 7.2).
 
 A request for an edition that does not exist yet fails at once. It leaves ULPR entries on its path, and these offer the edition as soon as it is inserted. Requesting again within about 14 min keeps them alive.
 
+**Local checks.** An edition which ULPR brings stays in the datastore of the node until it is asked for. So, between two requests, the node looks for the next edition of each member present in its own datastore only, every **3 to 5 s**, at random (*initial*). This sends nothing to the network. An edition found so is read at once. It starts no request: the next one stays when it was planned, and is for the edition after it. Otherwise, the time of that request would tell the peers when the edition arrived. The only effect on the requests is the one of any message received: the room becomes active.
+
 **Catching up.** When a request finds an edition, the node requests the next one at once: it reads the editions it missed one after the other, and the ULPR entries for the next one are set without delay. When the editions it catches up with are old, it looks up the latest one instead (6.1, "First request"), and so it does at startup for a member whose last edition read is old.
 
 **Lost editions.** An edition which is never found must not hide its author:
