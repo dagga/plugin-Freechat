@@ -13,6 +13,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.TreeSet;
 
 import org.junit.Rule;
 import org.junit.Test;
@@ -36,12 +37,16 @@ public final class RunTest {
 
 	/** The events of a run: time, event, member, edition, kind, message, duration, code. */
 	private List<String[]> run(Transport author) throws IOException {
+		return run(author, network);
+	}
+
+	private List<String[]> run(Transport author, Transport reader) throws IOException {
 		Path directory = folder.getRoot().toPath().resolve("run-" + runs++);
 		final Run[] run = new Run[1];
 		try(Recorder recorder = new Recorder(settings, executor.currentTimeMillis(),
 				directory)) {
 			this.recorder = recorder;
-			run[0] = new Run(settings, executor, author, network, recorder, new Runnable() {
+			run[0] = new Run(settings, executor, author, reader, recorder, new Runnable() {
 				@Override public void run() {
 					endReason = run[0].getEndReason();
 				}
@@ -205,8 +210,14 @@ public final class RunTest {
 
 	/** An edition which ULPR brought is read before the next round, and no request is added. */
 	@Test public void localChecksFindWhatArrivedWithoutMoreRequests() throws IOException {
-		settings.localChecks = false;
 		settings.addIsolatedStream("15m", 0, 15 * 60000, 40);
+		checkLocalGain();
+		settings.overlap = true;
+		settings.lookAhead = true;
+		checkLocalGain();
+	}
+
+	private void checkLocalGain() throws IOException {
 		double[] latency = new double[2];
 		long[] requests = new long[2];
 		for(int i = 0; i < 2; i++) {
@@ -241,6 +252,88 @@ public final class RunTest {
 		String[] received = select(events, "received", null).get(0);
 		assertEquals("The follow-up edition", "2", received[3]);
 		assertTrue(received[6], Long.parseLong(received[6]) < 3 * 60000);
+	}
+
+	/** The numbers of the editions which the reader looked for in the datastore. */
+	private final List<Long> looked = new ArrayList<Long>();
+
+	private final Transport lookingReader = new Transport() {
+		@Override public Cancellable insert(String uri, byte[] data, Callback callback) {
+			throw new AssertionError("The reader inserts nothing");
+		}
+
+		@Override public Cancellable fetch(String uri, FetchKind kind, Callback callback) {
+			if(kind == FetchKind.LOCAL_EDITION)
+				looked.add(Long.parseLong(uri.substring(uri.lastIndexOf('-') + 1)));
+			return network.fetch(uri, kind, callback);
+		}
+	};
+
+	/** The plugin only looks for the awaited edition: 0, then 1, and never 2 if 1 is lost. */
+	@Test public void localChecksLookForTheAwaitedEditionOnly() throws IOException {
+		addOneMessage(300000);
+		settings.maxDuration = 600000;
+		run(losing(1), lookingReader);
+		assertEquals(Arrays.asList(0L, 1L), distinct(looked));
+	}
+
+	private static List<Long> distinct(List<Long> numbers) {
+		return new ArrayList<Long>(new TreeSet<Long>(numbers));
+	}
+
+	/** With look-ahead, the follow-up replaces a lost edition without waiting for a round. */
+	@Test public void localChecksWithLookAheadFindTheFollowUp() throws IOException {
+		settings.lookAhead = true;
+		settings.overlap = true;
+		addOneMessage(300000);
+		List<String[]> events = run(losing(1), lookingReader);
+		assertEquals("complete", endReason);
+		String[] received = select(events, "received", null).get(0);
+		assertEquals("The follow-up edition", "2", received[3]);
+		// At most 30 s before the follow-up, 18 s to arrive, two requests and one look.
+		assertBetween(38000, 60000, Long.parseLong(received[6]));
+		assertEquals("Found between two rounds", 1, countLocalFinds(events, "2"));
+		assertTrue("Its message was repeated", select(events, "request-end", "gap").isEmpty());
+	}
+
+	/** An edition skipped by a local check is read back if a message is missing, but only in the
+	 *  next round: a request at once would tell when the later edition arrived. */
+	@Test public void skippedEditionIsReadBackInTheNextRound() throws IOException {
+		settings.lookAhead = true;
+		settings.overlap = true;
+		settings.textBytes = 400; // Two messages fill an edition: the first one is not repeated.
+		settings.streams.add(new Settings.Stream("m", "m", 0, 0,
+			new long[] { 320000, 332000, 332000 }));
+		List<String[]> events = run(losing(1), new Transport() {
+			@Override public Cancellable insert(String uri, byte[] data, Callback callback) {
+				throw new AssertionError("The reader inserts nothing");
+			}
+
+			@Override public Cancellable fetch(String uri, FetchKind kind, Callback callback) {
+				if(uri.endsWith("-3"))
+					network.lost.clear(); // 2 was found: 1 arrives too, but late.
+				return network.fetch(uri, kind, callback);
+			}
+		});
+		assertEquals("complete", endReason);
+		List<String[]> received = select(events, "received", null);
+		assertEquals(3, received.size());
+		assertEquals("2", received.get(0)[3]);
+		assertEquals("2", received.get(1)[3]);
+		assertEquals("0", received.get(2)[5]);
+		assertEquals("1", received.get(2)[3]);
+		assertEquals("Found between two rounds", 1, countLocalFinds(events, "2"));
+		String[] gap = select(events, "request-end", "gap").get(0);
+		assertEquals("1", gap[3]);
+		assertTrue(time(gap) - Long.parseLong(gap[6]) - time(received.get(0)) > 1000);
+	}
+
+	private static int countLocalFinds(List<String[]> events, String edition) {
+		int count = 0;
+		for(String[] find : select(events, "local-find", null))
+			if(find[3].equals(edition))
+				count++;
+		return count;
 	}
 
 	@Test public void lostMessageIsCountedAsLost() throws IOException {
