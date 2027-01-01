@@ -97,7 +97,8 @@ final class LiveRun {
 			notes.add("End: " + reason);
 			notes.add("Author: " + (settings.overlap ? "overlapping inserts" : "as the plugin")
 				+ "; reader: " + (settings.lookAhead ? "looks ahead" : "as the plugin")
-				+ (settings.localChecks ? ", with local checks" : ", without local checks"));
+				+ (settings.localChecks ? ", with local checks"
+					+ (settings.lookAhead ? " of two editions" : "") : ", without local checks"));
 			notes.add("Nodes at the start: " + before.description + "; at the end: "
 				+ after.description);
 			recorder.writeResults(end, notes);

@@ -53,9 +53,9 @@ final class Follower {
 	private long lastEditionTime;
 	private boolean probed = false;
 
-	/** The editions which a probe skipped, read back newest first: from gapLow to gapHigh. */
-	private long gapLow = 0;
-	private long gapHigh = -1;
+	/** The editions which were skipped, read back newest first in a round if a message is missing.
+	 *  As in the plugin, each one is requested once only. */
+	private final TreeSet<Long> skipped = new TreeSet<Long>();
 
 	private Cancellable timer;
 	private long timerDue;
@@ -107,7 +107,7 @@ final class Follower {
 		timer = executor.schedule(new Runnable() {
 			@Override public void run() {
 				timer = null;
-				fetch(nextEdition, "next");
+				continueReading();
 			}
 		}, delay);
 		scheduleLocalCheck();
@@ -135,8 +135,15 @@ final class Follower {
 	private void checkLocally() {
 		if(stopped || localRunning || timer == null)
 			return;
+		lookLocally(nextEdition, nextEdition);
+	}
+
+	/**
+	 * Looks for an edition: the awaited one, then the one after it if the rounds request it too.
+	 * Without these requests it would be useless: ULPR only brings what was requested.
+	 */
+	private void lookLocally(final long edition, final long awaited) {
 		localRunning = true;
-		final long edition = nextEdition;
 		String uri = RoomKeys.editionRequestURI(requestURI, roomName.toString(), edition)
 			.toString();
 		final long start = now();
@@ -148,16 +155,17 @@ final class Follower {
 				recorder.localCheckEnded(name, edition, start, now(), outcome.code);
 				if(timer == null)
 					return; // A round runs: it requests this edition.
-				if(!outcome.isSuccess() || edition != nextEdition) {
+				if(awaited != nextEdition)
 					scheduleLocalCheck();
-					return;
-				}
-				// The next round stays where it was, and requests the edition after this one.
-				lastEditionTime = now();
-				probed = false;
-				nextEdition = edition + 1;
-				read(edition, outcome.data);
-				checkLocally();
+				else if(outcome.isSuccess()) {
+					// The next round stays where it was, and requests the edition after this one.
+					advanceTo(edition);
+					read(edition, outcome.data);
+					checkLocally();
+				} else if(settings.lookAhead && edition == awaited)
+					lookLocally(edition + 1, awaited);
+				else
+					scheduleLocalCheck();
 			}
 		});
 	}
@@ -212,15 +220,18 @@ final class Follower {
 	}
 
 	private void onFound(long edition, byte[] data) {
-		lastEditionTime = now();
-		probed = false;
-		if(edition > nextEdition) {
-			gapLow = nextEdition;
-			gapHigh = edition - 1;
-		}
-		nextEdition = edition + 1;
+		advanceTo(edition);
 		read(edition, data);
 		continueReading();
+	}
+
+	/** This edition was found: the one after it is awaited now. */
+	private void advanceTo(long edition) {
+		lastEditionTime = now();
+		probed = false;
+		for(long n = nextEdition; n < edition; n++)
+			skipped.add(n);
+		nextEdition = edition + 1;
 	}
 
 	private void onGapFetched(long edition, Transport.Outcome outcome) {
@@ -231,10 +242,10 @@ final class Follower {
 
 	/** Reads back the editions skipped while messages are missing, then goes forward. */
 	private void continueReading() {
-		if(!missing.isEmpty() && gapHigh >= gapLow)
-			fetch(gapHigh--, "gap");
+		if(!missing.isEmpty() && !skipped.isEmpty())
+			fetch(skipped.pollLast(), "gap");
 		else {
-			gapHigh = gapLow - 1;
+			skipped.clear();
 			fetch(nextEdition, "next");
 		}
 	}
