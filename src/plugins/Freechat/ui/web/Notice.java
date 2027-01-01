@@ -23,8 +23,9 @@ final class Notice {
 		TOPIC,
 		/**
 		 * The topic shown is now {@link #getText()}, set by {@link #getMember()}, or none if the
-		 * member is null: not a change by a member, but an earlier topic shown again, because
-		 * the user ignored or unignored a member, or one is no longer accepted.
+		 * text is empty: not a change by a member now, but a topic set before the user joined,
+		 * or an earlier topic shown again, because the user ignored or unignored a member, or
+		 * one is no longer accepted.
 		 */
 		TOPIC_NOW,
 		/** The user's own presence became {@link #getPresence()}. */
@@ -54,6 +55,11 @@ final class Notice {
 		this.departure = departure;
 		this.presence = presence;
 		this.text = text != null ? text : "";
+	}
+
+	/** @return The same notice, with the member as it is named now. */
+	Notice withMember(ChatMember renamed) {
+		return new Notice(seq, local, time, type, renamed, departure, presence, text);
 	}
 
 	/**

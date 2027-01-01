@@ -40,7 +40,8 @@
 	var maxLines = parseInt(log.getAttribute('data-max-lines'), 10) || 400;
 	var retryMillis = POLL_MILLIS;
 	var timer = null;
-	var polling = false;
+	/* The request which waits for its answer, or null. */
+	var pending = null;
 
 	function pad(n) {
 		return n < 10 ? '0' + n : '' + n;
@@ -159,17 +160,16 @@
 
 	/* The node did not answer, or cannot now: ask again later, less and less often. */
 	function retry() {
-		polling = false;
+		pending = null;
 		retryMillis = Math.min(retryMillis * 2, MAX_RETRY_MILLIS);
 		schedule(retryMillis);
 	}
 
 	function poll() {
 		timer = null;
-		if(polling)
+		if(pending !== null)
 			return;
-		polling = true;
-		var request = new XMLHttpRequest();
+		var request = pending = new XMLHttpRequest();
 		request.open('GET', eventsPath + '?room=' + encodeURIComponent(room) + '&after='
 			+ encodeURIComponent(seq) + '&session=' + encodeURIComponent(session));
 		request.timeout = REQUEST_TIMEOUT_MILLIS;
@@ -191,7 +191,7 @@
 			}
 			if(!applied)
 				return; // Reloading.
-			polling = false;
+			pending = null;
 			retryMillis = POLL_MILLIS;
 			schedule(POLL_MILLIS);
 		};
@@ -213,6 +213,15 @@
 	document.addEventListener('visibilitychange', function() {
 		if(!document.hidden && timer !== null)
 			schedule(0);
+	});
+	// The browser goes to another page, for example because a line was sent, which may take some
+	// seconds: an answer which asks for a reload meanwhile would cancel that, and show the line
+	// as if it was not sent. If the browser stays on this page after all, ask again later.
+	window.addEventListener('beforeunload', function() {
+		if(pending !== null)
+			pending.abort();
+		pending = null;
+		schedule(REQUEST_TIMEOUT_MILLIS);
 	});
 	schedule(POLL_MILLIS);
 })();

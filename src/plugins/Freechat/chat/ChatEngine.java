@@ -141,6 +141,10 @@ public final class ChatEngine implements ChatService {
 	private final AtomicBoolean terminating = new AtomicBoolean(false);
 	private volatile boolean terminated = false;
 
+	/** The Scores of the members from the view identity, by ID, as WoT last gave them. Written
+	 *  on the engine's thread, read from any. */
+	private final Map<String, Integer> scores = new ConcurrentHashMap<String, Integer>();
+
 	// Engine's thread only ---------------------------------------------------------------------
 
 	/** The seq of the last event, 0 before the first. */
@@ -798,6 +802,7 @@ public final class ChatEngine implements ChatService {
 		reader.viewIdentityChanged();
 		nicknames.pump();
 		if(!chosen.getID().equals(previous)) {
+			scores.clear(); // They were those of the previous identity.
 			// The topic which an identity set is not repeated by another one.
 			for(RoomData data : rooms.values()) {
 				data.ownTopic = null;
@@ -927,6 +932,25 @@ public final class ChatEngine implements ChatService {
 			return new ChatException(ChatException.Kind.SWITCH_PENDING,
 				"No identity may write until the switch completes");
 		return new ChatException(ChatException.Kind.NOT_JOINED, room.toString());
+	}
+
+	/**
+	 * The Score which the view identity gives a member, as WoT last told it: at most as old as
+	 * the last refresh of the members. May be called from any thread, and answers at once.
+	 *
+	 * @return Null if it is not known.
+	 */
+	public Integer getScore(String identityID) {
+		return scores.get(identityID);
+	}
+
+	private void learnScore(Identity identity, String viewIdentityID) {
+		if(!viewIdentityID.equals(store.getViewIdentity()))
+			return; // The user switched meanwhile.
+		if(identity.hasScore())
+			scores.put(identity.getID(), identity.getScore());
+		else
+			scores.remove(identity.getID());
 	}
 
 	// Members and names ------------------------------------------------------------------------
@@ -1125,8 +1149,10 @@ public final class ChatEngine implements ChatService {
 			CompletableFuture<List<Identity>> answer = directory.getMembers(viewIdentityID);
 			answer.thenAccept(list -> post("Nicknames of the members", new Runnable() {
 				@Override public void run() {
-					for(Identity identity : list)
+					for(Identity identity : list) {
 						nicknames.learn(identity.getID(), identity.getNickname());
+						learnScore(identity, viewIdentityID);
+					}
 				}
 			}));
 			return answer;
@@ -1139,6 +1165,7 @@ public final class ChatEngine implements ChatService {
 			answer.thenAccept(identity -> post("Nickname of a member", new Runnable() {
 				@Override public void run() {
 					nicknames.learn(identity.getID(), identity.getNickname());
+					learnScore(identity, viewIdentityID);
 				}
 			}));
 			return answer;

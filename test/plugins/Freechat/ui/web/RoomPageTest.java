@@ -232,4 +232,17 @@ public final class RoomPageTest {
 			"maxlength=\"" + Actions.MAX_LINE_CHARS + "\""));
 		assertTrue(Actions.MAX_LINE_CHARS * 4 <= Form.MAX_LENGTH);
 	}
+
+	@Test
+	public void testScoresOfTheMembers() {
+		web.scoresByID.put(WebFixture.BOB, 42);
+		web.scoresByID.put(WebFixture.OWN, 100);
+		web.service.simulateMemberJoined(web.lobby, WebFixture.BOB, "bob");
+		web.service.simulateMemberJoined(web.lobby, WebFixture.EVE, "eve");
+		String text = text(web.lobbyPage());
+		assertTrue(text, text.contains("bob|BOB1 (42)"));
+		// Unknown for eve, and the user has none from themselves.
+		assertFalse(text, text.contains("eve|EVE1 ("));
+		assertFalse(text, text.contains("(100)"));
+	}
 }
