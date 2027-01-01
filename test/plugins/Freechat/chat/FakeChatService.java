@@ -676,8 +676,12 @@ public class FakeChatService implements ChatService {
 		if(best == state.shown)
 			return;
 		state.shown = best;
-		final ChatTopic shown = best == null ? null : new ChatTopic(room, best.getText(),
-			member(best.getSetBy().getID()), best.getTime());
+		queueTopic(room, best);
+	}
+
+	private void queueTopic(final RoomName room, ChatTopic topic) {
+		final ChatTopic shown = topic == null ? null : new ChatTopic(room, topic.getText(),
+			member(topic.getSetBy().getID()), topic.getTime());
 		queue(new Event() {
 			@Override public void give(ChatListener l, long s) {
 				l.topicChanged(s, room, shown);
@@ -725,6 +729,12 @@ public class FakeChatService implements ChatService {
 					l.memberRenamed(s, previousMember, renamed);
 				}
 			});
+			// As in the engine, the topic which the member set is told again, with its new name.
+			for(Map.Entry<RoomName, Room> room : rooms.entrySet()) {
+				if(room.getValue().shown != null
+						&& room.getValue().shown.getSetBy().getID().equals(other))
+					queueTopic(room.getKey(), room.getValue().shown);
+			}
 		}
 	}
 

@@ -44,7 +44,8 @@ class WebFixture {
 		}
 	};
 	/** The settings of the IRC server, which the settings page changes. */
-	IrcSettings ircSettings = IrcSettings.DEFAULT;
+	static final IrcSettings IRC_ON = new IrcSettings(true, IrcSettings.DEFAULT_PORT);
+	IrcSettings ircSettings = IRC_ON;
 	/** What saving the settings throws, or null. */
 	IOException ircSettingsFailure = null;
 	final IrcSettingsControl ircSettingsControl = new IrcSettingsControl() {

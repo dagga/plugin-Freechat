@@ -76,9 +76,9 @@ public final class SettingsFileTest {
 	@Test
 	public void testMissingKeysKeepTheirDefaults() throws IOException {
 		writeRaw("Version", "1", "IRC.Port", "7000");
-		assertEquals(new IrcSettings(true, 7000), settings.readIrc());
-		writeRaw("Version", "1", "IRC.Enabled", "false");
-		assertEquals(new IrcSettings(false, 6667), settings.readIrc());
+		assertEquals(new IrcSettings(false, 7000), settings.readIrc());
+		writeRaw("Version", "1", "IRC.Enabled", "true");
+		assertEquals(new IrcSettings(true, 6667), settings.readIrc());
 	}
 
 	@Test

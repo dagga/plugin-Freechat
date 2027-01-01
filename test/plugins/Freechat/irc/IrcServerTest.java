@@ -264,6 +264,18 @@ public final class IrcServerTest {
 		client.expect(" 333 alice #lobby bob|BOB1 :1767225600");
 	}
 
+	@Test public void aRenameDoesNotShowTheTopicAsSetAgain() throws IOException {
+		start();
+		TestIrcClient client = joined();
+		service.simulateMemberJoined(LOBBY, BOB, "bob");
+		service.simulateTopic(LOBBY, BOB, "Bob's topic");
+		client.expect(" TOPIC #lobby :Bob's topic");
+		service.simulateRename(BOB, "robert");
+		client.send("TOPIC #lobby");
+		List<String> lines = client.readUntil(" 333 alice #lobby robert|BOB1 ");
+		assertFalse(anyContains(lines, " TOPIC #lobby :"));
+	}
+
 	@Test public void showsTheTopicOnJoin() throws IOException {
 		start();
 		service.join(LOBBY);
@@ -881,5 +893,199 @@ public final class IrcServerTest {
 		service.simulateMessageState(sent, ChatMessage.State.UNCERTAIN,
 			ChatMessage.Failure.INSERT_FAILED);
 		client.expect("NOTICE #lobby :Perhaps not sent (the insert failed): maybe");
+	}
+
+	/** A long request line is no way around the check, nor is the first message of TLS. */
+	@Test public void refusesALongLineAndTlsBeforeRegistration() throws IOException {
+		StringBuilder path = new StringBuilder();
+		while(path.length() < 600)
+			path.append("x");
+		String body = "\r\nNICK x\r\nUSER x 0 * :x\r\nJOIN #attacker\r\n";
+		assertRefused("POST /" + path + " HTTP/1.1" + body);
+		server.stop();
+		// A ClientHello, whose session ticket was chosen by the web page.
+		assertRefused("\u0016\u0003\u0001\u0002\u0000\u0001\u0000 ticket" + body);
+	}
+
+	/** Connects as alice with the capabilities, and joins the lobby. */
+	private TestIrcClient joinedWith(String capabilities) throws IOException {
+		TestIrcClient client = connect();
+		client.send("CAP LS 302");
+		client.send("CAP REQ :" + capabilities);
+		client.send("NICK alice");
+		client.send("USER guest 0 * :x");
+		client.send("CAP END");
+		client.send("JOIN #lobby");
+		client.expect(" 366 alice #lobby ");
+		return client;
+	}
+
+	@Test public void showsTheTimeOfALateMessage() throws IOException {
+		start();
+		TestIrcClient client = joinedWith("server-time");
+		TestIrcClient without = joined();
+		long minute = 60 * 1000;
+		long late = (System.currentTimeMillis() / minute - 10) * minute;
+		service.setTime(late);
+		service.simulateMessage(LOBBY, BOB, "late", false);
+		String line = client.expect("PRIVMSG #lobby :late");
+		assertEquals("@time=" + java.time.Instant.ofEpochMilli(late).toString().replace("Z",
+			".000Z") + " :_|BOB1!member@" + BOB + " PRIVMSG #lobby :late", line);
+		line = without.expect("PRIVMSG #lobby :late");
+		assertTrue(line, line.startsWith(":_|BOB1!"));
+		// A message in time carries none: its time is rounded down to the minute.
+		service.setTime(System.currentTimeMillis());
+		service.simulateMessage(LOBBY, BOB, "in time", false);
+		line = client.expect("PRIVMSG #lobby :in time");
+		assertTrue(line, line.startsWith(":_|BOB1!"));
+	}
+
+	@Test public void kickOnlyIgnoresTheMember() throws IOException {
+		start();
+		TestIrcClient client = joined();
+		service.simulateMemberJoined(LOBBY, BOB, "bob");
+		service.simulateMemberJoined(LOBBY, EVIL, "evil");
+		client.send("KICK #lobby BOB|bob1,evil|EVL1 :my secret reason");
+		client.expect("NOTICE alice :You ignore bob|BOB1 (" + BOB + "): its messages and topics");
+		client.expect("NOTICE alice :You ignore evil|EVL1 (" + EVIL + ")");
+		service.simulateMessage(LOBBY, BOB, "hidden", false);
+		client.send("NAMES #lobby");
+		// They are still present: the client is not told that they left.
+		client.expect(" 353 alice = #lobby :alice bob|BOB1 evil|EVL1");
+		client.sync();
+		assertFalse(anyContains(client.received, "hidden"));
+		assertFalse(anyContains(client.received, " KICK #lobby "));
+		assertEquals(1, countCalls("ignore(" + BOB + ")"));
+		assertFalse(anyContains(service.calls, "secret"));
+		client.send("KICK #lobby bob|BOB1");
+		client.expect("NOTICE alice :You ignore bob|BOB1 (" + BOB + ") already.");
+	}
+
+	@Test public void refusesOtherKicks() throws IOException {
+		start();
+		TestIrcClient client = joined();
+		service.simulateMemberJoined(LOBBY, BOB, "bob");
+		service.simulateMemberLeft(LOBBY, BOB, ChatListener.Departure.LEFT);
+		service.simulateMemberJoined(LOBBY, OTHER_OWN, "other");
+		client.send("KICK #lobby");
+		client.expect(" 461 alice KICK :Not enough parameters");
+		client.send("KICK #elsewhere bob|BOB1");
+		client.expect(" 442 alice #elsewhere :You're not on that channel");
+		client.send("KICK #lobby nobody");
+		client.expect(" 401 alice nobody :No such nick/channel");
+		client.send("KICK #lobby bob|BOB1");
+		client.expect(" 441 alice bob|BOB1 #lobby :They aren't on that channel");
+		client.send("KICK #lobby alice");
+		client.expect("NOTICE #lobby :You cannot ignore your own identity.");
+		client.send("KICK #lobby other|OTH1");
+		client.expect("NOTICE alice :You cannot ignore your own identity.");
+		client.sync();
+		assertFalse(service.calls.toString(), anyContains(service.calls, "ignore("));
+	}
+
+	@Test public void bansAreTheIgnoreList() throws IOException {
+		start();
+		TestIrcClient client = joined();
+		service.simulateMemberJoined(LOBBY, BOB, "bob");
+		service.simulateMemberJoined(LOBBY, EVIL, "evil");
+		client.send("MODE #lobby +bb *!member@" + BOB + " evil|EVL1!*@*");
+		client.expect("NOTICE alice :You ignore bob|BOB1 (" + BOB + ")");
+		client.expect(":alice!guest@freechat MODE #lobby +b *!*@" + BOB);
+		client.expect(":alice!guest@freechat MODE #lobby +b *!*@" + EVIL);
+		client.send("MODE #lobby +b");
+		client.expect(" 367 alice #lobby :*!*@" + BOB);
+		client.expect(" 367 alice #lobby :*!*@" + EVIL);
+		client.expect(" 368 alice #lobby :End of channel ban list");
+		// A client which connects later, and never met the member, can stop ignoring it.
+		service.simulateMemberLeft(LOBBY, BOB, ChatListener.Departure.LEFT);
+		TestIrcClient later = connect();
+		later.register("later");
+		later.expect(" 366 later #lobby ");
+		later.send("MODE #lobby -b *!*@" + BOB);
+		later.expect("NOTICE later :You no longer ignore bob|BOB1");
+		later.expect(":later!guest@freechat MODE #lobby -b *!*@" + BOB);
+		client.expect("NOTICE alice :You no longer ignore bob|BOB1");
+		assertEquals(1, service.getStatus().join().getIgnored().size());
+	}
+
+	/** A mask which may match several members, or none, changes nothing. */
+	@Test public void refusesWideBans() throws IOException {
+		start();
+		TestIrcClient client = joined();
+		service.simulateMemberJoined(LOBBY, BOB, "bob");
+		for(String mask : new String[] {"*!*@*", "*", "*!member@*", "bob*!*@*", "nobody",
+				"*!*@" + EVIL, "*!*@BOB1*", "bob|BOB1!*@" + EVIL, "alice"}) {
+			client.send("MODE #lobby +b " + mask);
+			client.expect("NOTICE #lobby :No ban changed for " + mask + ": ");
+		}
+		client.send("MODE #lobby +bo bob|BOB1 bob|BOB1");
+		client.expect(" 482 alice #lobby :Freechat has no channel operators");
+		client.send("MODE #elsewhere +b bob|BOB1");
+		client.expect(" 442 alice #elsewhere :You're not on that channel");
+		client.sync();
+		assertFalse(service.calls.toString(), anyContains(service.calls, "ignore("));
+	}
+
+	/** The welcome states every limit of section 7.3 of doc/protocol.md. */
+	@Test public void statesTheLimitsInTheWelcome() throws IOException {
+		start();
+		TestIrcClient client = connect();
+		client.register("alice");
+		for(String limit : new String[] {"Source tracing", "Switches of identity", "Uptime",
+				"Days of activity", "Long observation"})
+			assertEquals(limit, 1, count(client.received, " 372 alice :- - " + limit + ": "));
+	}
+
+	/**
+	 * A session as a usual client plays it, with what such a client gives away by itself: the
+	 * service gets the room, the texts and the topic, and nothing else of the client.
+	 */
+	@Test public void aWholeSessionPublishesNothingOfTheClient() throws IOException {
+		start();
+		TestIrcClient client = connect();
+		client.send("CAP LS 302");
+		client.send("NICK leaknick");
+		client.send("USER leakuser leakhost leakserver :Leak Realname");
+		client.expect(" CAP * LS :echo-message server-time");
+		client.send("CAP REQ :echo-message server-time");
+		client.expect(" CAP leaknick ACK :echo-message server-time");
+		client.send("CAP END");
+		client.expect(" 376 leaknick ");
+		client.send("MODE leaknick +i");
+		client.send("JOIN #lobby");
+		client.expect(" 366 leaknick #lobby ");
+		client.send("MODE #lobby");
+		client.send("WHO #lobby");
+		client.expect(" 315 leaknick #lobby ");
+		service.simulateMemberJoined(LOBBY, BOB, "bob");
+		client.expect(":bob|BOB1!member@" + BOB + " JOIN #lobby");
+		client.send("PRIVMSG #lobby :hello");
+		client.expect(":leaknick!leakuser@freechat PRIVMSG #lobby :hello");
+		client.send("PRIVMSG #lobby :\u0001ACTION waves\u0001");
+		client.expect(" PRIVMSG #lobby :\u0001ACTION waves\u0001");
+		client.send("TOPIC #lobby :A topic");
+		client.expect(" TOPIC #lobby :A topic");
+		// What a client answers to a CTCP, or sends for a file: neither is published.
+		client.send("PRIVMSG #lobby :\u0001DCC SEND leakfile 2130706433 5000 1\u0001");
+		client.expect("NOTICE #lobby :Only CTCP ACTION (/me) is sent to a room");
+		client.send("PRIVMSG bob|BOB1 :\u0001DCC CHAT chat 2130706433 5000 leak\u0001");
+		client.expect(" 531 leaknick bob|BOB1 ");
+		client.send("NOTICE bob|BOB1 :\u0001VERSION leakclient 1.0\u0001");
+		client.send("NOTICE #lobby :\u0001TIME leaktime\u0001");
+		client.send("AWAY :leakaway");
+		client.send("WHOIS bob|BOB1");
+		client.expect(" 318 leaknick bob|BOB1 ");
+		client.send("PART #lobby :leakreason");
+		client.expect(" PART #lobby");
+		client.send("QUIT :leakquit");
+		client.expect("ERROR :Closing link: Quit");
+		client.expectClosed();
+		assertEquals(1, countCalls("sendMessage(lobby, hello, false)"));
+		assertEquals(1, countCalls("sendMessage(lobby, waves, true)"));
+		assertEquals(1, countCalls("setTopic(lobby, A topic)"));
+		assertEquals(1, countCalls("part(lobby)"));
+		assertFalse(service.calls.toString(), service.calls.toString().toLowerCase()
+			.contains("leak"));
+		assertFalse(client.received.toString(), anyContains(client.received, "Realname"));
 	}
 }
