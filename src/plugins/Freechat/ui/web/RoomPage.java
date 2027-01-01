@@ -40,12 +40,15 @@ final class RoomPage implements PageToadlet.Handler {
 	private final EventLog log;
 	private final Actions actions;
 	private final String formPassword;
+	private final MemberScores scores;
 
-	RoomPage(ChatService service, EventLog log, Actions actions, String formPassword) {
+	RoomPage(ChatService service, EventLog log, Actions actions, String formPassword,
+			MemberScores scores) {
 		this.service = service;
 		this.log = log;
 		this.actions = actions;
 		this.formPassword = formPassword;
+		this.scores = scores;
 	}
 
 	@Override public Reply post(Form form) {
@@ -93,10 +96,14 @@ final class RoomPage implements PageToadlet.Handler {
 		topic(header.addChild("span", "id", "freechat-topic"), view.getTopic());
 		header.addChild("#", " ");
 		reloadLinks(header, room, auto);
+		// The status is older than the view: an event between them, such as the end of a switch,
+		// is in the view but not in the box at the top. The script asks from the older of the two,
+		// and replaces the lines which come again.
+		long seq = Math.min(status.getEventSeq(), view.getEventSeq());
 		HTMLNode logNode = main.addChild("div",
 			new String[] { "id", "data-room", "data-seq", "data-session", "data-events",
 				"data-max-lines" },
-			new String[] { "freechat-log", room.toString(), Long.toString(view.getEventSeq()),
+			new String[] { "freechat-log", room.toString(), Long.toString(seq),
 				Long.toString(view.getSession()), WebInterface.EVENTS_PATH,
 				Integer.toString(MAX_LINES) });
 		LogLines.add(logNode.addChild("div", "id", "freechat-lines"), view.getMessages(),
@@ -105,7 +112,7 @@ final class RoomPage implements PageToadlet.Handler {
 		presence(main.addChild("div", "id", "freechat-presence"), status, view);
 		// Out of the presence, which the script replaces: the script changes it once.
 		timeNote(main);
-		members(layout.addChild("div", "id", "freechat-members"), status, view);
+		members(layout.addChild("div", "id", "freechat-members"), status, view, scores);
 		return new Page(title, content, auto ? AUTO_REFRESH_SECONDS : 0, true);
 	}
 
@@ -116,11 +123,15 @@ final class RoomPage implements PageToadlet.Handler {
 	private List<Notice> notices(RoomName room, long eventSeq, Set<ChatMember> ignored) {
 		List<Notice> notices = new ArrayList<Notice>();
 		for(Notice notice : log.getNotices(room)) {
-			boolean ofIgnored = notice.getMember() != null && ignored.contains(notice.getMember());
-			if((notice.isLocal() || notice.getSeq() <= eventSeq) && !ofIgnored)
+			if((notice.isLocal() || notice.getSeq() <= eventSeq) && !isOfIgnored(notice, ignored))
 				notices.add(notice);
 		}
 		return notices;
+	}
+
+	/** @return Whether the notice is about a member ignored: the room does not show it. */
+	static boolean isOfIgnored(Notice notice, Set<ChatMember> ignored) {
+		return notice.getMember() != null && ignored.contains(notice.getMember());
 	}
 
 	private void notJoined(HTMLNode content, RoomName room) {
@@ -221,8 +232,9 @@ final class RoomPage implements PageToadlet.Handler {
 			Text.get("Room.TimesUTC"));
 	}
 
-	/** The members present: the user first, then the others by name. */
-	static void members(HTMLNode parent, ChatStatus status, RoomView view) {
+	/** The members present: the user first, then the others by name, with their Scores. */
+	static void members(HTMLNode parent, ChatStatus status, RoomView view,
+			MemberScores scores) {
 		List<ChatMember> members = new ArrayList<ChatMember>(view.getMembers());
 		Collections.sort(members, new Comparator<ChatMember>() {
 			@Override public int compare(ChatMember a, ChatMember b) {
@@ -240,7 +252,16 @@ final class RoomPage implements PageToadlet.Handler {
 			item.addChild("#", " " + Text.get(view.getOwnPresence() == RoomView.OwnPresence.WAITING
 				? "Room.SelfWaiting" : "Room.Self"));
 		}
-		for(ChatMember member : members)
-			Html.member(list.addChild("li"), member);
+		for(ChatMember member : members) {
+			HTMLNode item = list.addChild("li");
+			Html.member(item, member);
+			Integer score = scores.getScore(member.getID());
+			if(score != null) {
+				item.addChild("#", " ");
+				item.addChild("span", new String[] { "class", "title" },
+					new String[] { "freechat-score", Text.get("Room.Score.Title") },
+					Text.get("Room.Score", "score", score.toString()));
+			}
+		}
 	}
 }

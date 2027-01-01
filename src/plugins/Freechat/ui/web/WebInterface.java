@@ -54,6 +54,7 @@ public final class WebInterface {
 	private final ChatService service;
 	private final Supplier<IrcStatus> ircStatus;
 	private final IrcSettingsControl ircSettings;
+	private final MemberScores scores;
 	/** The log of the pages registered, new at each {@link #register()}: see there. */
 	private EventLog log;
 	private Toadlet[] toadlets;
@@ -75,20 +76,29 @@ public final class WebInterface {
 		}
 	};
 
+	/** Without the Scores of the members, see the other constructor. */
+	public WebInterface(PluginRespirator pluginRespirator, ChatService service,
+			Supplier<IrcStatus> ircStatus, IrcSettingsControl ircSettings) {
+		this(pluginRespirator, service, ircStatus, ircSettings, MemberScores.NONE);
+	}
+
 	/**
 	 * @param ircStatus How the local IRC server runs now. It must answer at once: the pages ask
 	 *     it each time they are shown.
 	 * @param ircSettings The settings of the IRC server, which the settings page changes.
+	 * @param scores The Scores of the members, which the room page shows.
 	 */
 	public WebInterface(PluginRespirator pluginRespirator, ChatService service,
-			Supplier<IrcStatus> ircStatus, IrcSettingsControl ircSettings) {
+			Supplier<IrcStatus> ircStatus, IrcSettingsControl ircSettings,
+			MemberScores scores) {
 		if(pluginRespirator == null || service == null || ircStatus == null
-				|| ircSettings == null)
+				|| ircSettings == null || scores == null)
 			throw new NullPointerException();
 		this.pluginRespirator = pluginRespirator;
 		this.service = service;
 		this.ircStatus = ircStatus;
 		this.ircSettings = ircSettings;
+		this.scores = scores;
 	}
 
 	/** Adds the pages and the menu to the node's web interface. */
@@ -104,7 +114,7 @@ public final class WebInterface {
 		PageToadlet rooms = new PageToadlet(PATH,
 			new RoomListPage(service, log, actions, formPassword, ircStatus), null);
 		PageToadlet room = new PageToadlet(ROOM_PATH,
-			new RoomPage(service, log, actions, formPassword), rooms);
+			new RoomPage(service, log, actions, formPassword, scores), rooms);
 		PageToadlet identity = new PageToadlet(IDENTITY_PATH,
 			new IdentityPage(service, log, actions, formPassword, CLOCK), null);
 		PageToadlet ignored = new PageToadlet(IGNORED_PATH,
@@ -115,7 +125,7 @@ public final class WebInterface {
 		files.put("freechat.css", "text/css; charset=utf-8");
 		files.put("freechat.js", "text/javascript; charset=utf-8");
 		StaticToadlet statics = new StaticToadlet(STATIC_PATH, files);
-		EventsToadlet events = new EventsToadlet(new LiveUpdates(service, log));
+		EventsToadlet events = new EventsToadlet(new LiveUpdates(service, log, scores));
 
 		PageMaker pageMaker = pluginRespirator.getPageMaker();
 		pageMaker.addNavigationCategory(PATH, MENU, "Freechat.Menu.Title", MENU_TEXTS);
