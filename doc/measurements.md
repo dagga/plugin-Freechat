@@ -29,6 +29,8 @@ So the tool runs one of these:
 | **P**, as the plugin | none | as above |
 | **O**, overlap and look-ahead | `--overlap --look-ahead` | inserts overlap, the follow-up is counted from the start of the insert, and each empty round also requests N+1 |
 
+**With the local checks** (section 6 of `protocol.md`), the reader of variant P looks in its datastore for the edition it waits for. The reader of variant O looks for N, then for N+1. This only works because its rounds request both: ULPR only brings an edition which was requested before. An edition N which was skipped is read back in the next round, never at once, and only if one of its messages is missing. As in the plugin, it is requested once only.
+
 ### What the arithmetic already says
 
 The plan simulates the schedules with an edition that can be fetched after exactly 18 s and an insert that ends after exactly 74 s (the medians of the epic), without any loss. One author per gap, 90 messages every 20 s and 25 every 15 min, seed 1. **These are not measurements.** A real reception varies around 18 s, and losses make it worse:
@@ -42,6 +44,18 @@ The plan simulates the schedules with an edition that can be fetched after exact
 
 - In an active room, variant P mostly waits for its own previous insert.
 - In an idle room, both variants wait for the next request, which comes every 1 to 2 min. **H1 cannot hold for the first message after a silence with these intervals**, even without any loss.
+
+These numbers are without the local checks. The same simulation with the medians measured since (an edition arrives after 23 s, an insert takes 57 s, a request 10 s), 30 seeds, still without loss and **still not a measurement**:
+
+| Simulated, from the sending of the message | 20 s: median / p90 | within 1 min | 2 min: median / p90 | within 1 min | 12 min: median / p90 | within 1 min |
+|---|---|---|---|---|---|---|
+| P, without local checks | 82 / 110 s | 15 % | 66 / 107 s | 35 % | 91 / 137 s | 22 % |
+| P, with local checks | 61 / 87 s | 47 % | 39 / 75 s | 77 % | 30 / 42 s | 95 % |
+| O, without local checks | 72 / 118 s | 30 % | 61 / 82 s | 48 % | 93 / 140 s | 17 % |
+| **O, with local checks** | **40 / 49 s** | **99 %** | **32 / 49 s** | **100 %** | **30 / 40 s** | **100 %** |
+
+- Variant O with the local checks is the only one which could hold H1 in an active room.
+- **Its cost:** in the stream of 20 s, 2.3 times the inserts and 1.5 times the requests of variant P with the local checks. This matters for #6.
 
 ## 2. Setup
 
@@ -94,6 +108,21 @@ measure latency $A --streams=20s:15,2m:8,12m:2x4 --no-local-checks \
 measure latency $A --streams=20s:15,2m:8,12m:2x4 \
   --max-inserts=54 --max-requests=600 --max-duration=52m --out=../freechat-results/local-on
 ```
+
+**Overlap with local checks, next run.** The plugin as it is, against variant O with the local checks, at the same time. The streams are those where the insert before delays the messages: 3 authors every 20 s and 2 every 2 min, so 45 and 16 messages for each variant instead of 15 and 8. **Not approved yet:**
+
+```
+measure latency $A --streams=20s:15x3,2m:8x2 \
+  --max-inserts=60 --max-requests=360 --max-duration=45m --out=../freechat-results/overlap-off
+measure latency $A --streams=20s:15x3,2m:8x2 --overlap --look-ahead \
+  --max-inserts=104 --max-requests=640 --max-duration=45m --out=../freechat-results/overlap-on
+```
+
+| Overlap run | Planned | Inserts, planned / limit | Requests, planned / limit |
+|---|---|---|---|
+| P, with local checks | 22 min | 51 / 60 | 180 / 360 |
+| O, with local checks | 20 min | 92 / 104 | 317 / 640 |
+| **Total** | **about 22 min, at most 45 min** | **143 / 164** | **497 / 1000** |
 
 The steps below are the long version, **not approved**.
 
@@ -267,7 +296,7 @@ Variant P without and with the local checks, at the same time, in the evening of
 - **H3:** 91 of the 447 requests, 1 in 5, ended with code 30, twice the share of the first run.
 - **H2 was not tested** again: nothing was lost, and no message needed a later edition.
 
-**Next question:** overlapping inserts, now that the local checks are there. Variant O removed this wait in the first run, but lost it again in slower rounds. With local checks, which can look for N+1 as well as N without a request, it might keep the gain. **Neither written for the plugin nor measured.**
+**Next question:** overlapping inserts, now that the local checks are there. Variant O removed this wait in the first run, but lost it again in slower rounds. With local checks for N and N+1, it might keep the gain. The tool can measure it (section 3, "Overlap with local checks, next run"). **Not measured yet, and not written for the plugin.**
 
 ### Long runs
 

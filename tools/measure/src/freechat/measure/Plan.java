@@ -75,7 +75,8 @@ final class Plan {
 			settings.lookAhead ? "also requests the edition after the awaited one in each round"
 				: "as the plugin, requests the awaited edition only"));
 		text.append(settings.localChecks
-			? "  looks in the datastore between two rounds, which sends nothing\n"
+			? "  looks in the datastore between two rounds, which sends nothing"
+				+ (settings.lookAhead ? ", for these two editions\n" : "\n")
 			: "  WITHOUT the looks of the plugin in the datastore between two rounds\n");
 		text.append(String.format(Locale.ROOT,
 			"Duration: about %s, at most %s if messages are lost or inserts fail%n",

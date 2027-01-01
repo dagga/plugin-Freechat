@@ -86,7 +86,8 @@ final class Settings {
 	/**
 	 * True: as the plugin does, the awaited edition is looked for in the datastore of the node
 	 * between two rounds, which sends nothing to the network. False: only in the rounds, as the
-	 * plugin did before.
+	 * plugin did before. With {@link #lookAhead}, the edition after the awaited one is looked for
+	 * as well: the rounds request it, so ULPR can bring it.
 	 */
 	boolean localChecks = true;
 	long minLocalCheck = RoomReader.LOCAL_CHECK_MIN;
