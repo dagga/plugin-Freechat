@@ -105,6 +105,9 @@ public final class IrcRunnerTest {
 		runner = new IrcRunner(service, settingsFile);
 		assertEquals(IrcSettings.DEFAULT, runner.getIrcSettings());
 		assertEquals(IrcStatus.State.STOPPED, runner.get().getState());
+		// Off until the user turns it on.
+		runner.start();
+		assertEquals(IrcStatus.State.DISABLED, runner.get().getState());
 	}
 
 	@Test
