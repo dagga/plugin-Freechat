@@ -70,14 +70,7 @@ final class Plan {
 			"Members: %d, each with its own throwaway key; messages: %d; seed: %d%n",
 			settings.streams.size(), settings.messageCount(), settings.seed));
 		text.append(String.format(Locale.ROOT, "Author: %s%nReader: %s%n",
-			settings.overlap ? "overlapping inserts, follow-up counted from the start of the insert"
-				: "as the plugin, one insert at a time, follow-up counted from its end",
-			settings.lookAhead ? "also requests the edition after the awaited one in each round"
-				: "as the plugin, requests the awaited edition only"));
-		text.append(settings.localChecks
-			? "  looks in the datastore between two rounds, which sends nothing"
-				+ (settings.lookAhead ? ", for these two editions\n" : "\n")
-			: "  WITHOUT the looks of the plugin in the datastore between two rounds\n");
+			settings.describeAuthor(), settings.describeReader()));
 		text.append(String.format(Locale.ROOT,
 			"Duration: about %s, at most %s if messages are lost or inserts fail%n",
 			hours(duration), hours(Math.min(settings.maxDuration,

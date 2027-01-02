@@ -176,6 +176,15 @@ public final class RoomReaderTest {
 		executor.runReady();
 	}
 
+	/** Ends the round of a member: none of its requests finds anything. */
+	private void nothingNew(Member member) {
+		int requests = 0;
+		do {
+			assertTrue("The round does not end", requests++ < 20);
+			notFound(member);
+		} while(!fetcher.pending(member, ROOM).isEmpty());
+	}
+
 	private void failed(Member member, TransportFailure.Kind kind) {
 		Fetch fetch = onlyFetch(member);
 		fetch.answered = true;
@@ -250,6 +259,8 @@ public final class RoomReaderTest {
 
 	/** Alice's next edition lists the given members, and the reader catches up with her. */
 	private void aliceSees(Member... seen) {
+		if(!fetcher.pending(ALICE, ROOM).isEmpty())
+			nothingNew(ALICE);
 		for(int i = 0; fetcher.pending(ALICE, ROOM).isEmpty(); i++) {
 			assertTrue("Alice is not polled", i < 1800);
 			for(Lookup lookup : lookups.pending(ALICE, ROOM)) {
@@ -389,11 +400,13 @@ public final class RoomReaderTest {
 		alicePresent();
 		assertEquals(6, onlyFetch(ALICE).edition);
 		notFound(ALICE);
+		assertEquals(7, onlyFetch(ALICE).edition); // Edition 6 may be late or lost.
+		notFound(ALICE);
 		assertNextFetchWithin(ALICE, RoomReader.PRESENT_IDLE_MIN, RoomReader.PRESENT_IDLE_MAX);
 		fetched(ALICE, here(message(0, nowSeconds(), "hi")));
 		assertEquals(Arrays.asList("message #hyphanet alice 0 hi"), listener.take());
 		assertEquals(7, onlyFetch(ALICE).edition);
-		notFound(ALICE);
+		nothingNew(ALICE);
 		assertNextFetchWithin(ALICE, RoomReader.PRESENT_ACTIVE_MIN,
 			RoomReader.PRESENT_ACTIVE_MAX);
 	}
@@ -410,33 +423,74 @@ public final class RoomReaderTest {
 		executor.runReady();
 	}
 
+	/** None of these editions is in the datastore: they are looked for in this order. */
+	private void nothingLocal(long... editions) {
+		for(long edition : editions) {
+			assertEquals(1, fetcher.pendingLocal().size());
+			assertEquals(edition, fetcher.pendingLocal().get(0).edition);
+			local(null);
+		}
+		assertTrue("Looked for too much", fetcher.pendingLocal().isEmpty());
+	}
+
+	/** Waits for the next look in the datastore, which must be for this edition. */
+	private void assertNextLocal(long edition) {
+		assertTrue("Looked for too soon", fetcher.pendingLocal().isEmpty());
+		executor.advance(RoomReader.LOCAL_CHECK_MAX);
+		assertEquals(1, fetcher.pendingLocal().size());
+		assertEquals(edition, fetcher.pendingLocal().get(0).edition);
+	}
+
+	/** Alice read up to message 0 of edition 6: her edition 7 is requested. */
+	private void aliceSaidZero() {
+		alicePresent();
+		fetched(ALICE, here(message(0, nowSeconds(), "zero")));
+		listener.take();
+		assertEquals(7, onlyFetch(ALICE).edition);
+	}
+
+	private int requestsOfAlice() {
+		return fetcher.editions(ALICE).size();
+	}
+
+	private static List<Long> longs(long... values) {
+		List<Long> list = new ArrayList<Long>();
+		for(long value : values)
+			list.add(value);
+		return list;
+	}
+
+	/** The editions of Alice requested since the given count of requests. */
+	private List<Long> requestedSince(int count) {
+		List<Long> editions = fetcher.editions(ALICE);
+		return editions.subList(count, editions.size());
+	}
+
 	/** An edition which arrives between two polls is read within seconds, and the polls stay as
 	 *  they were: nothing on the network tells when it arrived. */
 	@Test
 	public void editionInTheDatastoreIsReadBeforeTheNextPollWithoutMovingIt() {
 		alicePresent();
 		fetched(ALICE, here(message(0, nowSeconds(), "one")));
-		notFound(ALICE); // The room is active: next poll in 20 to 30 s.
+		nothingNew(ALICE); // The room is active: next poll in 20 to 30 s.
 		listener.take();
 		int requests = fetcher.requests.size();
 		executor.advance(RoomReader.LOCAL_CHECK_MIN - 1);
 		assertTrue(fetcher.pendingLocal().isEmpty());
 		executor.advance(RoomReader.LOCAL_CHECK_MAX - RoomReader.LOCAL_CHECK_MIN + 1);
-		assertEquals(7, fetcher.pendingLocal().get(0).edition);
-		local(null);
-		executor.advance(RoomReader.LOCAL_CHECK_MAX);
+		nothingLocal(7, 8);
+		assertNextLocal(7);
 		local(here(message(1, nowSeconds(), "two")));
 		assertEquals(Arrays.asList("message #hyphanet alice 1 two"), listener.take());
 		// The next one may be there too: looked for at once, in the datastore only.
 		assertEquals(8, fetcher.pendingLocal().get(0).edition);
 		local(here(message(2, nowSeconds(), "three")));
 		assertEquals(Arrays.asList("message #hyphanet alice 2 three"), listener.take());
-		local(null);
+		nothingLocal(9, 10);
 		assertEquals(requests, fetcher.requests.size());
 		// 10 s passed since the last poll: the next one is still due 20 to 30 s after it.
 		assertNextFetchWithin(ALICE, 10 * SECOND, 20 * SECOND);
 		assertEquals(9, onlyFetch(ALICE).edition);
-		assertTrue("No local check during a request", fetcher.pendingLocal().isEmpty());
 	}
 
 	@Test
@@ -446,8 +500,9 @@ public final class RoomReaderTest {
 		start(ALICE, BOB);
 		executor.advance(RoomReader.FIRST_KNOWN_POLL_SPREAD);
 		fetched(ALICE, here());
-		notFound(ALICE);
+		nothingNew(ALICE);
 		notFound(BOB);
+		assertTrue("Ahead of an absent member", fetcher.pending(BOB, ROOM).isEmpty());
 		executor.advance(RoomReader.LOCAL_CHECK_MAX);
 		assertEquals(1, fetcher.local.size());
 		assertEquals(ALICE.requestURI, fetcher.local.get(0).uri);
@@ -462,46 +517,312 @@ public final class RoomReaderTest {
 	@Test
 	public void failedLocalChecksDoNotCountAsNetworkFailures() {
 		alicePresent();
-		notFound(ALICE);
+		nothingNew(ALICE);
 		listener.take();
 		int requests = fetcher.requests.size();
 		for(int i = 0; i < 10; i++) {
-			executor.advance(RoomReader.LOCAL_CHECK_MAX);
-			assertEquals(1, fetcher.pendingLocal().size());
-			Fetch check = fetcher.pendingLocal().get(0);
-			check.answered = true;
-			check.callback.onFailed(check.edition,
-				new TransportFailure(TransportFailure.Kind.TRANSIENT, "test"));
-			executor.runReady();
+			assertNextLocal(6);
+			for(long edition = 6; edition <= 7; edition++) {
+				Fetch check = fetcher.pendingLocal().get(0);
+				assertEquals(edition, check.edition);
+				check.answered = true;
+				check.callback.onFailed(check.edition,
+					new TransportFailure(TransportFailure.Kind.TRANSIENT, "test"));
+				executor.runReady();
+			}
 		}
 		assertEquals(Collections.emptyList(), listener.take());
 		assertEquals(requests, fetcher.requests.size());
-		// Unreadable: left to the next poll, which drops it.
-		executor.advance(RoomReader.LOCAL_CHECK_MAX);
+		// Unreadable: left to the next poll, which drops it. The one after is still looked for.
+		failedLocally(6);
+		for(int i = 0; i < 3; i++)
+			nothingLocalAfterAWhile(7);
+		idle(RoomReader.PRESENT_IDLE_MAX, ALICE, 6);
+		assertEquals(6, onlyFetch(ALICE).edition);
+		failed(ALICE, TransportFailure.Kind.FATAL);
+		assertEquals(Collections.emptyList(), listener.take());
+		idle(RoomReader.PRESENT_IDLE_MAX, ALICE, 7);
+		assertEquals(7, onlyFetch(ALICE).edition);
+	}
+
+	/** The look for this edition, pending or next, finds one which cannot be read. */
+	private void failedLocally(long edition) {
+		while(fetcher.pendingLocal().isEmpty())
+			executor.advance(SECOND);
 		Fetch check = fetcher.pendingLocal().get(0);
+		assertEquals(edition, check.edition);
 		check.answered = true;
 		check.callback.onFailed(check.edition,
 			new TransportFailure(TransportFailure.Kind.FATAL, "test"));
-		int checks = fetcher.local.size();
-		executor.advance(RoomReader.PRESENT_IDLE_MAX);
-		assertEquals(checks, fetcher.local.size());
-		assertEquals(6, onlyFetch(ALICE).edition);
+		executor.runReady();
+		if(!fetcher.pendingLocal().isEmpty())
+			nothingLocal(edition + 1);
 	}
 
-	/** A result which comes after the poll started is that of an edition requested already. */
+	private void nothingLocalAfterAWhile(long... editions) {
+		assertNextLocal(editions[0]);
+		nothingLocal(editions);
+	}
+
+	/** The poll does not cancel a look which runs: each edition is read once, whichever of the
+	 *  two finds it first. */
 	@Test
-	public void localResultAfterThePollStartedIsIgnored() {
+	public void editionFoundByBothTheDatastoreAndTheRequestIsReadOnce() {
+		alicePresent();
+		nothingNew(ALICE);
+		executor.advance(RoomReader.LOCAL_CHECK_MAX);
+		assertEquals(6, fetcher.pendingLocal().get(0).edition);
+		executor.advance(RoomReader.PRESENT_IDLE_MAX);
+		assertEquals(6, onlyFetch(ALICE).edition);
+		local(here(message(0, nowSeconds(), "hi")));
+		assertEquals(Arrays.asList("message #hyphanet alice 0 hi"), listener.take());
+		assertEquals(6, onlyFetch(ALICE).edition);
+		fetched(ALICE, here(message(0, nowSeconds(), "hi")));
+		assertEquals(Collections.emptyList(), listener.take());
+		assertEquals(7, onlyFetch(ALICE).edition);
+		// The other way round.
+		assertEquals(7, fetcher.pendingLocal().get(0).edition);
+		fetched(ALICE, here(message(1, nowSeconds(), "again")));
+		assertEquals(Arrays.asList("message #hyphanet alice 1 again"), listener.take());
+		local(here(message(1, nowSeconds(), "again")));
+		assertEquals(Collections.emptyList(), listener.take());
+		assertEquals(8, onlyFetch(ALICE).edition);
+	}
+
+	/** A request may last a minute: meanwhile, the datastore is looked at for the other
+	 *  editions, not for the one which the request itself finds. */
+	@Test
+	public void datastoreIsLookedAtDuringARequestExceptForTheEditionRequested() {
+		aliceSaidZero();
+		Fetch request = onlyFetch(ALICE);
+		int requests = fetcher.requests.size();
+		for(int i = 0; i < 3; i++)
+			nothingLocalAfterAWhile(8);
+		assertNextLocal(8);
+		local(here(message(2, nowSeconds(), "two")));
+		assertEquals(Arrays.asList("message #hyphanet alice 2 two"), listener.take());
+		nothingLocal(9, 10); // At once. Edition 7 is the one requested.
+		assertEquals(requests, fetcher.requests.size());
+		assertFalse(request.cancelled);
+		fetched(ALICE, here(message(1, nowSeconds(), "one")));
+		assertEquals(Arrays.asList("message #hyphanet alice 1 one"), listener.take());
+		assertEquals(9, onlyFetch(ALICE).edition);
+		nothingNew(ALICE);
+		assertEquals(longs(9, 10), requestedSince(requests));
+	}
+
+	/** As above, but the request ends without the edition: it goes on with the later ones, and
+	 *  the edition skipped comes last. */
+	@Test
+	public void requestOfAnEditionSkippedMeanwhileGoesOnWithTheNextOne() {
+		aliceSaidZero();
+		int requests = fetcher.requests.size();
+		assertNextLocal(8);
+		local(here(message(2, nowSeconds(), "two")));
+		nothingLocal(9, 10);
+		nothingNew(ALICE);
+		assertEquals(longs(9, 10, 7), requestedSince(requests));
+	}
+
+	@Test
+	public void lateEditionIsReadFromTheDatastoreAfterALaterOne() {
+		aliceSaidZero();
+		int requests = fetcher.requests.size();
+		nothingNew(ALICE);
+		nothingLocalAfterAWhile(7, 8);
+		assertNextLocal(7);
+		local(null);
+		local(here(message(2, nowSeconds(), "two"))); // Edition 8.
+		assertEquals(Arrays.asList("message #hyphanet alice 2 two"), listener.take());
+		nothingLocal(9, 10, 7);
+		assertNextLocal(9);
+		local(null);
+		local(null);
+		local(here(message(1, nowSeconds(), "one"))); // Edition 7.
+		assertEquals(Arrays.asList("message #hyphanet alice 1 one"), listener.take());
+		nothingLocal(9, 10);
+		assertEquals(longs(8), requestedSince(requests));
+		idle(RoomReader.PRESENT_ACTIVE_MAX);
+		assertFalse(requestedSince(requests + 1).contains(7L));
+	}
+
+	@Test
+	public void lateEditionIsReadFromTheDatastoreAfterALaterOneWasRequested() {
+		aliceSaidZero();
+		notFound(ALICE);
+		assertEquals(8, onlyFetch(ALICE).edition);
+		nothingLocalAfterAWhile(7); // Edition 8 is the one requested.
+		fetched(ALICE, here(message(2, nowSeconds(), "two")));
+		listener.take();
+		int requests = fetcher.requests.size();
+		assertEquals(9, onlyFetch(ALICE).edition);
+		assertNextLocal(10);
+		local(null);
+		assertEquals(7, fetcher.pendingLocal().get(0).edition);
+		local(here(message(1, nowSeconds(), "one")));
+		assertEquals(Arrays.asList("message #hyphanet alice 1 one"), listener.take());
+		nothingLocal(10);
+		nothingNew(ALICE);
+		assertEquals(longs(10), requestedSince(requests));
+	}
+
+	/** The awaited edition arrives while the one after it is requested. */
+	@Test
+	public void requestAheadIsThatOfTheAwaitedEditionOnceTheOneBeforeArrived() {
+		aliceSaidZero();
+		notFound(ALICE);
+		int requests = fetcher.requests.size();
+		assertNextLocal(7);
+		local(here(message(1, nowSeconds(), "one")));
+		nothingLocal(9); // Edition 8 is awaited now, and requested.
+		assertEquals(8, onlyFetch(ALICE).edition);
+		notFound(ALICE);
+		assertEquals(9, onlyFetch(ALICE).edition);
+		notFound(ALICE);
+		assertEquals(longs(9), requestedSince(requests));
+		assertEquals(Arrays.asList("message #hyphanet alice 1 one"), listener.take());
+	}
+
+	/** An overloaded node, in an idle room: the next request does not wait for 1 to 2 min. */
+	@Test
+	public void failedRequestsOfAPresentMemberAreRetriedSoonAFewTimes() {
 		alicePresent();
 		notFound(ALICE);
-		executor.advance(RoomReader.LOCAL_CHECK_MAX);
-		Fetch check = fetcher.pendingLocal().get(0);
-		executor.advance(RoomReader.PRESENT_IDLE_MAX);
-		assertTrue(check.cancelled);
-		check.callback.onFetched(check.edition, here(message(0, nowSeconds(), "hi")));
+		assertEquals(7, onlyFetch(ALICE).edition);
+		for(int i = 0; i < RoomReader.MAX_FAST_RETRIES; i++) {
+			failed(ALICE, TransportFailure.Kind.TRANSIENT);
+			assertNextFetchWithin(ALICE, RoomReader.PRESENT_ACTIVE_MIN,
+				RoomReader.PRESENT_ACTIVE_MAX);
+			assertEquals(6, onlyFetch(ALICE).edition);
+		}
+		for(int i = 0; i < 2; i++) {
+			failed(ALICE, TransportFailure.Kind.TRANSIENT);
+			assertNextFetchWithin(ALICE, RoomReader.PRESENT_IDLE_MIN,
+				RoomReader.PRESENT_IDLE_MAX);
+		}
+		// The answer of edition 6 is not enough, while the one of edition 7 is missing.
+		for(int i = 0; i < 3; i++) {
+			notFound(ALICE);
+			failed(ALICE, TransportFailure.Kind.TRANSIENT);
+			assertNextFetchWithin(ALICE, RoomReader.PRESENT_IDLE_MIN,
+				RoomReader.PRESENT_IDLE_MAX);
+		}
+		// A whole round without a failure counts again from zero.
+		nothingNew(ALICE);
+		idle(RoomReader.PRESENT_IDLE_MAX, ALICE, 6);
+		notFound(ALICE);
+		failed(ALICE, TransportFailure.Kind.TRANSIENT);
+		assertNextFetchWithin(ALICE, RoomReader.PRESENT_ACTIVE_MIN,
+			RoomReader.PRESENT_ACTIVE_MAX);
+	}
+
+	/** Alice and Bob are present in an idle room, and both wait for their next poll. */
+	private void aliceAndBobWait() {
+		known(BOB, 2);
+		alicePresent(ALICE, BOB);
+		fetched(BOB, here());
+		listener.take();
+		nothingNew(ALICE);
+		nothingNew(BOB);
+	}
+
+	/** Waits for the look in the datastore for an edition of a member, and answers it. Those
+	 *  before it find nothing. */
+	private void foundLocally(Member member, long edition, byte[] data) {
+		for(int i = 0; i < 100; i++) {
+			for(Fetch look : fetcher.pendingLocal()) {
+				look.answered = true;
+				if(look.uri.equals(member.requestURI) && look.edition == edition) {
+					look.callback.onFetched(edition, data);
+					executor.runReady();
+					return;
+				}
+				look.callback.onNotFound(look.edition);
+			}
+			executor.runReady();
+			if(fetcher.pendingLocal().isEmpty())
+				executor.advance(100);
+		}
+		throw new AssertionError("Edition " + edition + " is not looked for");
+	}
+
+	private boolean isPolledWithin(Member member, long delay) {
+		executor.advance(delay);
+		return !fetcher.pending(member, ROOM).isEmpty();
+	}
+
+	@Test
+	public void awaitedEditionFoundBetweenTwoRoundsSpeedsUpThePolls() {
+		aliceAndBobWait();
+		foundLocally(ALICE, 6, here(message(0, nowSeconds(), "zero")));
+		assertTrue(isPolledWithin(BOB, RoomReader.PRESENT_ACTIVE_MAX));
+	}
+
+	/** An edition found out of order does not move the polls. The next message received in
+	 *  another way does, although the room is active already. */
+	@Test
+	public void laterEditionFoundInTheDatastoreLeavesThePollsUntilTheNextMessage() {
+		aliceAndBobWait();
+		long start = executor.currentTimeMillis();
+		foundLocally(ALICE, 7, here(message(1, nowSeconds(), "one")));
+		assertEquals(Arrays.asList("message #hyphanet alice 1 one"), listener.take());
+		long left = RoomReader.PRESENT_IDLE_MIN - (executor.currentTimeMillis() - start);
+		assertFalse(isPolledWithin(BOB, left - SECOND));
+		foundLocally(ALICE, 8, here(message(2, nowSeconds(), "two")));
+		assertTrue(isPolledWithin(BOB, RoomReader.PRESENT_ACTIVE_MAX));
+	}
+
+	/** Waits for the next poll of Bob and ends it: the one after it comes in 1 to 2 min. */
+	private void bobWaitsAgain() {
+		while(fetcher.pending(BOB, ROOM).isEmpty())
+			executor.advance(SECOND);
+		nothingNew(BOB);
+	}
+
+	@Test
+	public void editionFoundInTheDatastoreDuringARequestLeavesThePolls() {
+		aliceAndBobWait();
+		idle(RoomReader.PRESENT_IDLE_MAX, ALICE, 6);
+		notFound(ALICE);
+		assertEquals(7, onlyFetch(ALICE).edition);
+		bobWaitsAgain();
+		long start = executor.currentTimeMillis();
+		foundLocally(ALICE, 6, here(message(0, nowSeconds(), "zero")));
+		assertEquals(Arrays.asList("message #hyphanet alice 0 zero"), listener.take());
+		long left = RoomReader.PRESENT_IDLE_MIN - (executor.currentTimeMillis() - start);
+		assertFalse(isPolledWithin(BOB, left - SECOND));
+	}
+
+	@Test
+	public void skippedEditionFoundInTheDatastoreLeavesThePolls() {
+		aliceAndBobWait();
+		foundLocally(ALICE, 7, here(message(1, nowSeconds(), "one")));
+		idle(RoomReader.ACTIVE_ROOM_WINDOW + SECOND);
+		listener.take();
+		bobWaitsAgain();
+		if(!fetcher.pending(ALICE, ROOM).isEmpty())
+			nothingNew(ALICE);
+		long start = executor.currentTimeMillis();
+		foundLocally(ALICE, 6, here(message(0, nowSeconds(), "zero")));
+		assertEquals(Arrays.asList("message #hyphanet alice 0 zero"), listener.take());
+		long left = RoomReader.PRESENT_IDLE_MIN - (executor.currentTimeMillis() - start);
+		assertFalse(isPolledWithin(BOB, left - SECOND));
+	}
+
+	/** What the user sends makes the room active without moving the polls: the messages received
+	 *  then do not either, even if one was found out of order long before. */
+	@Test
+	public void messageReceivedAfterASentOneLeavesThePolls() {
+		aliceAndBobWait();
+		foundLocally(ALICE, 7, here(message(1, nowSeconds(), "one")));
+		idle(RoomReader.ACTIVE_ROOM_WINDOW + SECOND);
+		idle(RoomReader.PRESENT_IDLE_MAX, ALICE, 8);
+		assertEquals(8, onlyFetch(ALICE).edition);
+		bobWaitsAgain();
+		reader.messageSent(ROOM);
 		executor.runReady();
-		assertEquals(Collections.emptyList(), listener.take());
-		fetched(ALICE, here(message(0, nowSeconds(), "hi")));
-		assertEquals(Arrays.asList("message #hyphanet alice 0 hi"), listener.take());
+		fetched(ALICE, here(message(2, nowSeconds(), "two")));
+		assertFalse(isPolledWithin(BOB, RoomReader.PRESENT_IDLE_MIN - SECOND));
 	}
 
 	@Test
@@ -510,7 +831,7 @@ public final class RoomReaderTest {
 		alicePresent(ALICE, BOB);
 		fetched(BOB, here());
 		listener.take();
-		notFound(BOB); // Next poll of Bob in 1 to 2 min.
+		nothingNew(BOB); // Next poll of Bob in 1 to 2 min.
 		fetched(ALICE, here(message(0, nowSeconds(), "hi")));
 		executor.advance(RoomReader.PRESENT_ACTIVE_MAX);
 		assertEquals(4, onlyFetch(BOB).edition);
@@ -521,7 +842,7 @@ public final class RoomReaderTest {
 		store.ignore(BOB.id);
 		known(BOB, 2);
 		alicePresent(ALICE, BOB);
-		notFound(ALICE); // Next poll of Alice in 1 to 2 min.
+		nothingNew(ALICE); // Next poll of Alice in 1 to 2 min.
 		fetched(BOB, here(message(0, nowSeconds(), "hidden")));
 		assertEquals(Arrays.asList("joined #hyphanet bob"), listener.take());
 		assertTrue(state(ROOM).isActive());
@@ -532,11 +853,11 @@ public final class RoomReaderTest {
 	@Test
 	public void sentMessageMakesTheRoomActiveWithoutMovingThePolls() {
 		alicePresent();
-		notFound(ALICE);
+		nothingNew(ALICE);
 		reader.messageSent(ROOM);
 		executor.runReady();
 		assertNextFetchWithin(ALICE, RoomReader.PRESENT_IDLE_MIN, RoomReader.PRESENT_IDLE_MAX);
-		notFound(ALICE);
+		nothingNew(ALICE);
 		assertNextFetchWithin(ALICE, RoomReader.PRESENT_ACTIVE_MIN,
 			RoomReader.PRESENT_ACTIVE_MAX);
 	}
@@ -664,22 +985,362 @@ public final class RoomReaderTest {
 
 	// Lost editions and catching up ----------------------------------------------------------
 
+	/** Edition 7 is late or lost. The round which finds edition 8 requests it again at its end,
+	 *  then each round does, until it is given up. */
 	@Test
-	public void lostEditionOfAPresentMemberIsSkippedAfterASilence() {
-		alicePresent();
-		fetched(ALICE, here(message(0, nowSeconds(), "zero")));
-		listener.take();
-		long start = executor.currentTimeMillis();
-		// Edition 7 is lost: Alice publishes edition 8.
-		idle(RoomReader.MEMBER_EXPIRY, ALICE, 8);
-		long waited = executor.currentTimeMillis() - start;
-		assertTrue("Waited " + waited, waited >= RoomReader.SILENCE_PROBE
-			&& waited <= RoomReader.SILENCE_PROBE + RoomReader.PRESENT_IDLE_MAX);
+	public void skippedEditionIsRequestedInEveryRoundForAWhile() {
+		aliceSaidZero();
+		notFound(ALICE);
 		fetched(ALICE, here(message(2, nowSeconds(), "two")));
 		assertEquals(Arrays.asList("message #hyphanet alice 2 two"), listener.take());
-		// Message 1 is missing: edition 7 is tried again, then the reader goes forward.
-		assertEquals(7, onlyFetch(ALICE).edition);
+		long skipped = executor.currentTimeMillis();
+		int requests = fetcher.requests.size() - 1;
+		nothingNew(ALICE);
+		assertEquals(longs(9, 10, 7), requestedSince(requests));
+		int rounds = 1;
+		while(true) {
+			requests = fetcher.requests.size();
+			idle(RoomReader.PRESENT_IDLE_MAX, ALICE, 9);
+			if(executor.currentTimeMillis() - skipped >= RoomReader.SKIPPED_RETRY)
+				break;
+			nothingNew(ALICE);
+			assertEquals(longs(9, 10, 7), requestedSince(requests));
+			rounds++;
+		}
+		assertTrue("Rounds: " + rounds, rounds >= 5);
+		nothingNew(ALICE);
+		assertEquals(longs(9, 10), requestedSince(requests));
+		idle(RoomReader.PRESENT_IDLE_MAX);
+		assertFalse(requestedSince(requests).contains(7L));
+	}
+
+	@Test
+	public void skippedEditionFoundInALaterRoundIsReadOnce() {
+		aliceSaidZero();
 		notFound(ALICE);
+		fetched(ALICE, here(message(2, nowSeconds(), "two")));
+		nothingNew(ALICE);
+		listener.take();
+		idle(RoomReader.PRESENT_IDLE_MAX, ALICE, 7);
+		// During its request, edition 7 is the one left out.
+		assertEquals(7, onlyFetch(ALICE).edition);
+		if(!fetcher.pendingLocal().isEmpty())
+			local(null);
+		int requests = fetcher.requests.size();
+		fetched(ALICE, here(message(1, nowSeconds(), "one")));
+		assertEquals(Arrays.asList("message #hyphanet alice 1 one"), listener.take());
+		assertTrue(fetcher.pending(ALICE, ROOM).isEmpty());
+		idle(5 * MINUTE);
+		assertFalse(requestedSince(requests).contains(7L));
+	}
+
+	/** Newest first, and only the latest ones. */
+	@Test
+	public void severalSkippedEditionsAreRequestedNewestFirst() {
+		aliceSaidZero();
+		long edition = 7;
+		int number = 0;
+		for(int i = 0; i <= RoomReader.MAX_SKIPPED; i++) {
+			assertEquals(edition, onlyFetch(ALICE).edition);
+			notFound(ALICE);
+			number += 2;
+			fetched(ALICE, here(message(number, nowSeconds(), "even")));
+			edition += 2;
+		}
+		int requests = fetcher.requests.size();
+		nothingNew(ALICE);
+		List<Long> expected = longs(edition + 1);
+		for(int i = 1; i <= RoomReader.MAX_SKIPPED; i++)
+			expected.add(edition - 2 * i);
+		assertEquals(expected, requestedSince(requests));
+		assertFalse(expected.contains(7L));
+	}
+
+	@Test
+	public void skippedEditionIsForgottenWhenNoMessageIsMissing() {
+		aliceSaidZero();
+		notFound(ALICE);
+		fetched(ALICE, here(message(1, nowSeconds(), "one")));
+		int requests = fetcher.requests.size();
+		nothingNew(ALICE);
+		assertEquals(longs(10), requestedSince(requests));
+		nothingLocalAfterAWhile(9, 10);
+		idle(5 * MINUTE);
+		assertFalse(requestedSince(requests).contains(7L));
+	}
+
+	/** The first message read is number 1: number 0 is in the edition skipped. */
+	@Test
+	public void numbersBelowTheFirstOneAreMissingWhenAnEditionWasSkipped() {
+		alicePresent();
+		notFound(ALICE);
+		fetched(ALICE, here(message(1, nowSeconds(), "one")));
+		listener.take();
+		notFound(ALICE);
+		notFound(ALICE);
+		assertEquals(6, onlyFetch(ALICE).edition);
+		fetched(ALICE, here(message(0, nowSeconds(), "zero")));
+		assertEquals(Arrays.asList("message #hyphanet alice 0 zero"), listener.take());
+	}
+
+	@Test
+	public void skippedEditionCountsNeitherForThePresenceNorForSeen() {
+		aliceSaidZero();
+		notFound(ALICE);
+		fetched(ALICE, here(message(2, nowSeconds(), "two")));
+		listener.take();
+		notFound(ALICE);
+		notFound(ALICE);
+		assertEquals(7, onlyFetch(ALICE).edition);
+		fetched(ALICE, edition(nowSeconds(), Presence.LEAVING, new Topic("new", nowSeconds()),
+			Arrays.asList(message(1, nowSeconds(), "one")), Arrays.asList(CAROL.id)));
+		List<String> events = listener.take();
+		assertEquals(2, events.size());
+		assertTrue(events.contains("topic #hyphanet alice new"));
+		assertTrue(events.contains("message #hyphanet alice 1 one"));
+		idle(5 * MINUTE);
+		assertEquals(Collections.emptyList(), listener.take());
+		assertTrue(directory.identityRequests.isEmpty());
+	}
+
+	/** A number may stay unused: no edition skipped later can hold it. */
+	@Test
+	public void unusedNumberDoesNotMakeALaterSkippedEditionWanted() {
+		aliceSaidZero();
+		fetched(ALICE, here(message(0, nowSeconds(), "zero"), message(2, nowSeconds(), "two")));
+		notFound(ALICE);
+		fetched(ALICE, here(message(2, nowSeconds(), "two"), message(3, nowSeconds(), "three")));
+		int requests = requestsOfAlice();
+		idle(RoomReader.SKIPPED_RETRY);
+		assertFalse(requestedSince(requests).contains(8L));
+	}
+
+	/** The numbers before the first message read are missing after a lookup, for good here. */
+	@Test
+	public void numbersMissingSinceALookupDoNotMakeALaterSkippedEditionWanted() {
+		start(ALICE);
+		executor.advance(RoomReader.OTHER_INTERVAL);
+		found(ALICE, 20);
+		fetched(ALICE, here(message(100, nowSeconds(), "a")));
+		while(onlyFetch(ALICE).edition < 20)
+			notFound(ALICE); // Read back: all lost.
+		assertEquals(21, onlyFetch(ALICE).edition);
+		notFound(ALICE);
+		fetched(ALICE, here(message(100, nowSeconds(), "a"), message(101, nowSeconds(), "b")));
+		int requests = requestsOfAlice();
+		idle(RoomReader.SKIPPED_RETRY);
+		assertFalse(requestedSince(requests).contains(21L));
+	}
+
+	/** Edition 7 has message 1, edition 9 has message 3. */
+	@Test
+	public void onlyTheSkippedEditionWhichMayHoldTheMissingMessageIsRequested() {
+		aliceSaidZero();
+		notFound(ALICE);
+		fetched(ALICE, here(message(2, nowSeconds(), "two")));
+		notFound(ALICE);
+		fetched(ALICE, here(message(4, nowSeconds(), "four")));
+		int requests = requestsOfAlice() - 1;
+		notFound(ALICE);
+		notFound(ALICE);
+		assertEquals(9, onlyFetch(ALICE).edition);
+		fetched(ALICE, here(message(2, nowSeconds(), "two"), message(3, nowSeconds(), "three")));
+		nothingNew(ALICE);
+		assertEquals(longs(11, 12, 9, 7), requestedSince(requests));
+		requests = requestsOfAlice();
+		idle(RoomReader.PRESENT_ACTIVE_MAX, ALICE, 11);
+		nothingNew(ALICE);
+		assertEquals(longs(11, 12, 7), requestedSince(requests));
+	}
+
+	/** Edition 8 repeats message 0, so edition 7 has no new one: number 2 was never used, or is
+	 *  lost with a later edition. */
+	@Test
+	public void skippedEditionWithoutNewMessagesIsNotRequestedForLaterNumbers() {
+		aliceSaidZero();
+		notFound(ALICE);
+		fetched(ALICE, here(message(0, nowSeconds(), "zero"), message(1, nowSeconds(), "one")));
+		fetched(ALICE, here(message(3, nowSeconds(), "three")));
+		int requests = requestsOfAlice() - 1;
+		nothingNew(ALICE);
+		assertEquals(longs(10, 11), requestedSince(requests));
+	}
+
+	/** Edition 8 has no message: only edition 9 tells that message 1 is missing. */
+	@Test
+	public void skippedEditionIsKeptUntilALaterOneHasMessages() {
+		aliceSaidZero();
+		notFound(ALICE);
+		fetched(ALICE, here());
+		int requests = requestsOfAlice() - 1;
+		nothingNew(ALICE);
+		assertEquals(longs(9, 10), requestedSince(requests));
+		idle(RoomReader.PRESENT_IDLE_MAX, ALICE, 9);
+		fetched(ALICE, here(message(2, nowSeconds(), "two")));
+		requests = requestsOfAlice() - 1;
+		nothingNew(ALICE);
+		assertEquals(longs(10, 11, 7), requestedSince(requests));
+	}
+
+	/** Its last request started before the edition was given up, and finds it afterwards. */
+	@Test
+	public void skippedEditionFoundByItsLastRequestIsRead() {
+		aliceSaidZero();
+		notFound(ALICE);
+		fetched(ALICE, here(message(2, nowSeconds(), "two")));
+		long skipped = executor.currentTimeMillis();
+		listener.take();
+		idle(5 * MINUTE, ALICE, 7);
+		while(executor.currentTimeMillis() - skipped <= RoomReader.SKIPPED_RETRY - 2 * MINUTE) {
+			notFound(ALICE);
+			idle(5 * MINUTE, ALICE, 7);
+		}
+		assertEquals(7, onlyFetch(ALICE).edition);
+		// The looks in the datastore meanwhile do not forget it.
+		while(executor.currentTimeMillis() - skipped <= RoomReader.SKIPPED_RETRY + 10 * SECOND) {
+			while(!fetcher.pendingLocal().isEmpty())
+				local(null);
+			executor.advance(SECOND);
+		}
+		fetched(ALICE, here(message(1, nowSeconds(), "one")));
+		assertEquals(Arrays.asList("message #hyphanet alice 1 one"), listener.take());
+	}
+
+	/** Many editions are skipped while edition 7 is requested: the earliest ones are forgotten,
+	 *  not that one. */
+	@Test
+	public void skippedEditionIsNotForgottenDuringItsRequest() {
+		aliceSaidZero();
+		for(int i = 1; i <= RoomReader.MAX_SKIPPED + 1; i++)
+			foundLocally(ALICE, 6 + 2 * i, here(message(2 * i, nowSeconds(), "even")));
+		listener.take();
+		int requests = requestsOfAlice() - 1;
+		fetched(ALICE, here(message(1, nowSeconds(), "one")));
+		assertEquals(Arrays.asList("message #hyphanet alice 1 one"), listener.take());
+		nothingNew(ALICE);
+		// Edition 9 was forgotten in place of edition 7.
+		assertEquals(longs(7, 25, 26, 23, 21, 19, 17, 15, 13, 11), requestedSince(requests));
+	}
+
+	/** Alice leaves, and her message 1 is still missing: the rounds keep the rate of the room
+	 *  until it is given up, without her being present. */
+	@Test
+	public void skippedEditionOfAMemberWhoLeftIsRequestedForAWhile() {
+		aliceSaidZero();
+		notFound(ALICE);
+		fetched(ALICE, edition(nowSeconds(), Presence.LEAVING, null,
+			Arrays.asList(message(2, nowSeconds(), "bye")), Collections.<String>emptyList()));
+		long skipped = executor.currentTimeMillis();
+		listener.take();
+		int rounds = 0;
+		while(true) {
+			assertEquals(9, onlyFetch(ALICE).edition);
+			notFound(ALICE); // Absent: nothing ahead of it.
+			if(executor.currentTimeMillis() - skipped >= RoomReader.SKIPPED_RETRY)
+				break;
+			assertEquals(7, onlyFetch(ALICE).edition);
+			notFound(ALICE);
+			assertTrue(fetcher.pending(ALICE, ROOM).isEmpty());
+			idle(RoomReader.PRESENT_IDLE_MAX, ALICE, 9);
+			rounds++;
+		}
+		assertTrue("Rounds: " + rounds, rounds >= 5);
+		assertNextFetchWithin(ALICE, 9 * MINUTE, 11 * MINUTE);
+		assertEquals(Collections.emptyList(), listener.take());
+		assertTrue(fetcher.pendingLocal().isEmpty());
+	}
+
+	/** The last edition arrives before the one which has the last message but one. */
+	@Test
+	public void skippedEditionOfAMemberWhoLeftIsFound() {
+		aliceSaidZero();
+		notFound(ALICE);
+		fetched(ALICE, edition(nowSeconds(), Presence.LEAVING, null,
+			Arrays.asList(message(2, nowSeconds(), "bye")), Collections.<String>emptyList()));
+		assertEquals(Arrays.asList("message #hyphanet alice 2 bye",
+			"left #hyphanet alice LEAVING"), listener.take());
+		notFound(ALICE);
+		assertEquals(7, onlyFetch(ALICE).edition); // Absent: nothing ahead of edition 9.
+		fetched(ALICE, here(message(1, nowSeconds(), "one")));
+		assertEquals(Arrays.asList("message #hyphanet alice 1 one"), listener.take());
+		assertTrue(fetcher.pending(ALICE, ROOM).isEmpty());
+		assertNextFetchWithin(ALICE, 9 * MINUTE, 11 * MINUTE); // Nothing is missing any more.
+	}
+
+	/** Edition 7 is lost and edition 8 cannot be read: the next round looks at edition 9. */
+	@Test
+	public void unreadableEditionAfterALostOneDoesNotHideTheMember() {
+		aliceSaidZero();
+		byte[] unreadable = "bad".getBytes(StandardCharsets.UTF_8);
+		notFound(ALICE);
+		assertEquals(8, onlyFetch(ALICE).edition);
+		fetched(ALICE, unreadable);
+		idle(RoomReader.PRESENT_ACTIVE_MAX, ALICE, 7);
+		notFound(ALICE);
+		assertEquals(9, onlyFetch(ALICE).edition);
+		fetched(ALICE, here(message(2, nowSeconds(), "two")));
+		assertEquals(Arrays.asList("message #hyphanet alice 2 two"), listener.take());
+		int requests = requestsOfAlice() - 1;
+		nothingNew(ALICE);
+		assertEquals(longs(10, 11, 7), requestedSince(requests)); // Not edition 8.
+	}
+
+	/** Whatever a member publishes: two requests per round, and a bounded distance. */
+	@Test
+	public void unreadableEditionsDoNotAddRequests() {
+		aliceSaidZero();
+		for(int round = 1; round <= RoomReader.MAX_AHEAD + 3; round++) {
+			assertEquals(7, onlyFetch(ALICE).edition);
+			notFound(ALICE);
+			assertEquals(7 + Math.min(round, RoomReader.MAX_AHEAD), onlyFetch(ALICE).edition);
+			if(round % 2 == 0)
+				failed(ALICE, TransportFailure.Kind.FATAL);
+			else
+				fetched(ALICE, "bad".getBytes(StandardCharsets.UTF_8));
+			assertTrue(fetcher.pending(ALICE, ROOM).isEmpty());
+			idle(RoomReader.PRESENT_IDLE_MAX, ALICE, 7);
+		}
+	}
+
+	/** Edition 2^63 - 1 has no next one. */
+	@Test
+	public void editionNearTheLastPossibleOneIsRefused() {
+		start(ALICE);
+		executor.advance(RoomReader.OTHER_INTERVAL);
+		found(ALICE, Long.MAX_VALUE);
+		assertTrue(lookups.pending(ALICE, ROOM).isEmpty());
+		assertTrue(fetcher.pending().isEmpty());
+		assertNextFetchWithin(ALICE, 54 * MINUTE, 66 * MINUTE);
+		assertEquals(0, onlyFetch(ALICE).edition);
+	}
+
+	/** Recorded by a version which accepted it. */
+	@Test
+	public void knownMemberWithTheLastPossibleEditionIsLookedUp() {
+		known(ALICE, Long.MAX_VALUE - 3);
+		start(ALICE);
+		executor.advance(RoomReader.FIRST_KNOWN_POLL_SPREAD);
+		assertEquals(0, onlyLookup(ALICE).edition);
+		found(ALICE, 12);
+		assertEquals(12, onlyFetch(ALICE).edition);
+	}
+
+	/** An edition which cannot be read says nothing about the one before it. */
+	@Test
+	public void invalidEditionAheadDoesNotSkipTheAwaitedOne() {
+		aliceSaidZero();
+		notFound(ALICE);
+		assertEquals(8, onlyFetch(ALICE).edition);
+		fetched(ALICE, "Version=1\nEnd\n".getBytes(StandardCharsets.UTF_8));
+		assertTrue(fetcher.pending(ALICE, ROOM).isEmpty());
+		nothingLocalAfterAWhile(7, 9);
+		assertNextLocal(7);
+		local(here(message(1, nowSeconds(), "one")));
+		assertEquals(Arrays.asList("message #hyphanet alice 1 one"), listener.take());
+		nothingLocal(9);
+		idle(RoomReader.PRESENT_ACTIVE_MAX, ALICE, 8);
+		failed(ALICE, TransportFailure.Kind.FATAL);
+		idle(RoomReader.PRESENT_ACTIVE_MAX, ALICE, 9);
 		assertEquals(9, onlyFetch(ALICE).edition);
 	}
 
@@ -692,6 +1353,9 @@ public final class RoomReaderTest {
 		found(ALICE, 10); // From edition 7; edition 6 was awaited.
 		fetched(ALICE, here(message(3, nowSeconds(), "three")));
 		assertEquals(9, onlyFetch(ALICE).edition);
+		int checks = fetcher.local.size();
+		executor.advance(RoomReader.LOCAL_CHECK_MAX);
+		assertEquals("Looked for during a gap", checks, fetcher.local.size());
 		fetched(ALICE, here(message(2, nowSeconds() - 60, "two")));
 		assertEquals(8, onlyFetch(ALICE).edition);
 		fetched(ALICE, here(message(1, nowSeconds() - 120, "one")));
@@ -860,7 +1524,7 @@ public final class RoomReaderTest {
 		assertTrue(fetcher.pending(BOB, ROOM).isEmpty());
 		// Seen again by Carol within 20 s: not requested again.
 		fetched(CAROL, hereSeeing(BOB));
-		notFound(CAROL);
+		nothingNew(CAROL);
 		assertTrue(fetcher.pending(BOB, ROOM).isEmpty());
 		aliceSees(BOB);
 		assertEquals(3, onlyFetch(BOB).edition);
@@ -1390,7 +2054,7 @@ public final class RoomReaderTest {
 	@Test
 	public void terminateAndLeavingARoomCancelALocalCheck() {
 		alicePresent();
-		notFound(ALICE);
+		nothingNew(ALICE);
 		executor.advance(RoomReader.LOCAL_CHECK_MAX);
 		Fetch check = fetcher.pendingLocal().get(0);
 		reader.roomLeft(ROOM);
@@ -1401,6 +2065,41 @@ public final class RoomReaderTest {
 		assertEquals(1, fetcher.local.size());
 		reader.terminate();
 		executor.runReady();
+		assertEquals(0, executor.pendingCount());
+	}
+
+	@Test
+	public void terminateAndLeavingARoomCancelTheRequestAndTheLocalCheckDuringIt() {
+		for(int i = 0; i < 2; i++) {
+			if(i == 0)
+				aliceSaidZero();
+			else {
+				reader.roomJoined(ROOM);
+				executor.runReady();
+				directory.lastMemberReply().complete(identities(VIEW.id, ALICE));
+				executor.advance(RoomReader.FIRST_KNOWN_POLL_SPREAD);
+				fetched(ALICE, here());
+				listener.take();
+			}
+			Fetch request = onlyFetch(ALICE);
+			assertNextLocal(request.edition + 1);
+			Fetch check = fetcher.pendingLocal().get(0);
+			if(i == 0)
+				reader.roomLeft(ROOM);
+			else
+				reader.terminate();
+			executor.runReady();
+			assertTrue(request.cancelled);
+			assertTrue(check.cancelled);
+			check.callback.onFetched(check.edition, here(message(5, nowSeconds(), "late")));
+			request.callback.onFetched(request.edition, here(message(4, nowSeconds(), "late")));
+			int checks = fetcher.local.size();
+			int requests = fetcher.requests.size();
+			executor.advance(RoomReader.PRESENT_IDLE_MAX);
+			assertEquals(checks, fetcher.local.size());
+			assertEquals(requests, fetcher.requests.size());
+			assertEquals(Collections.emptyList(), listener.take());
+		}
 		assertEquals(0, executor.pendingCount());
 	}
 

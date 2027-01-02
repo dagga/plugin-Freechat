@@ -63,9 +63,9 @@ import plugins.Freechat.wot.OwnIdentity;
  * <li><b>Messages and topic:</b> {@link #MIN_INSERT_DELAY} to {@link #MAX_INSERT_DELAY}, at
  *     random, after the first message or topic change which is not in an edition yet. The
  *     edition holds every message sent until then. Messages which do not fit go into the next
- *     edition, which is inserted as soon as this one succeeded.</li>
+ *     edition, which is inserted at once.</li>
  * <li><b>Follow-up:</b> {@link #MIN_FOLLOW_UP_DELAY} to {@link #MAX_FOLLOW_UP_DELAY} after the
- *     insert of an edition with new messages succeeded, if no other edition followed: it
+ *     insert of an edition with new messages started, if no other edition followed: it
  *     repeats the last messages.</li>
  * <li><b>Presence:</b> when nothing was inserted in the room for {@link #MIN_PRESENCE_INTERVAL}
  *     to {@link #MAX_PRESENCE_INTERVAL}, counted from the success of the last insert, for as
@@ -77,7 +77,7 @@ import plugins.Freechat.wot.OwnIdentity;
  *     inserted: the rooms of the store, the rooms joined meanwhile, the messages and the topic
  *     wait for its end, then each room gets its join edition with what was queued.</li>
  * <li><b>Part:</b> one edition with {@code Presence=leaving}, at once like a join, after the
- *     insert in flight and with the messages still queued; if they do not all fit, an edition
+ *     inserts in flight and with the messages still queued; if they do not all fit, an edition
  *     with {@code Presence=here} publishes them first. If nothing with {@code Presence=here}
  *     was inserted in the room since the start or the switch, for example during the delay at
  *     startup, nothing is published, since a {@code leaving} would end the delay, and the
@@ -91,13 +91,32 @@ import plugins.Freechat.wot.OwnIdentity;
  * that a message which waited more than {@link #MAX_MESSAGE_DELAY} gets the time of its
  * edition (section 5), since readers would hide it otherwise.
  *
- * <h2>Inserts and failures</h2>
- * There is at most one insert in flight per identity and room, recorded with
- * {@link StateStore#beginInsert(String, String, long)}. When it fails:
+ * <h2>Inserts which overlap</h2>
+ * An insert takes about a minute, much longer than the pause between two messages. So an edition
+ * does not wait for the insert of the one before it: up to {@link #MAX_INSERTS_IN_FLIGHT} are in
+ * flight per identity and room, each recorded with
+ * {@link StateStore#beginInsert(String, String, long, long)}. They may end in any order. The
+ * messages in flight are repeated as the published ones are: an edition which succeeds publishes
+ * those which it repeats too, whatever becomes of the edition which held them first. Nothing
+ * overlaps:
+ * <ul>
+ * <li>the first edition in the room since the start, the join or the switch: its success shows
+ *     that the counters are right;</li>
+ * <li>a presence or a {@code leaving} edition with the inserts before it: it only starts once
+ *     they ended. A message sent during the insert of a presence edition does not wait for it,
+ *     but nothing follows a {@code leaving} one;</li>
+ * <li>an edition whose insert failed: nothing new is inserted in the room until the inserts in
+ *     flight ended, then each edition which failed is settled as below, one at a time, the
+ *     earliest one first. The next insert which succeeds allows them to overlap again.</li>
+ * </ul>
+ *
+ * <h2>Failures</h2>
+ * When an insert fails:
  * <ul>
  * <li>{@link TransportFailure.Kind#TRANSIENT}: the edition is inserted again at the same
  *     edition number after a delay of {@link #FIRST_RETRY_DELAY}, doubled after each failure
- *     in a row up to {@link #MAX_RETRY_DELAY}, with a jitter of ± 20 %, until it succeeds. For
+ *     in a row up to {@link #MAX_RETRY_DELAY}, with a jitter of ± 20 %, until it succeeds. The
+ *     inserts which were in flight together when one failed count as one failure. For
  *     {@link #MAX_UNCHANGED_RETRY_AGE} after its composition, unless one of its messages got
  *     older than {@link #MAX_MESSAGE_DELAY} since, the same bytes are inserted: if
  *     the failed insert reached the network after all, fred accepts the same data under the
@@ -112,15 +131,21 @@ import plugins.Freechat.wot.OwnIdentity;
  *     itself, so that the highest message number of <i>N</i> or of a later edition is read.
  *     If <i>N</i> is the latest edition, holds the presence and the new messages of the attempt,
  *     and is not older than it, it was an earlier attempt of this node: it is recorded as
- *     inserted, and a topic set since goes into the next edition, at once. Otherwise
+ *     inserted, and a topic set since goes into the next edition, at once. If a later edition
+ *     exists, <i>N</i> is compared in the same way when an earlier attempt may have reached the
+ *     network, that is when the edition was composed again. Otherwise
  *     the next edition is raised past the latest, and the messages go back to the queue with
  *     new numbers, since their numbers may be used too; the abandoned numbers leave a gap,
- *     which readers tolerate. From the second collision in a row, the next insert waits as
+ *     which readers tolerate. The messages which a later edition published by repeating them
+ *     stay out of it. The editions after <i>N</i> which failed give their messages back to the
+ *     queue too, if the edition found uses their numbers or if they would overtake a message
+ *     sent before. From the second collision in a row, the next insert waits as
  *     after a transient failure, so that two nodes using the same identity do not loop.</li>
  * <li>{@link TransportFailure.Kind#FATAL}: logged; the edition is dropped, its new messages are
  *     reported failed to the listener, and the next insert in the room waits as after a
- *     transient failure, so that a broken key does not loop. A dropped {@code leaving} edition
- *     still ends the room.</li>
+ *     transient failure, so that a broken key does not loop. Its number is used again, unless a
+ *     later edition was inserted: then it stays unused. A dropped {@code leaving} edition still
+ *     ends the room.</li>
  * </ul>
  * If the store cannot write the outcome of an insert, it still marks the insert as in flight:
  * the outcome is kept and written again before the next insert of the identity in the room and
@@ -140,10 +165,20 @@ import plugins.Freechat.wot.OwnIdentity;
  * first go into an edition, so a message sent before the check ends never gets a number which
  * the check would show to be used.
  *
+ * The same check comes first if the node stopped while several inserts were in flight, see
+ * {@link StateStore#mayHaveLaterEdition(String, String)}: a later edition may have reached the
+ * network without the earlier one. Inserting the earlier one would then go unnoticed by the
+ * readers, who went past it. A lookup does not go past a missing edition, so the editions whose
+ * insert started are requested one by one, up to the last one or to two missing in a row: the
+ * readers do not go past those either (section 6), so the room goes on before them, and an
+ * edition further on collides later. An edition can only be fetched some time after its insert
+ * started: the check waits for the end of the delay at startup, and for
+ * {@link #LATER_EDITION_DELAY} after the last insert ended.
+ *
  * <h2>Switch of identity (section 7.2)</h2>
  * {@link #switchIdentity(OwnIdentity)} asks the store, which decides when the new identity may
  * publish. The previous identity stops at once: its timers, checks and retries end and its
- * queued messages fail; an insert in flight finishes, and its outcome is recorded, never
+ * queued messages fail; the inserts in flight finish, and their outcomes are recorded, never
  * retried. The publisher calls {@link StateStore#completeSwitchIfDue(long)} at the time of the
  * switch, then every {@link #SWITCH_CHECK_INTERVAL} while an insert of the previous identity is
  * in flight, and when it ends. Then the new identity joins each room at once, still after the
@@ -202,7 +237,12 @@ public final class Publisher {
 	/** ...to this, inclusive (section 5). */
 	public static final long MAX_INSERT_DELAY = TimeUnit.SECONDS.toMillis(8);
 
-	/** The delay of the follow-up after an edition with new messages is drawn from this... */
+	/** At most this many editions are in flight per room. In the measurement of overlapping
+	 *  inserts, without a limit, there were rarely more (doc/measurements.md section 8). */
+	public static final int MAX_INSERTS_IN_FLIGHT = 5;
+
+	/** The delay of the follow-up after the insert of an edition with new messages started is
+	 *  drawn from this... */
 	public static final long MIN_FOLLOW_UP_DELAY = TimeUnit.SECONDS.toMillis(20);
 	/** ...to this, inclusive (section 5). */
 	public static final long MAX_FOLLOW_UP_DELAY = TimeUnit.SECONDS.toMillis(30);
@@ -241,6 +281,10 @@ public final class Publisher {
 	public static final long MAX_SWITCH_WAIT =
 		StateStore.MEMBER_EXPIRY + StateStore.MAX_SWITCH_DELAY;
 
+	/** After a stop with several inserts in flight, the later editions are looked up this long
+	 *  after the end of the last insert at the earliest, see the class description. */
+	public static final long LATER_EDITION_DELAY = TimeUnit.MINUTES.toMillis(3);
+
 	/** A time which never comes. */
 	private static final long NEVER = Long.MAX_VALUE;
 
@@ -256,6 +300,12 @@ public final class Publisher {
 	private boolean started = false;
 	private boolean terminated = false;
 	private boolean startupOver = false;
+	/** When the delay at startup ends, by {@link EngineExecutor#elapsedMillis()}. */
+	private long startupEnd;
+	/** How many messages were queued, to keep them in the order in which they were sent. */
+	private long messagesQueued = 0;
+	/** The messages whose edition failed, while another one which repeats them may publish them. */
+	private final List<Queued> undecided = new ArrayList<Queued>();
 	private Cancellable startupTimer;
 	private Cancellable switchTimer;
 	/** When the last insert of the session started or ended, by {@link #elapsed()}; before the
@@ -340,6 +390,7 @@ public final class Publisher {
 		if(given != null)
 			ownIdentities.add(given);
 		long delay = randomBetween(0, MAX_STARTUP_DELAY);
+		startupEnd = elapsed() + delay;
 		startupTimer = executor.schedule(job(new Runnable() {
 			@Override public void run() {
 				endStartupDelay();
@@ -456,7 +507,7 @@ public final class Publisher {
 		List<OutgoingMessage> messages = new ArrayList<OutgoingMessage>(texts.size());
 		for(String part : texts) {
 			OutgoingMessage message = new OutgoingMessage(publishing, room, now, part, action);
-			state.queue.add(new Queued(message));
+			state.queue.add(new Queued(message, messagesQueued++));
 			messages.add(message);
 		}
 		if(messages.isEmpty())
@@ -564,13 +615,14 @@ public final class Publisher {
 		switchTimer = null;
 		for(RoomState state : rooms.values()) {
 			cancelTimers(state);
-			if(state.inFlight != null)
-				cancelInsert(state.inFlight);
+			for(InsertAttempt attempt : state.inFlight)
+				cancelInsert(attempt);
 		}
 		for(InsertAttempt attempt : orphans)
 			cancelInsert(attempt);
 		rooms.clear();
 		orphans.clear();
+		undecided.clear();
 		publishing = null;
 	}
 
@@ -612,24 +664,32 @@ public final class Publisher {
 		state.topic = toTopic(store.getOwnTopic(publishing, room.toString()));
 		rooms.put(room, state);
 		notifyPresence(room, OwnPresence.WAITING);
-		// After switching back, the identity's insert still in flight is taken over.
+		// After switching back, the identity's inserts still in flight are taken over.
 		Iterator<InsertAttempt> iterator = orphans.iterator();
 		while(iterator.hasNext()) {
 			InsertAttempt orphan = iterator.next();
 			if(orphan.identity.equals(publishing) && orphan.room.room.equals(room)) {
 				iterator.remove();
 				orphan.room = state;
-				state.inFlight = orphan;
+				state.inFlight.add(orphan);
+				orphan.order = ++state.insertsStarted;
+				if(orphan.edition > state.latestEdition) {
+					state.latestEdition = orphan.edition;
+					state.followUpDue = followUpTime(orphan);
+				}
 				state.announced = true;
 				// A leaving edition is followed by a join, since the room is joined.
-				state.leaving = orphan.presence == Presence.LEAVING;
-				state.rejoin = state.leaving;
-				return;
+				if(orphan.presence == Presence.LEAVING)
+					state.leaving = state.rejoin = true;
 			}
 		}
+		if(!state.inFlight.isEmpty())
+			return;
 		if(!store.hasPublicationRecord(publishing, room.toString()))
 			startCounterCheck(state, 0, 0, null);
-		else
+		else if(store.mayHaveLaterEdition(publishing, room.toString())) {
+			startLaterEditionCheck(state);
+		} else
 			reschedule(state);
 	}
 
@@ -640,8 +700,7 @@ public final class Publisher {
 			writeTopicOrLog(state);
 			failQueued(state, FailureReason.IDENTITY_SWITCHED);
 			cancelTimers(state);
-			if(state.inFlight != null)
-				orphans.add(state.inFlight);
+			orphans.addAll(state.inFlight);
 			notifyPresence(state.room, joined.contains(state.room.toString())
 				? OwnPresence.WAITING : OwnPresence.ABSENT);
 		}
@@ -700,8 +759,7 @@ public final class Publisher {
 	private void dropRoom(RoomState state, FailureReason reason) {
 		failQueued(state, reason);
 		cancelTimers(state);
-		if(state.inFlight != null)
-			orphans.add(state.inFlight);
+		orphans.addAll(state.inFlight);
 		rooms.remove(state.room);
 	}
 
@@ -724,15 +782,23 @@ public final class Publisher {
 
 	private boolean canInsert(RoomState state) {
 		return !terminated && startupOver && publishing != null && rooms.get(state.room) == state
-			&& state.check == null && state.inFlight == null;
+			&& state.check == null;
 	}
 
-	/** Sets the timer of the next edition of the room, if it may insert. */
+	/** Sets the timer of the next edition of the room, if it may insert. An edition which
+	 *  collided is checked first, once no other insert is in flight. */
 	private void reschedule(final RoomState state) {
+		settleUndecided();
 		cancel(state.timer);
 		state.timer = null;
 		if(!canInsert(state))
 			return;
+		if(state.inFlight.isEmpty() && !state.failed.isEmpty()
+				&& state.failed.firstEntry().getValue().collided) {
+			InsertAttempt collided = state.failed.pollFirstEntry().getValue();
+			startCounterCheck(state, collided.edition, collided.edition + 1, collided);
+			return;
+		}
 		long due = state.dueTime(elapsed());
 		if(due == NEVER)
 			return;
@@ -756,8 +822,16 @@ public final class Publisher {
 			backOff(state);
 			return;
 		}
-		InsertAttempt attempt = state.retry;
-		state.retry = null;
+		if(!state.failed.isEmpty()
+				&& mustRenumber(state, state.failed.firstEntry().getValue())) {
+			dropFailed(state);
+			if(!state.failed.isEmpty()) {
+				reschedule(state);
+				return;
+			}
+		}
+		InsertAttempt attempt =
+			state.failed.isEmpty() ? null : state.failed.pollFirstEntry().getValue();
 		if(attempt != null && isStale(attempt))
 			attempt = recompose(state, attempt);
 		if(attempt == null) {
@@ -771,21 +845,31 @@ public final class Publisher {
 			}
 		}
 		try {
-			attempt.edition = store.beginInsert(attempt.identity, room, now());
+			attempt.edition = store.beginInsert(attempt.identity, room, attempt.edition, now());
 		} catch(IOException | IllegalStateException | IllegalArgumentException e) {
 			// IllegalArgumentException: the clock of the computer is not set yet, for example in
-			// 1970. IllegalStateException: the store records another insert in flight, which only
+			// 1970. IllegalStateException: the store records the edition as in flight, which only
 			// a bug can cause; retrying keeps the messages rather than losing them.
 			Logger.error(this, "Cannot record the insert in " + room, e);
-			state.retry = attempt;
+			// Without a number yet, it comes after those which have one.
+			state.failed.put(attempt.edition == StateStore.NEW_EDITION ? Long.MAX_VALUE
+				: attempt.edition, attempt);
 			state.failures++;
 			backOff(state);
 			return;
 		}
-		state.inFlight = attempt;
+		state.inFlight.add(attempt);
+		attempt.order = ++state.insertsStarted;
 		insertHappened();
 		if(attempt.presence == Presence.HERE)
 			state.announced = true;
+		if(attempt.edition > state.latestEdition && !attempt.followUp)
+			attempt.replacedFollowUp = state.followUpDue;
+		if(attempt.edition >= state.latestEdition) {
+			// Otherwise, a later edition followed it already, and repeats its messages.
+			state.latestEdition = attempt.edition;
+			state.followUpDue = followUpTime(attempt);
+		}
 		final InsertAttempt inserting = attempt;
 		try {
 			attempt.handle = inserter.insert(identity.getInsertURI(), room, attempt.edition,
@@ -794,6 +878,7 @@ public final class Publisher {
 						executor.execute(job(new Runnable() {
 							@Override public void run() {
 								insertSucceeded(inserting, timeMillis);
+								settleUndecided();
 							}
 						}));
 					}
@@ -802,6 +887,7 @@ public final class Publisher {
 						executor.execute(job(new Runnable() {
 							@Override public void run() {
 								insertFailed(inserting, failure);
+								settleUndecided();
 							}
 						}));
 					}
@@ -809,12 +895,61 @@ public final class Publisher {
 		} catch(RuntimeException e) {
 			insertFailed(attempt, new TransportFailure(TransportFailure.Kind.FATAL,
 				"Refused by the transport: " + e));
+			return;
 		}
+		// The next edition may overlap this one.
+		reschedule(state);
+	}
+
+	/** When the follow-up of an edition whose insert starts now is due, or {@link #NEVER}. */
+	private long followUpTime(InsertAttempt attempt) {
+		return attempt.messages.isEmpty() ? NEVER
+			: elapsed() + randomBetween(MIN_FOLLOW_UP_DELAY, MAX_FOLLOW_UP_DELAY);
 	}
 
 	private void insertHappened() {
 		inserted = true;
 		lastInsertTime = elapsed();
+	}
+
+	/**
+	 * After a collision, whether the messages of the next edition to insert again need new
+	 * numbers: an edition of another program uses theirs, or a message sent before them, which
+	 * the edition does not repeat, lost its number.
+	 */
+	private boolean mustRenumber(RoomState state, InsertAttempt attempt) {
+		if(attempt.messages.isEmpty())
+			return false;
+		if(attempt.messages.get(0).number <= state.foreignNumber)
+			return true;
+		Set<Queued> held = new HashSet<Queued>();
+		if(!isStale(attempt))
+			for(Repeated repeated : attempt.repeated)
+				if(repeated.number > state.foreignNumber)
+					held.add(repeated.queued);
+		long last = attempt.messages.get(attempt.messages.size() - 1).order;
+		for(Queued queued : state.queue)
+			if(queued.number < 0 && queued.order < last && !held.contains(queued))
+				return true;
+		return false;
+	}
+
+	/** Puts the messages of the editions to insert again back in the queue, without their
+	 *  numbers. Those which collided stay: they are checked first. */
+	private void dropFailed(RoomState state) {
+		Iterator<InsertAttempt> iterator = state.failed.values().iterator();
+		while(iterator.hasNext()) {
+			InsertAttempt attempt = iterator.next();
+			if(attempt.collided)
+				continue;
+			iterator.remove();
+			state.putBack(attempt.messages);
+			if(attempt.topicChanged)
+				state.topicChanged = true;
+		}
+		state.dropNumbers();
+		state.messagesDue = elapsed();
+		state.updateLatestEdition();
 	}
 
 	/** Whether an edition to insert again must be composed again: it is too old, or it holds a
@@ -838,8 +973,11 @@ public final class Publisher {
 		boolean followUp = !hasNew && !state.leaving && !state.joinPending
 			&& state.followUpDue <= elapsed();
 		boolean presenceEdition = !hasNew && !state.leaving && !followUp;
+		boolean renumber = false;
 		for(Queued queued : state.queue) {
-			if(queued.number < 0)
+			// The numbers always increase: one without a number is followed by new ones.
+			renumber |= queued.number < 0;
+			if(renumber)
 				queued.number = store.takeMessageNumber(publishing, room);
 		}
 		EncodedEdition encoded = encode(state, now,
@@ -850,8 +988,23 @@ public final class Publisher {
 		boolean topicChanged = state.topicChanged;
 		state.topicChanged = false;
 		state.messagesDue = state.queue.isEmpty() ? NEVER : elapsed();
-		return new InsertAttempt(state, publishing, now, now, encoded, included, presenceEdition,
-			followUp, topicChanged);
+		InsertAttempt attempt = new InsertAttempt(state, publishing, now, now, encoded, included,
+			presenceEdition, followUp, topicChanged);
+		attempt.repeated = getRepeatedInFlight(state, encoded.getEdition());
+		return attempt;
+	}
+
+	/** The messages of the inserts in flight which the edition repeats. */
+	private static List<Repeated> getRepeatedInFlight(RoomState state, Edition edition) {
+		Set<Long> numbers = new HashSet<Long>();
+		for(Message message : edition.getMessages())
+			numbers.add(message.getNumber());
+		List<Repeated> repeated = new ArrayList<Repeated>();
+		for(InsertAttempt attempt : state.inFlight)
+			for(Queued queued : attempt.messages)
+				if(numbers.contains(queued.number))
+					repeated.add(new Repeated(queued));
+		return repeated;
 	}
 
 	/**
@@ -864,16 +1017,18 @@ public final class Publisher {
 		EncodedEdition encoded = encode(state, now, old.presence, old.messages);
 		int fitting = encoded.getNewMessages().size();
 		List<Queued> included = new ArrayList<Queued>(old.messages.subList(0, fitting));
-		List<Queued> rest = old.messages.subList(fitting, old.messages.size());
-		if(!rest.isEmpty()) {
-			state.queue.addAll(0, rest);
+		state.putBack(old.messages.subList(fitting, old.messages.size()));
+		if(!state.queue.isEmpty() && fitting < old.messages.size()) {
 			state.messagesDue = elapsed();
 		} else if(state.queue.isEmpty())
 			state.messagesDue = NEVER; // It was the topic, which this edition holds.
 		boolean topicChanged = old.topicChanged || state.topicChanged;
 		state.topicChanged = false;
-		return new InsertAttempt(state, old.identity, old.firstComposedAt, now, encoded, included,
-			old.presenceEdition && !topicChanged, old.followUp, topicChanged);
+		InsertAttempt attempt = new InsertAttempt(state, old.identity, old.firstComposedAt, now,
+			encoded, included, old.presenceEdition && !topicChanged, old.followUp, topicChanged);
+		attempt.edition = old.edition;
+		attempt.replacedFollowUp = old.replacedFollowUp;
+		return attempt;
 	}
 
 	/**
@@ -891,20 +1046,32 @@ public final class Publisher {
 			newMessages.add(new Message(message.number, seconds(message.time),
 				outgoing.getText(), outgoing.isAction()));
 		}
-		long firstNew = newMessages.isEmpty() ? Long.MAX_VALUE : newMessages.get(0).getNumber();
-		List<Message> repeated = new ArrayList<Message>();
-		for(PublishedMessage published : store.getLastMessages(publishing,
-				state.room.toString())) {
-			if(published.getNumber() < firstNew)
-				repeated.add(new Message(published.getNumber(), seconds(published.getTime()),
-					published.getText(), published.isAction()));
-		}
+		List<Message> repeated = getRepeated(state,
+			newMessages.isEmpty() ? Long.MAX_VALUE : newMessages.get(0).getNumber());
 		List<String> seen = orderSeen(state);
 		EncodedEdition encoded = encode(state, now, presence, newMessages, repeated, seen);
 		if(presence == Presence.LEAVING
 				&& encoded.getNewMessages().size() < newMessages.size())
 			encoded = encode(state, now, Presence.HERE, newMessages, repeated, seen);
 		return encoded;
+	}
+
+	/** The last messages before the given number, published or in flight (section 4.3). */
+	private List<Message> getRepeated(RoomState state, long firstNew) {
+		TreeMap<Long, Message> last = new TreeMap<Long, Message>();
+		for(PublishedMessage published : store.getLastMessages(publishing,
+				state.room.toString()))
+			last.put(published.getNumber(), new Message(published.getNumber(),
+				seconds(published.getTime()), published.getText(), published.isAction()));
+		for(InsertAttempt attempt : state.inFlight) {
+			for(Queued queued : attempt.messages)
+				last.put(queued.number, new Message(queued.number, seconds(queued.time),
+					queued.message.getText(), queued.message.isAction()));
+		}
+		last.tailMap(firstNew, true).clear();
+		while(last.size() > StateStore.KEPT_MESSAGES)
+			last.pollFirstEntry();
+		return new ArrayList<Message>(last.values());
 	}
 
 	private static EncodedEdition encode(RoomState state, long now, Presence presence,
@@ -967,6 +1134,16 @@ public final class Publisher {
 		attempt.outcomeTime = timeMillis;
 		insertHappened();
 		writeOutcome(attempt);
+		for(Repeated repeated : attempt.repeated) {
+			Queued queued = repeated.queued;
+			if(queued.published)
+				continue;
+			// After a collision it may be back in the queue, without its number.
+			attempt.room.queue.remove(queued);
+			queued.number = repeated.number;
+			queued.time = repeated.time;
+			notifyPublished(queued, timeMillis);
+		}
 		for(Queued queued : attempt.messages)
 			notifyPublished(queued, timeMillis);
 		if(orphans.remove(attempt)) {
@@ -975,19 +1152,19 @@ public final class Publisher {
 			return;
 		}
 		RoomState state = attempt.room;
-		if(rooms.get(state.room) != state
-				|| (state.inFlight != null && state.inFlight != attempt))
+		if(rooms.get(state.room) != state)
 			return;
-		state.inFlight = null;
-		state.failures = 0;
-		state.notBefore = 0;
+		state.inFlight.remove(attempt);
+		state.lastInserted = Math.max(state.lastInserted, attempt.edition);
+		if(state.failed.isEmpty()) {
+			state.failures = 0;
+			state.notBefore = 0;
+		}
 		state.seenRound++;
 		for(String id : attempt.seen)
 			state.seenListed.put(id, state.seenRound);
-		long now = elapsed();
-		state.presenceDue = now + randomBetween(MIN_PRESENCE_INTERVAL, MAX_PRESENCE_INTERVAL);
-		state.followUpDue = attempt.messages.isEmpty() ? NEVER
-			: now + randomBetween(MIN_FOLLOW_UP_DELAY, MAX_FOLLOW_UP_DELAY);
+		state.presenceDue =
+			elapsed() + randomBetween(MIN_PRESENCE_INTERVAL, MAX_PRESENCE_INTERVAL);
 		if(attempt.presence == Presence.LEAVING) {
 			finishLeaving(state);
 			return;
@@ -1019,21 +1196,33 @@ public final class Publisher {
 			return;
 		}
 		RoomState state = attempt.room;
-		if(state.inFlight != attempt || rooms.get(state.room) != state)
+		if(!state.inFlight.remove(attempt) || rooms.get(state.room) != state)
 			return;
-		state.inFlight = null;
-		state.failures++;
+		// The inserts which were in flight together fail for the same reason: one failure.
+		boolean sameFailure = state.failures > 0 && attempt.order <= state.startedAtFailure;
+		if(!sameFailure) {
+			state.failures++;
+			state.startedAtFailure = state.insertsStarted;
+			state.backedOff = false;
+		}
+		// A collision is checked at once: the check decides about a delay.
+		if(failure.getKind() != TransportFailure.Kind.COLLISION && !state.backedOff) {
+			state.backedOff = true;
+			state.notBefore = elapsed() + retryDelay(state.failures);
+		}
 		switch(failure.getKind()) {
 		case TRANSIENT:
 			Logger.normal(this, "Insert of edition " + attempt.edition + " in " + room
 				+ " failed, it will be retried: " + failure);
-			state.retry = attempt.copyForRetry();
-			backOff(state);
+			state.failed.put(attempt.edition, attempt.copyForRetry());
+			reschedule(state);
 			break;
 		case COLLISION:
 			Logger.warning(this, "Edition " + attempt.edition + " in " + room
 				+ " is used already: checking the counters");
-			startCounterCheck(state, attempt.edition, attempt.edition + 1, attempt);
+			attempt.collided = true;
+			state.failed.put(attempt.edition, attempt);
+			reschedule(state);
 			break;
 		default:
 			Logger.error(this, "Insert of edition " + attempt.edition + " in " + room
@@ -1043,9 +1232,11 @@ public final class Publisher {
 				finishLeaving(state);
 				return;
 			}
-			if(attempt.followUp)
-				state.followUpDue = NEVER;
-			backOff(state);
+			// The edition before it, if it had new messages, is the last one again.
+			if(attempt.edition == state.latestEdition)
+				state.followUpDue = attempt.replacedFollowUp;
+			state.updateLatestEdition();
+			reschedule(state);
 		}
 	}
 
@@ -1074,9 +1265,16 @@ public final class Publisher {
 	/** @return Whether the store wrote the outcome. */
 	private boolean recordOutcome(InsertAttempt attempt) {
 		String room = attempt.room.room.toString();
+		if(attempt.outcomeTimeRefused)
+			attempt.outcomeTime = now();
 		try {
 			if(attempt.succeeded) {
 				List<PublishedMessage> published = new ArrayList<PublishedMessage>();
+				for(Repeated repeated : attempt.repeated) {
+					OutgoingMessage message = repeated.queued.message;
+					published.add(new PublishedMessage(repeated.number, repeated.time,
+						message.getText(), message.isAction()));
+				}
 				for(Queued queued : attempt.messages) {
 					OutgoingMessage message = queued.message;
 					published.add(new PublishedMessage(queued.number, queued.time,
@@ -1085,10 +1283,13 @@ public final class Publisher {
 				store.recordEditionInserted(attempt.identity, room, attempt.edition,
 					attempt.outcomeTime, published);
 			} else {
-				store.recordInsertFailed(attempt.identity, room, attempt.outcomeTime);
+				store.recordInsertFailed(attempt.identity, room, attempt.edition,
+					attempt.outcomeTime);
 			}
 			return true;
-		} catch(IOException e) {
+		} catch(IOException | IllegalArgumentException e) {
+			// IllegalArgumentException: the clock of the computer was wrong, for example in 1970.
+			attempt.outcomeTimeRefused = e instanceof IllegalArgumentException;
 			Logger.error(this, "Cannot record the outcome of edition " + attempt.edition
 				+ " in " + room + ", it will be written again", e);
 			return false;
@@ -1174,6 +1375,83 @@ public final class Publisher {
 		lookUp(state, check);
 	}
 
+	/** The check after a stop with several inserts in flight, see the class description. */
+	private void startLaterEditionCheck(final RoomState state) {
+		String room = state.room.toString();
+		long next = store.getNextEdition(publishing, room);
+		cancelTimers(state);
+		final CounterCheck check = new CounterCheck(next, next, null);
+		check.lastStarted = store.getLastEditionStarted(publishing, room);
+		state.check = check;
+		// At most the whole delay, should the clock of the computer have been set back.
+		long wait = Math.min(LATER_EDITION_DELAY,
+			store.getLastFailureTime(publishing, room) + LATER_EDITION_DELAY - now());
+		check.handle = executor.schedule(job(new Runnable() {
+			@Override public void run() {
+				if(isCurrent(state, check))
+					search(state, check);
+			}
+		}), Math.max(0, Math.max(wait, startupEnd - elapsed())));
+	}
+
+	/** Starts the requests of a check, or starts them again. */
+	private void search(RoomState state, CounterCheck check) {
+		if(check.lastStarted >= 0)
+			probe(state, check, check.fromEdition, -1, null);
+		else
+			lookUp(state, check);
+	}
+
+	/**
+	 * Requests the editions whose insert started before the stop, one by one.
+	 *
+	 * @param found The latest one found, or -1, and its content, null if it is invalid.
+	 */
+	private void probe(final RoomState state, final CounterCheck check, final long edition,
+			final long found, final Edition content) {
+		check.handle = null;
+		long lastFound = found >= 0 ? found : check.fromEdition - 1;
+		if(edition > check.lastStarted || edition - lastFound > 2) {
+			endCounterCheck(state, check, found, content);
+			return;
+		}
+		EditionFetcher.Callback callback = new EditionFetcher.Callback() {
+			@Override public void onFetched(long number, final byte[] data) {
+				later(state, check, new Runnable() {
+					@Override public void run() {
+						probe(state, check, edition + 1, edition,
+							decode(state.room, edition, data));
+					}
+				});
+			}
+
+			@Override public void onNotFound(long number) {
+				later(state, check, new Runnable() {
+					@Override public void run() {
+						probe(state, check, edition + 1, found, content);
+					}
+				});
+			}
+
+			@Override public void onFailed(long number, final TransportFailure failure) {
+				later(state, check, new Runnable() {
+					@Override public void run() {
+						if(failure.getKind() == TransportFailure.Kind.FATAL)
+							probe(state, check, edition + 1, edition, null);
+						else
+							counterCheckFailed(state, check, "fetch failed: " + failure);
+					}
+				});
+			}
+		};
+		try {
+			check.handle = fetcher.fetch(identity.getRequestURI(), state.room.toString(),
+				edition, callback);
+		} catch(RuntimeException e) {
+			counterCheckFailed(state, check, "fetch refused: " + e);
+		}
+	}
+
 	private boolean isCurrent(RoomState state, CounterCheck check) {
 		return !terminated && rooms.get(state.room) == state && state.check == check;
 	}
@@ -1184,7 +1462,7 @@ public final class Publisher {
 			@Override public void onFound(final long latestEdition) {
 				later(state, check, new Runnable() {
 					@Override public void run() {
-						fetchLatest(state, check, latestEdition);
+						checkLatest(state, check, latestEdition);
 					}
 				});
 			}
@@ -1193,7 +1471,7 @@ public final class Publisher {
 				later(state, check, new Runnable() {
 					@Override public void run() {
 						if(check.knownLatest >= 0)
-							fetchLatest(state, check, check.knownLatest);
+							checkLatest(state, check, check.knownLatest);
 						else
 							endCounterCheck(state, check, -1, null);
 					}
@@ -1232,35 +1510,52 @@ public final class Publisher {
 		}
 	}
 
-	private void fetchLatest(final RoomState state, final CounterCheck check,
-			final long latestEdition) {
+	/** The latest edition is known: reads it, after the one which collided if that one may be an
+	 *  earlier attempt which a later edition of this node followed. */
+	private void checkLatest(RoomState state, CounterCheck check, long latestEdition) {
+		InsertAttempt collided = check.collided;
+		boolean mayBeOurs = collided != null && latestEdition > collided.edition
+			&& collided.composedAt > collided.firstComposedAt;
+		fetchOwn(state, check, latestEdition, mayBeOurs ? collided.edition : latestEdition);
+	}
+
+	/** Reads the latest edition of the identity, or an earlier one, then the latest. */
+	private void fetchOwn(final RoomState state, final CounterCheck check,
+			final long latestEdition, final long edition) {
 		check.handle = null;
 		EditionFetcher.Callback callback = new EditionFetcher.Callback() {
-			@Override public void onFetched(long edition, final byte[] data) {
+			@Override public void onFetched(long number, final byte[] data) {
 				later(state, check, new Runnable() {
 					@Override public void run() {
-						endCounterCheck(state, check, latestEdition,
-							decode(state.room, latestEdition, data));
+						read(decode(state.room, edition, data));
 					}
 				});
 			}
 
-			@Override public void onNotFound(long edition) {
+			private void read(Edition content) {
+				if(edition == latestEdition)
+					endCounterCheck(state, check, latestEdition, content);
+				else if(content != null && holdsAttempt(content, check.collided))
+					recordEarlierAttempt(state, check.collided, content);
+				else
+					fetchOwn(state, check, latestEdition, latestEdition);
+			}
+
+			@Override public void onNotFound(long number) {
 				later(state, check, new Runnable() {
 					@Override public void run() {
-						counterCheckFailed(state, check, "edition " + latestEdition
-							+ " not found");
+						counterCheckFailed(state, check, "edition " + edition + " not found");
 					}
 				});
 			}
 
-			@Override public void onFailed(long edition, final TransportFailure failure) {
+			@Override public void onFailed(long number, final TransportFailure failure) {
 				later(state, check, new Runnable() {
 					@Override public void run() {
 						if(failure.getKind() == TransportFailure.Kind.FATAL) {
-							Logger.warning(Publisher.this, "Own edition " + latestEdition
-								+ " in " + state.room + " is invalid: " + failure);
-							endCounterCheck(state, check, latestEdition, null);
+							Logger.warning(Publisher.this, "Own edition " + edition + " in "
+								+ state.room + " is invalid: " + failure);
+							read(null);
 						} else {
 							counterCheckFailed(state, check, "fetch failed: " + failure);
 						}
@@ -1270,7 +1565,7 @@ public final class Publisher {
 		};
 		try {
 			check.handle = fetcher.fetch(identity.getRequestURI(), state.room.toString(),
-				latestEdition, callback);
+				edition, callback);
 		} catch(RuntimeException e) {
 			counterCheckFailed(state, check, "fetch refused: " + e);
 		}
@@ -1306,22 +1601,8 @@ public final class Publisher {
 			Edition latest) {
 		InsertAttempt collided = check.collided;
 		if(collided != null && latest != null && latestEdition == collided.edition
-				&& holdsAttempt(latest, collided)) {
-			Logger.normal(this, "Edition " + latestEdition + " in " + state.room
-				+ " was inserted by an earlier attempt");
-			state.check = null;
-			for(Message message : latest.getMessages()) {
-				for(Queued queued : collided.messages) {
-					if(queued.number == message.getNumber())
-						queued.time = message.getTime() * 1000;
-				}
-			}
-			if(collided.topicChanged && !Objects.equals(latest.getTopic(), collided.topic)) {
-				// The topic was set after the earlier attempt: it is not published yet.
-				state.topicChanged = true;
-				state.messagesDue = elapsed();
-			}
-			succeeded(collided, now());
+				&& holdsAttempt(latest, collided) && !hasForeignNumber(state, latest)) {
+			recordEarlierAttempt(state, collided, latest);
 			return;
 		}
 		List<Message> messages = latest == null ? Collections.<Message>emptyList()
@@ -1337,10 +1618,13 @@ public final class Publisher {
 		}
 		state.check = null;
 		if(collided != null) {
-			// The messages may have used numbers: they get new ones.
-			state.queue.addAll(0, collided.messages);
-			for(Queued queued : state.queue)
-				queued.number = -1;
+			// The messages may have used numbers: they get new ones, except those which a later
+			// edition published by repeating them.
+			state.putBack(collided.messages);
+			state.dropNumbers();
+			if(latest != null && !isOwn(state, latestEdition, latest))
+				state.foreignNumber = Math.max(state.foreignNumber, highest);
+			state.updateLatestEdition();
 			if(collided.topicChanged)
 				state.topicChanged = true;
 			if(!state.queue.isEmpty() || state.topicChanged)
@@ -1351,25 +1635,71 @@ public final class Publisher {
 		reschedule(state);
 	}
 
-	/** Whether the edition holds the presence and the new messages of the attempt, and is not older
-	 *  than its first composition: an edition from before a crash of the node does not make the
-	 *  member present now. */
+	/** Whether an edition found is one which this publisher inserted, maybe without knowing. */
+	private static boolean isOwn(RoomState state, long edition, Edition content) {
+		InsertAttempt failed = state.failed.get(edition);
+		return edition == state.lastInserted || (failed != null && holdsAttempt(content, failed));
+	}
+
+	/** The edition which collided was inserted by an earlier attempt of this node: it counts as
+	 *  inserted. */
+	private void recordEarlierAttempt(RoomState state, InsertAttempt collided, Edition inserted) {
+		Logger.normal(this, "Edition " + collided.edition + " in " + state.room
+			+ " was inserted by an earlier attempt");
+		state.check = null;
+		for(Message message : inserted.getMessages()) {
+			for(Queued queued : collided.messages) {
+				if(queued.number == message.getNumber())
+					queued.time = message.getTime() * 1000;
+			}
+		}
+		if(collided.topicChanged && !Objects.equals(inserted.getTopic(), collided.topic)) {
+			// The topic was set after the earlier attempt: it is not published yet.
+			state.topicChanged = true;
+			state.messagesDue = elapsed();
+		}
+		succeeded(collided, now());
+	}
+
+	/** Whether the edition holds the presence, the new messages of the attempt and those which it
+	 *  repeats and would publish, and is not older than its first composition: an edition from
+	 *  before a crash of the node does not make the member present now. */
 	private static boolean holdsAttempt(Edition edition, InsertAttempt attempt) {
 		if(edition.getPresence() != attempt.presence || edition.getTime()
 				< Edition.roundDownToMinute(seconds(attempt.firstComposedAt)))
 			return false;
-		for(Queued queued : attempt.messages) {
-			boolean found = false;
-			for(Message message : edition.getMessages()) {
-				if(message.getNumber() == queued.number
-						&& message.getText().equals(queued.message.getText())
-						&& message.isAction() == queued.message.isAction())
-					found = true;
-			}
-			if(!found)
+		for(Queued queued : attempt.messages)
+			if(!holds(edition, queued.number, queued.message))
 				return false;
-		}
+		for(Repeated repeated : attempt.repeated)
+			if(!holds(edition, repeated.number, repeated.queued.message))
+				return false;
 		return true;
+	}
+
+	/** Whether the edition uses a message number which this node never gave, or gave to another
+	 *  message which is still to insert: then it is not one of this node, even if the attempt,
+	 *  without any message, looks the same. */
+	private boolean hasForeignNumber(RoomState state, Edition edition) {
+		for(Message message : edition.getMessages())
+			if(message.getNumber()
+					>= store.getNextMessageNumber(publishing, state.room.toString()))
+				return true;
+		for(InsertAttempt failed : state.failed.values())
+			for(Queued queued : failed.messages)
+				for(Message message : edition.getMessages())
+					if(message.getNumber() == queued.number
+							&& !holds(edition, queued.number, queued.message))
+						return true;
+		return false;
+	}
+
+	private static boolean holds(Edition edition, long number, OutgoingMessage sent) {
+		for(Message message : edition.getMessages())
+			if(message.getNumber() == number && message.getText().equals(sent.getText())
+					&& message.isAction() == sent.isAction())
+				return true;
+		return false;
 	}
 
 	private void counterCheckFailed(final RoomState state, final CounterCheck check,
@@ -1380,7 +1710,7 @@ public final class Publisher {
 		check.handle = executor.schedule(job(new Runnable() {
 			@Override public void run() {
 				if(isCurrent(state, check))
-					lookUp(state, check);
+					search(state, check);
 			}
 		}), retryDelay(check.failures));
 	}
@@ -1402,25 +1732,72 @@ public final class Publisher {
 	 */
 	private void failQueued(RoomState state, FailureReason reason) {
 		List<Queued> uncertain = new ArrayList<Queued>();
-		if(state.retry != null)
-			uncertain.addAll(state.retry.messages);
+		for(InsertAttempt attempt : state.failed.values())
+			uncertain.addAll(attempt.messages);
 		if(state.check != null && state.check.collided != null)
 			uncertain.addAll(state.check.collided.messages);
 		List<Queued> failed = new ArrayList<Queued>(state.queue);
-		state.retry = null;
+		state.failed.clear();
 		state.queue.clear();
 		failMessages(uncertain, FailureReason.PUBLICATION_UNCERTAIN);
 		failMessages(failed, reason);
 	}
 
+	/** Reports the messages failed, once no edition which may still be inserted repeats them. */
 	private void failMessages(List<Queued> messages, FailureReason reason) {
 		for(Queued queued : messages) {
+			if(queued.published)
+				continue;
+			queued.failure = reason;
+			undecided.add(queued);
+		}
+		settleUndecided();
+	}
+
+	/** Forgets the failed messages which another edition published meanwhile, and reports those
+	 *  which none can publish any more. */
+	private void settleUndecided() {
+		if(undecided.isEmpty())
+			return;
+		List<Queued> failed = new ArrayList<Queued>();
+		Iterator<Queued> iterator = undecided.iterator();
+		while(iterator.hasNext()) {
+			Queued queued = iterator.next();
+			if(!queued.published && mayBePublished(queued))
+				continue;
+			iterator.remove();
+			if(!queued.published)
+				failed.add(queued);
+		}
+		for(Queued queued : failed) {
 			try {
-				listener.messageFailed(queued.message, reason);
+				listener.messageFailed(queued.message, queued.failure);
 			} catch(RuntimeException e) {
 				Logger.error(this, "The listener failed", e);
 			}
 		}
+	}
+
+	/** Whether an edition in flight, or to insert again or check, repeats the message. */
+	private boolean mayBePublished(Queued queued) {
+		if(isRepeated(queued, orphans))
+			return true;
+		for(RoomState state : rooms.values()) {
+			if(isRepeated(queued, state.inFlight) || isRepeated(queued, state.failed.values()))
+				return true;
+			if(state.check != null && state.check.collided != null
+					&& isRepeated(queued, Collections.singleton(state.check.collided)))
+				return true;
+		}
+		return false;
+	}
+
+	private static boolean isRepeated(Queued queued, Collection<InsertAttempt> attempts) {
+		for(InsertAttempt attempt : attempts)
+			for(Repeated repeated : attempt.repeated)
+				if(repeated.queued == queued)
+					return true;
+		return false;
 	}
 
 	private void notifyQueued(OutgoingMessage message) {
@@ -1431,7 +1808,11 @@ public final class Publisher {
 		}
 	}
 
+	/** Reports the message published, unless an edition which repeats it did it already. */
 	private void notifyPublished(Queued queued, long insertTime) {
+		if(queued.published)
+			return;
+		queued.published = true;
 		try {
 			listener.messagePublished(queued.message, queued.number,
 				Edition.roundDownToMinute(seconds(queued.time)) * 1000, insertTime);
@@ -1514,13 +1895,34 @@ public final class Publisher {
 	/** A message waiting for an edition, and its number once it has one. */
 	private static final class Queued {
 		final OutgoingMessage message;
+		/** The rank of the message among those sent. */
+		final long order;
 		long number = -1;
 		/** The time in its last edition, in milliseconds, see {@link #MAX_MESSAGE_DELAY}. */
 		long time;
+		/** Why it failed, unless an edition which repeats it publishes it. */
+		FailureReason failure;
+		/** Whether an edition which holds it was inserted. */
+		boolean published = false;
 
-		Queued(OutgoingMessage message) {
+		Queued(OutgoingMessage message, long order) {
 			this.message = message;
+			this.order = order;
 			this.time = message.getTime();
+		}
+	}
+
+	/** A message of an insert in flight, as a later edition repeats it: its number and its time may
+	 *  change since. */
+	private static final class Repeated {
+		final Queued queued;
+		final long number;
+		final long time;
+
+		Repeated(Queued queued) {
+			this.queued = queued;
+			this.number = queued.number;
+			this.time = queued.time;
 		}
 	}
 
@@ -1545,12 +1947,22 @@ public final class Publisher {
 		final boolean presenceEdition;
 		final boolean followUp;
 		final boolean topicChanged;
-		long edition = -1;
+		long edition = StateStore.NEW_EDITION;
 		Cancellable handle;
+		/** The rank of its insert among those started in the room. */
+		long order;
+		/** When the follow-up which it made useless was due, or {@link #NEVER}. */
+		long replacedFollowUp = NEVER;
+		/** The messages which it repeats and which were in flight when it was composed. */
+		List<Repeated> repeated = Collections.emptyList();
+		/** Whether its insert failed because the edition number was used. */
+		boolean collided = false;
 		boolean finished = false;
 		/** The outcome, once finished. */
 		boolean succeeded = false;
 		long outcomeTime;
+		/** Whether the store refused that time: the one of the next try replaces it. */
+		boolean outcomeTimeRefused = false;
 
 		InsertAttempt(RoomState room, String identity, long firstComposedAt, long composedAt,
 				EncodedEdition encoded, List<Queued> messages, boolean presenceEdition,
@@ -1579,8 +1991,12 @@ public final class Publisher {
 		}
 
 		InsertAttempt copyForRetry() {
-			return new InsertAttempt(room, identity, firstComposedAt, composedAt, bytes, topic,
-				messages, presence, seen, presenceEdition, followUp, topicChanged);
+			InsertAttempt copy = new InsertAttempt(room, identity, firstComposedAt, composedAt, bytes,
+				topic, messages, presence, seen, presenceEdition, followUp, topicChanged);
+			copy.edition = edition;
+			copy.replacedFollowUp = replacedFollowUp;
+			copy.repeated = repeated;
+			return copy;
 		}
 	}
 
@@ -1588,6 +2004,9 @@ public final class Publisher {
 	private static final class CounterCheck {
 		/** The edition from which the next lookup searches. */
 		long fromEdition;
+		/** After a stop, the last edition whose insert started: those up to it are requested one
+		 *  by one. -1 for a lookup. */
+		long lastStarted = -1;
 		final long minimumNextEdition;
 		final InsertAttempt collided;
 		/** The latest edition found by a lookup which timed out, or -1. */
@@ -1632,9 +2051,26 @@ public final class Publisher {
 		long notBefore = 0;
 		/** The failures of inserts in a row, and of writes to the store. */
 		int failures = 0;
-		InsertAttempt inFlight;
-		/** The edition whose insert failed for a transient reason, to insert again. */
-		InsertAttempt retry;
+		/** How many inserts started in the room. */
+		long insertsStarted = 0;
+		/** {@link #insertsStarted} when {@link #failures} last grew for an insert: a failure of an
+		 *  insert which was in flight then is the same one. */
+		long startedAtFailure = 0;
+		/** Whether that failure delayed the next insert. */
+		boolean backedOff = false;
+		/** The inserts in flight, in the order of their starts. */
+		final List<InsertAttempt> inFlight = new ArrayList<InsertAttempt>();
+		/** The latest edition whose insert succeeded, or -1. */
+		long lastInserted = -1;
+		/** The highest message number known to be used by an edition of another program or of
+		 *  another run, which collided, or -1. */
+		long foreignNumber = -1;
+		/** The latest edition whose insert started, or -1. */
+		long latestEdition = -1;
+		/** The editions whose insert failed for a transient reason, to insert again, or collided,
+		 *  to check, by number. {@link Long#MAX_VALUE} if the store could not begin its first
+		 *  insert: its number is then chosen after the others are settled. */
+		final TreeMap<Long, InsertAttempt> failed = new TreeMap<Long, InsertAttempt>();
 		CounterCheck check;
 		Cancellable timer;
 		/** The members listed in {@code Seen}, with the round of their last listing. */
@@ -1646,23 +2082,65 @@ public final class Publisher {
 		}
 
 		boolean isLeavingInsertStarted() {
-			return (inFlight != null && inFlight.presence == Presence.LEAVING)
-				|| (retry != null && retry.presence == Presence.LEAVING);
+			for(InsertAttempt attempt : inFlight)
+				if(attempt.presence == Presence.LEAVING)
+					return true;
+			for(InsertAttempt attempt : failed.values())
+				if(attempt.presence == Presence.LEAVING)
+					return true;
+			return check != null && check.collided != null
+				&& check.collided.presence == Presence.LEAVING;
+		}
+
+		/** Whether an edition may be inserted beside those in flight, see the class description. */
+		boolean mayOverlap() {
+			return present && !leaving && failures == 0 && failed.isEmpty()
+				&& inFlight.size() < MAX_INSERTS_IN_FLIGHT;
+		}
+
+		/** Puts messages which no edition published back in the queue, in the order in which they
+		 *  were sent: those of another edition may be there already. */
+		void putBack(List<Queued> messages) {
+			for(Queued message : messages) {
+				if(message.published)
+					continue;
+				int index = 0;
+				while(index < queue.size() && queue.get(index).order < message.order)
+					index++;
+				queue.add(index, message);
+			}
+		}
+
+		/** Forgets the numbers of the messages queued: they get new ones. */
+		void dropNumbers() {
+			for(Queued queued : queue)
+				queued.number = -1;
+		}
+
+		/** Finds the latest edition again after one was dropped: its number may be used again. */
+		void updateLatestEdition() {
+			latestEdition = lastInserted;
+			for(InsertAttempt attempt : inFlight)
+				latestEdition = Math.max(latestEdition, attempt.edition);
+			for(InsertAttempt attempt : failed.values())
+				latestEdition = Math.max(latestEdition, attempt.edition);
 		}
 
 		/** When the next edition is due, given what is pending, or {@link #NEVER}. */
 		long dueTime(long now) {
+			if(!inFlight.isEmpty() && !mayOverlap())
+				return NEVER;
 			long due;
 			if(leaving || joinPending)
 				due = now;
-			else if(retry != null)
+			else if(!failed.isEmpty())
 				// Composed again, it holds a topic set since, which keeps its own delay.
 				due = topicChanged ? Math.max(messagesDue, now) : now;
 			else if(messagesDue != NEVER)
 				// Another edition due before would hold the messages, without their delay.
 				due = messagesDue;
 			else
-				due = Math.min(followUpDue, presenceDue);
+				due = Math.min(followUpDue, inFlight.isEmpty() ? presenceDue : NEVER);
 			return due == NEVER ? NEVER : Math.max(due, notBefore);
 		}
 	}

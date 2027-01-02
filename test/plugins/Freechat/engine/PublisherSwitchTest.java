@@ -142,7 +142,8 @@ public final class PublisherSwitchTest extends PublisherTestBase {
 		useIdentity(ALICE);
 		knownRoom(ALICE, ROOM);
 		store.raiseCounters(BOB.getID(), ROOM.toString(), 0, 0);
-		long edition = store.beginInsert(ALICE.getID(), ROOM.toString(), ManualExecutor.START);
+		long edition = store.beginInsert(ALICE.getID(), ROOM.toString(),
+			StateStore.NEW_EDITION, ManualExecutor.START);
 		store.recordEditionInserted(ALICE.getID(), ROOM.toString(), edition,
 			ManualExecutor.START, Collections.<PublishedMessage>emptyList());
 		store.switchIdentity(BOB.getID(), random);

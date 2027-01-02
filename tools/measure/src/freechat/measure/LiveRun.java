@@ -95,10 +95,8 @@ final class LiveRun {
 			List<String> notes = new ArrayList<String>();
 			notes.add("MEASUREMENT on two real nodes, seed " + settings.seed);
 			notes.add("End: " + reason);
-			notes.add("Author: " + (settings.overlap ? "overlapping inserts" : "as the plugin")
-				+ "; reader: " + (settings.lookAhead ? "looks ahead" : "as the plugin")
-				+ (settings.localChecks ? ", with local checks"
-					+ (settings.lookAhead ? " of two editions" : "") : ", without local checks"));
+			notes.add("Author: " + settings.describeAuthor());
+			notes.add("Reader: " + settings.describeReader());
 			notes.add("Nodes at the start: " + before.description + "; at the end: "
 				+ after.description);
 			recorder.writeResults(end, notes);

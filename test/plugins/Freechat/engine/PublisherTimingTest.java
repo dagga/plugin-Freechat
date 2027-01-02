@@ -129,11 +129,11 @@ public final class PublisherTimingTest extends PublisherTestBase {
 		assertEquals(2, insertCount());
 		Insert batch = inserter.last();
 		assertEquals(Arrays.asList("0:one", "1:two"), messages(batch));
-		// A message sent while the insert is in flight waits for it, with its own delay.
+		// A message sent while the insert is in flight only waits for its own delay.
 		send(ROOM, "three");
-		executor.advance(5 * SECOND);
+		executor.advance(2 * SECOND - 1);
 		assertEquals(2, insertCount());
-		succeed(batch);
+		executor.advance(1);
 		assertEquals(3, insertCount());
 		assertEquals(Arrays.asList("0:one", "1:two", "2:three"), messages(inserter.last()));
 		assertEquals(2, inserter.last().edition);
@@ -147,10 +147,9 @@ public final class PublisherTimingTest extends PublisherTestBase {
 		List<OutgoingMessage> sent = send(ROOM, new String(text));
 		assertEquals(3, sent.size());
 		executor.advance(2 * SECOND);
-		Insert first = inserter.last();
-		assertEquals(2, first.decode().getMessages().size());
-		succeed(first);
+		// The next edition does not wait for the end of this insert.
 		assertEquals(3, insertCount());
+		assertEquals(2, inserter.inserts.get(1).decode().getMessages().size());
 		List<String> next = messages(inserter.last());
 		assertTrue(next.get(next.size() - 1).startsWith("2:aaaa"));
 	}
@@ -285,7 +284,7 @@ public final class PublisherTimingTest extends PublisherTestBase {
 	}
 
 	@Test
-	public void oneInsertInFlightPerRoom() throws IOException {
+	public void firstEditionInARoomIsInsertedAlone() throws IOException {
 		useIdentity(ALICE);
 		knownRoom(ALICE, ROOM);
 		start(ALICE);

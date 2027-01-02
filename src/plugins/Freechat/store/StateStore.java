@@ -54,9 +54,10 @@ import freenet.support.SimpleFieldSet;
  * <li>A message sent gets its number from {@link #takeMessageNumber(String, String)}.</li>
  * <li>A topic set is passed to {@link #setOwnTopic(String, String, String, long)}, and the
  *     editions of the identity in the room repeat {@link #getOwnTopic(String, String)}.</li>
- * <li>Before each insert, {@link #beginInsert(String, String, long)} records it as in flight
- *     and gives its edition number. When it ends, {@link #recordEditionInserted} or
- *     {@link #recordInsertFailed(String, String, long)} records the outcome. A switch never
+ * <li>Before each insert, {@link #beginInsert(String, String, long, long)} records it as in
+ *     flight and gives its edition number. Several editions may be in flight in a room. When an
+ *     insert ends, {@link #recordEditionInserted} or
+ *     {@link #recordInsertFailed(String, String, long, long)} records the outcome. A switch never
  *     completes while an insert of the previous identity is in flight, and its time moves later
  *     if such an insert ends after the switch was requested.</li>
  * <li>Each edition received from a member is passed to
@@ -97,9 +98,10 @@ import freenet.support.SimpleFieldSet;
  * Publication.&lt;i&gt;.NextMessageNumber=&lt;n&gt;
  * Publication.&lt;i&gt;.NextEdition=&lt;n&gt;
  * Publication.&lt;i&gt;.InsertsStarted=&lt;n&gt;
+ * Publication.&lt;i&gt;.LastEditionStarted=&lt;n&gt;     the highest edition whose insert started
  * Publication.&lt;i&gt;.LastEditionTime=&lt;ms&gt;
  * Publication.&lt;i&gt;.LastFailureTime=&lt;ms&gt;
- * Publication.&lt;i&gt;.InsertStartTime=&lt;ms&gt;        an insert in flight
+ * Publication.&lt;i&gt;.InsertStartTime=&lt;ms&gt;        the last insert in flight, if any
  * Publication.&lt;i&gt;.Message.&lt;j&gt;.Number=&lt;n&gt;
  * Publication.&lt;i&gt;.Message.&lt;j&gt;.Time=&lt;ms&gt;
  * Publication.&lt;i&gt;.Message.&lt;j&gt;.Text=&lt;text&gt;
@@ -137,7 +139,8 @@ import freenet.support.SimpleFieldSet;
  * {@code Version} changes only when an earlier version of Freechat would misread a file, since
  * it then refuses to start: see {@link UnsupportedFormatException}. Keys which an earlier
  * version can ignore are added as optional keys within the same version. The {@code Topic}
- * entries, {@code HighestMessageRead} and the {@code NoEditionFound} entries were added so:
+ * entries, {@code HighestMessageRead}, {@code LastEditionStarted} and the {@code NoEditionFound}
+ * entries were added so:
  * the files written without them still load, and an earlier version which reads them ignores
  * them. What it loses then only costs a topic no longer repeated, repeated messages shown
  * again and USK lookups, never a counter.
@@ -505,42 +508,81 @@ public final class StateStore implements Closeable {
 		return number;
 	}
 
+	/** Given to {@link #beginInsert(String, String, long, long)} for an edition which was not
+	 *  inserted before. */
+	public static final long NEW_EDITION = -1;
+
 	/**
 	 * Records that an insert of an own identity in a room starts. It is written to the disk
 	 * before this returns, so that a switch accounts for it even if the node crashes during the
 	 * insert. Its outcome must be given to {@link #recordEditionInserted} or
-	 * {@link #recordInsertFailed(String, String, long)}.
+	 * {@link #recordInsertFailed(String, String, long, long)}. Several editions may be in flight
+	 * at the same time.
 	 *
+	 * @param edition The edition to insert again after a failure, or {@link #NEW_EDITION}: the one
+	 *     after all those inserted or in flight.
 	 * @param time In milliseconds since 1970-01-01 UTC.
 	 * @return The edition number to insert.
 	 * @throws IllegalStateException if the identity may not publish, see
-	 *     {@link #getPublishingIdentity()}, or if an insert is already in flight in the room:
-	 *     there is one at a time per identity and room.
+	 *     {@link #getPublishingIdentity()}, or if this edition is already in flight.
 	 */
-	public synchronized long beginInsert(String identity, String room, long time)
+	public synchronized long beginInsert(String identity, String room, long edition, long time)
 			throws IOException {
 		checkMayPublish(identity);
 		checkTime("time", time);
+		if(edition < 0 && edition != NEW_EDITION)
+			throw new IllegalArgumentException("Negative edition: " + edition);
 		Publication publication = getPublication(state, identity, room).copy();
-		if(publication.insertStartTime != NO_TIME)
-			throw new IllegalStateException("An insert of " + identity + " in " + room
-				+ " is already in flight");
-		publication.insertStartTime = time;
+		long number = edition;
+		if(edition == NEW_EDITION) {
+			number = publication.nextEdition;
+			if(!publication.inFlight.isEmpty())
+				number = Math.max(number, publication.inFlight.lastKey() + 1);
+		}
+		if(publication.inFlight.containsKey(number))
+			throw new IllegalStateException("Edition " + number + " of " + identity + " in "
+				+ room + " is already in flight");
+		publication.inFlight.put(number, time);
 		publication.insertsStarted++;
+		publication.lastEditionStarted = Math.max(publication.lastEditionStarted, number);
 		State next = state.copy();
 		next.publications.put(key(identity, room), publication);
 		saveState(next);
-		return publication.nextEdition;
-	}
-
-	/** Whether an insert of an own identity in a room is in flight, see
-	 *  {@link #beginInsert(String, String, long)}. */
-	public synchronized boolean isInsertInFlight(String identity, String room) {
-		return getPublication(state, identity, room).insertStartTime != NO_TIME;
+		return number;
 	}
 
 	/**
-	 * Records that an edition was inserted, and ends the insert in flight in the room.
+	 * Whether an edition after {@link #getNextEdition(String, String)} may exist: its insert
+	 * started beside the one of an earlier edition, and the store never learnt that it succeeded,
+	 * for example because the node stopped. Inserting the next edition would then go back, before an
+	 * edition which the readers have: the engine must first look up the latest one, as for a room
+	 * without a record.
+	 */
+	public synchronized boolean mayHaveLaterEdition(String identity, String room) {
+		Publication publication = getPublication(state, identity, room);
+		return publication.lastEditionStarted > publication.nextEdition;
+	}
+
+	/** The highest edition whose insert started for an own identity in a room, or -1. */
+	public synchronized long getLastEditionStarted(String identity, String room) {
+		return getPublication(state, identity, room).lastEditionStarted;
+	}
+
+	/** When the last insert which failed for an own identity in a room ended, or {@link #NO_TIME}.
+	 *  Those which a stop of the node ended count. */
+	public synchronized long getLastFailureTime(String identity, String room) {
+		return getPublication(state, identity, room).lastFailureTime;
+	}
+
+	/** Whether an insert of an own identity in a room is in flight, see
+	 *  {@link #beginInsert(String, String, long, long)}. */
+	public synchronized boolean isInsertInFlight(String identity, String room) {
+		return !getPublication(state, identity, room).inFlight.isEmpty();
+	}
+
+	/**
+	 * Records that an edition was inserted, and ends its insert in flight. The editions of a room
+	 * may end in any order.
 	 *
 	 * The counters only grow: the next edition becomes at least {@code edition + 1}, and the next
 	 * message number at least one more than the highest number among the messages. Recording an
@@ -582,9 +624,7 @@ public final class StateStore implements Closeable {
 			Collections.unmodifiableList(new ArrayList<PublishedMessage>(messages.values()));
 		publication.nextEdition = Math.max(publication.nextEdition, edition + 1);
 		publication.lastEditionTime = Math.max(publication.lastEditionTime, time);
-		if(publication.insertStartTime != NO_TIME)
-			publication.insertStartTime = NO_TIME;
-		else
+		if(publication.inFlight.remove(edition) == null)
 			publication.insertsStarted++; // An insert without beginInsert(): count it anyway.
 
 		State next = state.copy();
@@ -594,17 +634,19 @@ public final class StateStore implements Closeable {
 	}
 
 	/**
-	 * Records that the insert in flight of an own identity in a room failed. Whether some of it
+	 * Records that the insert of an edition of an own identity in a room failed. Whether some of it
 	 * reached the network is unknown, so a pending switch counts it as an edition of that time.
-	 * The edition number is not used up: the next insert tries it again.
+	 * The edition number is not used up: {@link #beginInsert(String, String, long, long)} may give
+	 * it again, unless a later edition was inserted or is in flight.
 	 *
+	 * @param edition The edition number of the insert.
 	 * @param time When it failed, in milliseconds since 1970-01-01 UTC.
 	 */
-	public synchronized void recordInsertFailed(String identity, String room, long time)
-			throws IOException {
+	public synchronized void recordInsertFailed(String identity, String room, long edition,
+			long time) throws IOException {
 		checkTime("time", time);
 		Publication publication = getPublication(state, identity, room).copy();
-		publication.insertStartTime = NO_TIME;
+		publication.inFlight.remove(edition);
 		publication.lastFailureTime = Math.max(publication.lastFailureTime, time);
 		State next = state.copy();
 		next.publications.put(key(identity, room), publication);
@@ -964,12 +1006,12 @@ public final class StateStore implements Closeable {
 		State next = state.copy();
 		boolean changed = false;
 		for(Publication publication : state.publications.values()) {
-			if(publication.insertStartTime == NO_TIME)
+			if(publication.inFlight.isEmpty())
 				continue;
-			Logger.warning(this, "The insert of " + publication.identity + " in "
+			Logger.warning(this, "An insert of " + publication.identity + " in "
 				+ publication.room + " was in flight when the node stopped.");
 			Publication ended = publication.copy();
-			ended.insertStartTime = NO_TIME;
+			ended.inFlight.clear();
 			ended.lastFailureTime = Math.max(ended.lastFailureTime, now);
 			next.publications.put(key(ended.identity, ended.room), ended);
 			postponeSwitch(next, ended.identity, now);
@@ -1023,14 +1065,14 @@ public final class StateStore implements Closeable {
 		for(Publication publication : getPublications(state, identity)) {
 			latest = Math.max(latest, publication.lastEditionTime);
 			latest = Math.max(latest, publication.lastFailureTime);
-			latest = Math.max(latest, publication.insertStartTime);
+			latest = Math.max(latest, publication.getLastInsertStart());
 		}
 		return latest;
 	}
 
 	private static boolean hasInsertInFlight(State state, String identity) {
 		for(Publication publication : getPublications(state, identity)) {
-			if(publication.insertStartTime != NO_TIME)
+			if(!publication.inFlight.isEmpty())
 				return true;
 		}
 		return false;
@@ -1086,10 +1128,13 @@ public final class StateStore implements Closeable {
 		long nextEdition;
 		/** Counts the inserts started, to know whether a switch delay may be drawn again. */
 		long insertsStarted;
+		/** The highest edition whose insert started, or -1. */
+		long lastEditionStarted = -1;
 		long lastEditionTime = NO_TIME;
 		long lastFailureTime = NO_TIME;
-		/** When the insert in flight started, or {@link StateStore#NO_TIME}. */
-		long insertStartTime = NO_TIME;
+		/** When each insert in flight started, by its edition. Only the last start is written to
+		 *  the disk: after a crash, it is enough to know that an insert was in flight. */
+		final TreeMap<Long, Long> inFlight = new TreeMap<Long, Long>();
 		/** Unmodifiable, sorted by number. */
 		List<PublishedMessage> lastMessages = Collections.emptyList();
 
@@ -1103,11 +1148,17 @@ public final class StateStore implements Closeable {
 			copy.nextMessageNumber = nextMessageNumber;
 			copy.nextEdition = nextEdition;
 			copy.insertsStarted = insertsStarted;
+			copy.lastEditionStarted = lastEditionStarted;
 			copy.lastEditionTime = lastEditionTime;
 			copy.lastFailureTime = lastFailureTime;
-			copy.insertStartTime = insertStartTime;
+			copy.inFlight.putAll(inFlight);
 			copy.lastMessages = lastMessages;
 			return copy;
+		}
+
+		/** When the last insert in flight started, or {@link StateStore#NO_TIME}. */
+		long getLastInsertStart() {
+			return inFlight.isEmpty() ? NO_TIME : Collections.max(inFlight.values());
 		}
 	}
 
@@ -1141,9 +1192,11 @@ public final class StateStore implements Closeable {
 			fs.put(prefix + "NextMessageNumber", publication.nextMessageNumber);
 			fs.put(prefix + "NextEdition", publication.nextEdition);
 			fs.put(prefix + "InsertsStarted", publication.insertsStarted);
+			if(publication.lastEditionStarted >= 0)
+				fs.put(prefix + "LastEditionStarted", publication.lastEditionStarted);
 			putTime(fs, prefix + "LastEditionTime", publication.lastEditionTime);
 			putTime(fs, prefix + "LastFailureTime", publication.lastFailureTime);
-			putTime(fs, prefix + "InsertStartTime", publication.insertStartTime);
+			putTime(fs, prefix + "InsertStartTime", publication.getLastInsertStart());
 			int j = 0;
 			for(PublishedMessage message : publication.lastMessages) {
 				String messagePrefix = prefix + "Message." + j++ + ".";
@@ -1199,9 +1252,13 @@ public final class StateStore implements Closeable {
 			publication.nextMessageNumber = getLong(entry, "NextMessageNumber");
 			publication.nextEdition = getLong(entry, "NextEdition");
 			publication.insertsStarted = getLong(entry, "InsertsStarted");
+			if(getOptionalValue(entry, "LastEditionStarted") != null)
+				publication.lastEditionStarted = getLong(entry, "LastEditionStarted");
 			publication.lastEditionTime = getOptionalTime(entry, "LastEditionTime");
 			publication.lastFailureTime = getOptionalTime(entry, "LastFailureTime");
-			publication.insertStartTime = getOptionalTime(entry, "InsertStartTime");
+			long insertStart = getOptionalTime(entry, "InsertStartTime");
+			if(insertStart != NO_TIME)
+				publication.inFlight.put(publication.nextEdition, insertStart);
 			List<PublishedMessage> messages = new ArrayList<PublishedMessage>();
 			for(SimpleFieldSet message : getSubsets(entry, "Message")) {
 				messages.add(new PublishedMessage(getLong(message, "Number"),

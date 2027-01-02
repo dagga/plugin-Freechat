@@ -4,8 +4,10 @@
 package plugins.Freechat.engine;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -84,7 +86,8 @@ import plugins.Freechat.wot.WoTException;
  * messages which the next editions repeat are not shown again (section 4.3). The number is
  * passed to {@link StateStore#recordHighestMessageRead(String, String, long)} after the edition
  * which raised it was passed to {@link StateStore#recordMemberEdition}, at most once per
- * edition, and only when it grew: an edition which only repeats messages costs nothing.
+ * edition, and only when it grew: an edition which only repeats messages costs nothing. The
+ * editions skipped are not kept: a message which was still missing when the node stopped is lost.
  *
  * The store keeps too when a lookup from edition 0 found nothing. {@link #LOOKUP_REFRESH} is the
  * freshness bound of that time: a member never read in the room whose lookup found nothing less
@@ -93,20 +96,43 @@ import plugins.Freechat.wot.WoTException;
  * An older entry is ignored and the member looked up at once, since it may have published many
  * editions since.
  *
+ * <h3>Rounds of a present member</h3>
+ * A present member may insert several editions at the same time, which arrive in any order. So
+ * each round of requests asks for the edition awaited, and if it is not found, for the one after
+ * it too. This also makes ULPR offer both. An edition found is followed at once by a request of
+ * the next one; when the later one is found first, the one awaited is skipped. It may only be
+ * late: as long as a missing message number may be in it, it is requested again at the end of
+ * every round, newest first, for {@link #SKIPPED_RETRY}. This goes on at the rate of the room if
+ * the member leaves meanwhile, since its last messages may be there. An edition read after a later
+ * one counts for its messages and its topic, not for the presence nor for its {@code Seen}
+ * entries.
+ *
+ * An edition which cannot be read does not make the reader skip the ones before it. The next
+ * rounds look further ahead, past it, at most {@link #MAX_AHEAD} editions. This adds no
+ * request to a round, whatever the member publishes.
+ *
+ * A request which fails for a transient reason, such as an overloaded node, ends the round. The
+ * next one then comes after the delay of an active room, whatever the room, at most
+ * {@link #MAX_FAST_RETRIES} times until a round ends without such a failure: without it, a room
+ * which wakes up could wait 2 min.
+ *
  * <h3>Local checks</h3>
- * The network often brings an edition between two polls: fred's ULPR offers it after a request
- * which did not find it. So, between two polls of a present member, the reader looks for its next
- * edition in the datastore of the node every {@link #LOCAL_CHECK_MIN} to
- * {@link #LOCAL_CHECK_MAX}. This sends nothing to the network. An edition found so is read at
- * once, but the next poll stays where it was: it then requests the edition after it, as it would
- * have done after finding this one in the datastore itself.
+ * The network often brings an edition between two requests: fred's ULPR offers it after a request
+ * which did not find it. So the reader looks for the editions of the next round of a present
+ * member in the datastore of the node every {@link #LOCAL_CHECK_MIN} to {@link #LOCAL_CHECK_MAX},
+ * also while a request of the member runs, which may last a minute. It leaves out the edition
+ * which that request asks for: fred ends the request itself when it arrives. This sends nothing to
+ * the network. An edition found so is read at once, but the next poll stays where it was, and so
+ * does the request which runs. The requests after them ask for the editions which are then
+ * awaited.
  *
  * <h3>Lost editions</h3>
- * A lost edition must not hide a member (section 6, "Lost editions"). When a present member
- * published nothing for {@link #SILENCE_PROBE}, or when a request started by a {@code Seen}
- * entry finds nothing, the edition after the awaited one is requested once. When a member
- * expires, it is looked up from that edition. After a jump, the editions skipped are read newest
- * first, at most {@link #MAX_GAP_FILL}, while they are current and message numbers are missing.
+ * A lost edition must not hide a member (section 6, "Lost editions"). The rounds of a present
+ * member skip it, as above. When a request started by a {@code Seen} entry finds nothing, the
+ * edition after the awaited one is requested too, at most once per {@link #PROBE_MIN_GAP}. When a
+ * member expires, it is looked up from that edition. After a jump to the edition which a lookup
+ * found, the editions in between are read newest first, at once, at most {@link #MAX_GAP_FILL},
+ * while they are current and message numbers are missing.
  *
  * <h3>Threads</h3>
  * Every change of the state happens in a job of the {@link EngineExecutor}; the callbacks of
@@ -122,8 +148,12 @@ import plugins.Freechat.wot.WoTException;
  * move the polls already scheduled: the faster rate only starts with the next ones, so that the
  * requests do not follow the user's own action. A message received makes the polls of the
  * present members faster at once: every node of the room receives it at about the same time. A
- * local check sends nothing, and an edition which it finds starts no request: otherwise the
- * request of the next edition would tell the peers when this one arrived.
+ * local check sends nothing, and an edition which it finds neither starts nor moves a request:
+ * otherwise the time of a request would tell the peers when this edition arrived. There is one
+ * exception: when the awaited edition is found between two rounds and its message makes the room
+ * active, the polls of the present members become faster at once. An edition found during a
+ * request, or out of order, leaves this to the next message received otherwise. An edition found
+ * locally still changes which editions the next requests are for, and so the length of a round.
  */
 public final class RoomReader {
 
@@ -132,10 +162,10 @@ public final class RoomReader {
 	public static final long PRESENT_IDLE_MIN = TimeUnit.MINUTES.toMillis(1);
 	public static final long PRESENT_IDLE_MAX = TimeUnit.MINUTES.toMillis(2);
 
-	/** Between two polls of a present member, its next edition is looked for in the datastore
-	 *  after a delay drawn from this... */
+	/** The next editions of a present member are looked for in the datastore after a delay drawn
+	 *  from this... */
 	public static final long LOCAL_CHECK_MIN = TimeUnit.SECONDS.toMillis(3);
-	/** ...to this, inclusive, again and again until the next poll. */
+	/** ...to this, inclusive, again and again. */
 	public static final long LOCAL_CHECK_MAX = TimeUnit.SECONDS.toMillis(5);
 
 	public static final long KNOWN_INTERVAL = TimeUnit.MINUTES.toMillis(10);
@@ -158,9 +188,21 @@ public final class RoomReader {
 	 *  not make its author present, nor is the message shown (section 6, "Old editions"). */
 	public static final long MAX_AGE = TimeUnit.MINUTES.toMillis(25);
 
-	/** A present member which published nothing for this long, more than the 10 &plusmn; 1 min
-	 *  of its presence editions, may have lost an edition: the next one is probed. */
-	public static final long SILENCE_PROBE = TimeUnit.MINUTES.toMillis(12);
+	/** An edition which was skipped, since a later one was found first, is requested again in the
+	 *  rounds of this delay while message numbers are missing. An insert which failed is tried
+	 *  again for about as long. */
+	public static final long SKIPPED_RETRY = TimeUnit.MINUTES.toMillis(10);
+
+	/** At most this many skipped editions are requested again per member: the latest ones. */
+	public static final int MAX_SKIPPED = 8;
+
+	/** A round looks at most this many editions after the awaited one, past those which cannot be
+	 *  read. */
+	public static final int MAX_AHEAD = 8;
+
+	/** After a round of a present member which ended with a transient failure, the next one comes
+	 *  as soon as in an active room, at most this many times in a row. */
+	public static final int MAX_FAST_RETRIES = 3;
 
 	/** A request started by a Seen entry which finds nothing probes the next edition at most
 	 *  once per this delay. */
@@ -238,15 +280,17 @@ public final class RoomReader {
 		NEXT,
 		/** An edition skipped by a jump, read back. */
 		GAP,
-		/** The edition after the awaited one, in case that one is lost. */
-		PROBE
+		/** The edition after the awaited one, in case that one is late or lost. */
+		AHEAD,
+		/** An edition skipped by a round, requested again at the end of a round. */
+		SKIPPED
 	}
 
 	/** How an edition was found, which tells what to request after it. */
 	private enum Source {
 		/** By a request which goes forward: the next one is requested at once. */
 		FORWARD,
-		/** By reading back an edition skipped: the one before it may be requested. */
+		/** By reading back an edition skipped by a jump: the one before it may be requested. */
 		GAP,
 		/** In the datastore, before the next poll: nothing is requested until that poll. */
 		LOCAL
@@ -472,8 +516,11 @@ public final class RoomReader {
 		post(new Runnable() {
 			@Override public void run() {
 				ReaderRoom state = rooms.get(room);
-				if(state != null)
-					state.lastActivity = elapsed();
+				if(state == null)
+					return;
+				if(!isActive(state))
+					state.speedUpDue = false;
+				state.lastActivity = elapsed();
 			}
 		});
 	}
@@ -568,7 +615,8 @@ public final class RoomReader {
 			member = new ReaderMember(id);
 			KnownMember known = store.getKnownMember(room.name.toString(), id);
 			if(known != null) {
-				member.nextEdition = known.getLastEdition() + 1;
+				if(known.getLastEdition() <= EditionFetcher.MAX_EDITION)
+					member.nextEdition = known.getLastEdition() + 1;
 				member.lastActive = known.getLastReceivedTime();
 				member.lastLookupTime = now();
 				// The messages which its next editions repeat are not shown again.
@@ -607,6 +655,7 @@ public final class RoomReader {
 		member.removed = true;
 		member.cancelAll();
 		member.endGap();
+		member.forgetSkipped();
 		member.pendingSeen = null;
 		member.fromLookup = false;
 		if(member.present) {
@@ -824,6 +873,7 @@ public final class RoomReader {
 
 	private void schedulePoll(final ReaderRoom room, final ReaderMember member, long delay) {
 		member.cancelPoll();
+		member.skippedCursor = Long.MAX_VALUE; // The next poll starts a new round.
 		member.pollDue = elapsed() + delay;
 		member.pollTimer = later(new Runnable() {
 			@Override public void run() {
@@ -839,21 +889,22 @@ public final class RoomReader {
 		scheduleLocalCheck(room, member);
 	}
 
-	/** Whether the next edition of a member may be looked for in the datastore now: the member is
-	 *  present and waits for its next poll, which will request that edition. */
+	/** Whether the next editions of a member may be looked for in the datastore now: it is present,
+	 *  and waits for its next poll or for the result of a request of one of them. */
 	private boolean mayCheckLocally(ReaderMember member) {
-		return !terminated && !member.removed && member.present && member.pollTimer != null
-			&& member.nextEdition >= 0 && member.lookupFrom < 0
+		return !terminated && !member.removed && member.present && member.nextEdition >= 0
+			&& member.lookupFrom < 0 && (member.pollTimer != null
+				|| (member.requestedEdition >= 0 && !member.fromLookup && !member.hasGap()))
 			&& accepted.containsKey(member.id);
 	}
 
-	/** Plans the next look in the datastore, unless the next poll comes first. */
+	/** Plans the next look in the datastore, unless one is planned or runs already. */
 	private void scheduleLocalCheck(final ReaderRoom room, final ReaderMember member) {
-		member.cancelLocalCheck();
-		if(!mayCheckLocally(member))
+		if(!mayCheckLocally(member)) {
+			member.cancelLocalCheck();
 			return;
-		long delay = randomDelay(LOCAL_CHECK_MIN, LOCAL_CHECK_MAX);
-		if(elapsed() + delay >= member.pollDue)
+		}
+		if(member.localCheck != null || member.localCheckToken != null)
 			return;
 		member.localCheck = later(new Runnable() {
 			@Override public void run() {
@@ -864,22 +915,40 @@ public final class RoomReader {
 			@Override public String toString() {
 				return "Local check of " + member.id + " in #" + room.name;
 			}
-		}, delay);
+		}, randomDelay(LOCAL_CHECK_MIN, LOCAL_CHECK_MAX));
 	}
 
-	/** Looks for the next edition of a member in the datastore. The next poll does not move. */
+	/** Looks for the next editions of a member in the datastore, one after the other. No request
+	 *  starts nor moves. */
 	private void checkLocally(ReaderRoom room, ReaderMember member) {
 		member.cancelLocalCheck();
 		if(!mayCheckLocally(member))
 			return;
+		Deque<Long> editions = new ArrayDeque<Long>();
+		editions.add(member.nextEdition);
+		editions.add(member.editionAhead());
+		editions.addAll(member.wantedSkipped(elapsed()));
+		lookLocally(room, member, editions);
+	}
+
+	/** Looks for the first of the editions which may be there, or plans the next check. */
+	private void lookLocally(ReaderRoom room, ReaderMember member, Deque<Long> editions) {
+		while(!editions.isEmpty() && (editions.peekFirst() == member.requestedEdition
+				|| member.unreadable.contains(editions.peekFirst())))
+			editions.pollFirst();
+		if(editions.isEmpty()) {
+			scheduleLocalCheck(room, member);
+			return;
+		}
 		Object token = new Object();
 		member.localCheckToken = token;
 		try {
 			member.localCheck = fetcher.fetchLocally(requestURI(member), roomName(room),
-				member.nextEdition, new LocalCallback(room, member, token));
+				editions.pollFirst(), new LocalCallback(room, member, token, editions));
 		} catch(RuntimeException e) {
 			Logger.error(this, "Cannot look for " + member.id + " in #" + room.name, e);
 			member.cancelLocalCheck();
+			scheduleLocalCheck(room, member);
 		}
 	}
 
@@ -887,9 +956,20 @@ public final class RoomReader {
 		schedulePoll(room, member, pollInterval(room, member));
 	}
 
+	/** A request failed for a transient reason: a present member is not left for the long delay of
+	 *  an idle room, see the class. */
+	private void schedulePollAfterFailure(ReaderRoom room, ReaderMember member) {
+		member.failures++;
+		if(member.present && member.failures <= MAX_FAST_RETRIES)
+			schedulePoll(room, member, randomDelay(PRESENT_ACTIVE_MIN, PRESENT_ACTIVE_MAX));
+		else
+			scheduleNormalPoll(room, member);
+	}
+
 	/** The delay until the next poll of a member, after a request which found nothing new. */
 	private long pollInterval(ReaderRoom room, ReaderMember member) {
-		if(member.present) {
+		// A member who left may have messages in the editions skipped.
+		if(member.present || !member.wantedSkipped(elapsed()).isEmpty()) {
 			return isActive(room) ? randomDelay(PRESENT_ACTIVE_MIN, PRESENT_ACTIVE_MAX)
 				: randomDelay(PRESENT_IDLE_MIN, PRESENT_IDLE_MAX);
 		}
@@ -913,35 +993,43 @@ public final class RoomReader {
 	}
 
 	private void startLookup(final ReaderRoom room, final ReaderMember member, final long from) {
-		start(room, member, false, token -> lookup.lookUp(requestURI(member), roomName(room),
+		start(room, member, -1, false, token -> lookup.lookUp(requestURI(member), roomName(room),
 			from, LOOKUP_TIMEOUT, new LookupCallback(room, member, token, from)));
 	}
 
 	private void startFetch(final ReaderRoom room, final ReaderMember member,
 			final long edition, final Step step, boolean accelerated) {
-		start(room, member, accelerated, token -> fetcher.fetch(requestURI(member),
+		start(room, member, edition, accelerated, token -> fetcher.fetch(requestURI(member),
 			roomName(room), edition, new FetchCallback(room, member, token, step)));
 	}
 
-	/** Starts a request of a member, unless the reader is terminated. */
-	private void start(ReaderRoom room, ReaderMember member, boolean accelerated,
+	/**
+	 * Starts a request of a member, unless the reader is terminated.
+	 *
+	 * @param edition The edition requested, or -1 for a lookup.
+	 */
+	private void start(ReaderRoom room, ReaderMember member, long edition, boolean accelerated,
 			Function<Object, Cancellable> request) {
 		member.cancelPoll();
 		member.cancelRequest();
-		if(terminated || member.removed || !accepted.containsKey(member.id))
+		if(terminated || member.removed || !accepted.containsKey(member.id)) {
+			member.cancelLocalCheck();
 			return;
+		}
 		Object token = new Object();
 		member.requestToken = token;
+		member.requestedEdition = edition;
 		member.accelerated = accelerated;
 		member.lastRequestStart = elapsed();
 		try {
 			member.request = request.apply(token);
 		} catch(RuntimeException e) {
 			Logger.error(this, "Cannot request " + member.id + " in #" + room.name, e);
-			member.request = null;
-			member.requestToken = null;
+			member.cancelRequest();
 			scheduleNormalPoll(room, member);
+			return;
 		}
+		scheduleLocalCheck(room, member);
 	}
 
 	private FreenetURI requestURI(ReaderMember member) {
@@ -962,6 +1050,7 @@ public final class RoomReader {
 				boolean accelerated = member.accelerated;
 				member.request = null;
 				member.requestToken = null;
+				member.requestedEdition = -1;
 				member.accelerated = false;
 				job.apply(accelerated);
 			}
@@ -988,14 +1077,17 @@ public final class RoomReader {
 		@Override public void onFetched(final long edition, final byte[] data) {
 			onResult(member, token, accelerated -> {
 				networkAnswered();
-				if(step == Step.PROBE) {
-					// The awaited edition may be lost: read this one, then back.
-					member.gapLow = member.nextEdition;
-					member.gapHigh = edition - 1;
-					member.gapFills = 0;
-				}
-				onEditionFetched(room, member, edition, data,
-					step == Step.GAP ? Source.GAP : Source.FORWARD);
+				if(step == Step.GAP)
+					onEditionFetched(room, member, edition, data, Source.GAP);
+				else if(step == Step.SKIPPED) {
+					readSkipped(room, member, edition, data, true);
+					endRound(room, member);
+				} else if(edition < member.nextEdition) {
+					// A later one was found in the datastore meanwhile.
+					readSkipped(room, member, edition, data, true);
+					requestNext(room, member, false);
+				} else
+					onEditionFetched(room, member, edition, data, Source.FORWARD);
 				return null;
 			});
 		}
@@ -1006,8 +1098,10 @@ public final class RoomReader {
 				if(step == Step.GAP) {
 					member.gapHigh = edition - 1;
 					continueGap(room, member, true);
-				} else if(step == Step.PROBE)
-					scheduleNormalPoll(room, member);
+				} else if(step == Step.SKIPPED || edition > member.nextEdition)
+					endRound(room, member);
+				else if(edition < member.nextEdition)
+					requestNext(room, member, false); // Skipped meanwhile, by a local check.
 				else
 					onCaughtUp(room, member, accelerated);
 				return null;
@@ -1020,7 +1114,7 @@ public final class RoomReader {
 					// A collision cannot happen to a fetch: retried as a transient failure.
 					networkFailed(failure);
 					member.endGap();
-					scheduleNormalPoll(room, member);
+					schedulePollAfterFailure(room, member);
 					return null;
 				}
 				// Invalid or too large: the edition is dropped (section 6). The next one is not
@@ -1033,12 +1127,23 @@ public final class RoomReader {
 					continueGap(room, member, true);
 					return null;
 				}
-				member.nextEdition = Math.max(member.nextEdition, edition + 1);
+				dropUnreadable(member, edition);
 				member.endGap();
-				scheduleNormalPoll(room, member);
+				endRound(room, member);
 				return null;
 			});
 		}
+	}
+
+	/** An edition of a member which goes forward cannot be read. If it is the one awaited, the
+	 *  next one is awaited; a later one does not make the reader skip those before it. */
+	private static void dropUnreadable(ReaderMember member, long edition) {
+		if(edition == member.nextEdition)
+			member.advanceTo(edition + 1);
+		else if(edition > member.nextEdition)
+			member.unreadable.add(edition);
+		else
+			member.skipped.remove(edition);
 	}
 
 	/** The result of a look in the datastore. It tells nothing about the network. */
@@ -1046,11 +1151,14 @@ public final class RoomReader {
 		private final ReaderRoom room;
 		private final ReaderMember member;
 		private final Object token;
+		/** The editions to look for after this one. */
+		private final Deque<Long> others;
 
-		LocalCallback(ReaderRoom room, ReaderMember member, Object token) {
+		LocalCallback(ReaderRoom room, ReaderMember member, Object token, Deque<Long> others) {
 			this.room = room;
 			this.member = member;
 			this.token = token;
+			this.others = others;
 		}
 
 		private void onLocalResult(final Runnable job) {
@@ -1060,7 +1168,8 @@ public final class RoomReader {
 						return;
 					member.localCheck = null;
 					member.localCheckToken = null;
-					job.run();
+					if(mayCheckLocally(member))
+						job.run();
 				}
 
 				@Override public String toString() {
@@ -1071,21 +1180,25 @@ public final class RoomReader {
 
 		@Override public void onFetched(final long edition, final byte[] data) {
 			onLocalResult(() -> {
-				onEditionFetched(room, member, edition, data, Source.LOCAL);
-				// The edition after it may be there too.
+				if(edition >= member.nextEdition)
+					onEditionFetched(room, member, edition, data, Source.LOCAL);
+				else
+					readSkipped(room, member, edition, data, false);
+				// The editions after it may be there too.
 				checkLocally(room, member);
 			});
 		}
 
 		@Override public void onNotFound(long edition) {
-			onLocalResult(() -> scheduleLocalCheck(room, member));
+			onLocalResult(() -> lookLocally(room, member, others));
 		}
 
 		@Override public void onFailed(long edition, TransportFailure failure) {
 			onLocalResult(() -> {
-				// An edition which cannot be read is dropped by the next poll.
-				if(failure.getKind() != TransportFailure.Kind.FATAL)
-					scheduleLocalCheck(room, member);
+				// Left to the next request of this edition, which drops it.
+				if(failure.getKind() == TransportFailure.Kind.FATAL)
+					member.unreadable.add(edition);
+				lookLocally(room, member, others);
 			});
 		}
 	}
@@ -1137,7 +1250,7 @@ public final class RoomReader {
 			onResult(member, token, accelerated -> {
 				if(failure.getKind() != TransportFailure.Kind.FATAL) {
 					networkFailed(failure);
-					scheduleNormalPoll(room, member);
+					schedulePollAfterFailure(room, member);
 					return null;
 				}
 				// Retrying cannot help soon: no lookup before the next refresh.
@@ -1166,6 +1279,13 @@ public final class RoomReader {
 		private void found(long latestEdition) {
 			member.lastLookupTime = now();
 			member.lookupFrom = -1;
+			if(latestEdition > EditionFetcher.MAX_EDITION) {
+				// Nothing could follow it: as if nothing was found.
+				if(member.nextEdition < 0)
+					member.nextEdition = 0;
+				scheduleNormalPoll(room, member);
+				return;
+			}
 			long next = Math.max(0, member.nextEdition);
 			if(latestEdition < next) {
 				requestNext(room, member, false);
@@ -1176,7 +1296,7 @@ public final class RoomReader {
 				member.gapHigh = latestEdition - 1;
 				member.gapFills = 0;
 			}
-			member.nextEdition = latestEdition;
+			member.advanceTo(latestEdition);
 			member.fromLookup = true;
 			startFetch(room, member, latestEdition, Step.NEXT, false);
 		}
@@ -1184,8 +1304,8 @@ public final class RoomReader {
 
 	/**
 	 * The next edition of a member was not found: the reader caught up. It acts on the Seen
-	 * entries of the latest edition (section 6.1), and probes the edition after the awaited one
-	 * if that one may be lost.
+	 * entries of the latest edition (section 6.1), and looks ahead: always for a present member,
+	 * and sometimes after a Seen entry, see the class.
 	 */
 	private void onCaughtUp(ReaderRoom room, ReaderMember member, boolean accelerated) {
 		List<String> seen = member.pendingSeen;
@@ -1194,22 +1314,34 @@ public final class RoomReader {
 			onSeenList(room, seen);
 		if(member.removed || member.request != null)
 			return;
-		long now = elapsed();
-		boolean probe;
-		if(accelerated)
-			probe = member.probedAt == NONE || now - member.probedAt >= PROBE_MIN_GAP;
+		boolean ahead = member.present;
+		if(!ahead && accelerated) {
+			long now = elapsed();
+			ahead = member.probedAt == NONE || now - member.probedAt >= PROBE_MIN_GAP;
+			if(ahead)
+				member.probedAt = now;
+		}
+		if(ahead)
+			startFetch(room, member, member.editionAhead(), Step.AHEAD, false);
 		else
-			probe = member.present && member.lastNewEdition != NONE
-				&& now - member.lastNewEdition >= SILENCE_PROBE
-				&& (member.probedAt == NONE || member.probedAt < member.lastNewEdition);
-		if(probe) {
-			member.probedAt = now;
-			startFetch(room, member, member.nextEdition + 1, Step.PROBE, false);
-		} else
-			scheduleNormalPoll(room, member);
+			endRound(room, member);
 	}
 
-	/** Goes on reading back the editions skipped, or ends and goes forward. */
+	/** Nothing is left to find forward: requests each edition skipped once, if it may hold a
+	 *  missing message, then plans the next round. */
+	private void endRound(ReaderRoom room, ReaderMember member) {
+		for(long edition : member.wantedSkipped(elapsed())) {
+			if(edition < member.skippedCursor) {
+				member.skippedCursor = edition;
+				startFetch(room, member, edition, Step.SKIPPED, false);
+				return;
+			}
+		}
+		member.failures = 0;
+		scheduleNormalPoll(room, member);
+	}
+
+	/** Goes on reading back the editions skipped by a jump, or ends and goes forward. */
 	private void continueGap(ReaderRoom room, ReaderMember member, boolean lastWasCurrent) {
 		member.gapFills++;
 		if(member.hasGap() && member.gapFills < MAX_GAP_FILL && lastWasCurrent
@@ -1230,8 +1362,6 @@ public final class RoomReader {
 		long nowSeconds = TimeUnit.MILLISECONDS.toSeconds(now);
 		boolean fromLookup = member.fromLookup;
 		member.fromLookup = false;
-		if(!gap)
-			member.nextEdition = Math.max(member.nextEdition, number + 1);
 		Edition edition;
 		try {
 			edition = EditionDecoder.decode(data, room.name, nowSeconds);
@@ -1241,33 +1371,37 @@ public final class RoomReader {
 			if(gap) {
 				member.gapHigh = number - 1;
 				continueGap(room, member, true);
-			} else if(source != Source.LOCAL)
+				return;
+			}
+			boolean awaited = number == member.nextEdition;
+			dropUnreadable(member, number);
+			if(source == Source.LOCAL)
+				return;
+			if(awaited)
 				requestNext(room, member, false);
+			else
+				endRound(room, member);
 			return;
 		}
 		long oldest = nowSeconds - TimeUnit.MILLISECONDS.toSeconds(MAX_AGE);
 		boolean current = edition.getTime() >= oldest;
 		recordEdition(room, member, number, edition, now);
 		if(gap) {
-			// An older edition: its messages, and its topic if it is newer than the one known.
-			if(edition.getTopic() != null)
-				receiveTopic(room, member, number, edition.getTopic());
-			member.lowestEdition = Math.min(member.lowestEdition, number);
-			receiveMessages(room, member, edition, oldest, now);
-			recordHighestRead(room, member);
+			receiveContent(room, member, number, edition, oldest, now, true);
 			member.gapHigh = number - 1;
 			continueGap(room, member, current);
 			return;
 		}
 
-		member.lastNewEdition = elapsed();
+		// See "Anonymity" in the class for the one local find which makes the polls faster.
+		boolean mayMovePolls = source != Source.LOCAL
+			|| (number == member.nextEdition && member.request == null);
+		// More than one only after a look ahead: the editions in between may be late.
+		member.skip(number, elapsed() + SKIPPED_RETRY);
+		member.advanceTo(number + 1);
 		if(current && edition.getPresence() == Presence.HERE)
 			markPresent(room, member, edition, now);
-		if(edition.getTopic() != null)
-			receiveTopic(room, member, number, edition.getTopic());
-		member.lowestEdition = Math.min(member.lowestEdition, number);
-		receiveMessages(room, member, edition, oldest, now);
-		recordHighestRead(room, member);
+		receiveContent(room, member, number, edition, oldest, now, mayMovePolls);
 		if(edition.getPresence() == Presence.LEAVING && member.present) {
 			member.present = false;
 			member.cancelExpiry();
@@ -1281,7 +1415,7 @@ public final class RoomReader {
 			member.lookupFrom = member.nextEdition;
 		}
 		if(source == Source.LOCAL)
-			return; // The next poll goes on, when it is due.
+			return; // The next poll, or the request which runs, goes on.
 		if(member.hasGap()) {
 			if(current && !member.missing.isEmpty()) {
 				startFetch(room, member, member.gapHigh, Step.GAP, false);
@@ -1290,6 +1424,42 @@ public final class RoomReader {
 			member.endGap();
 		}
 		requestNext(room, member, false);
+	}
+
+	/** Reads an edition found after a later one, unless it was read already. Its presence and its
+	 *  Seen entries are out of date. */
+	private void readSkipped(ReaderRoom room, ReaderMember member, long number, byte[] data,
+			boolean mayMovePolls) {
+		if(member.skipped.remove(number) == null)
+			return;
+		long now = now();
+		long nowSeconds = TimeUnit.MILLISECONDS.toSeconds(now);
+		Edition edition;
+		try {
+			edition = EditionDecoder.decode(data, room.name, nowSeconds);
+		} catch(InvalidEditionException e) {
+			Logger.normal(this, "Dropped edition " + number + " of " + member.id + " in #"
+				+ room.name + ": " + e.getMessage());
+			return;
+		}
+		recordEdition(room, member, number, edition, now);
+		receiveContent(room, member, number, edition,
+			nowSeconds - TimeUnit.MILLISECONDS.toSeconds(MAX_AGE), now, mayMovePolls);
+	}
+
+	/** The topic of an edition, if it is newer than the one known, and its messages.
+	 *
+	 *  @param mayMovePolls See {@link #receiveMessages}. */
+	private void receiveContent(ReaderRoom room, ReaderMember member, long number,
+			Edition edition, long oldest, long now, boolean mayMovePolls) {
+		if(edition.getTopic() != null)
+			receiveTopic(room, member, number, edition.getTopic());
+		member.lowestEdition = Math.min(member.lowestEdition, number);
+		List<Message> messages = edition.getMessages();
+		if(!messages.isEmpty())
+			member.narrowSkipped(number, messages.get(0).getNumber());
+		receiveMessages(room, member, edition, oldest, now, mayMovePolls);
+		recordHighestRead(room, member);
 	}
 
 	/**
@@ -1416,19 +1586,25 @@ public final class RoomReader {
 		}
 	}
 
-	/** Shows the new messages, which are neither repeated nor old (section 6). */
+	/** Shows the new messages, which are neither repeated nor old (section 6).
+	 *
+	 *  @param mayMovePolls Whether the polls may become faster at once if the room becomes
+	 *  		active, rather than at the next message for which they may. */
 	private void receiveMessages(ReaderRoom room, ReaderMember member, Edition edition,
-			long oldest, long now) {
+			long oldest, long now, boolean mayMovePolls) {
 		boolean ignored = store.isIgnored(member.id);
 		for(Message message : edition.getMessages()) {
 			if(!member.takeNumber(message.getNumber()))
 				continue; // Repeated (section 4.3), or a number which went back.
 			if(message.getTime() < oldest)
 				continue;
-			boolean wasActive = isActive(room);
+			if(!isActive(room))
+				room.speedUpDue = true;
 			room.lastActivity = elapsed();
-			if(!wasActive)
+			if(room.speedUpDue && mayMovePolls) {
+				room.speedUpDue = false;
 				speedUp(room);
+			}
 			if(ignored)
 				continue;
 			IncomingMessage incoming = new IncomingMessage(room.name, member.id, message, now,

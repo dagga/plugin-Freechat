@@ -3,8 +3,10 @@
  * http://www.gnu.org/ for further details of the GPL. */
 package freechat.measure;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
+import java.util.TreeMap;
 import java.util.TreeSet;
 
 import freenet.keys.FreenetURI;
@@ -18,19 +20,37 @@ import plugins.Freechat.transport.Cancellable;
 import plugins.Freechat.transport.RoomKeys;
 
 /**
- * The reader's view of one member, as {@code RoomReader} follows a present member: one request at a
- * time, of the next edition, then at once of the one after it if it was found, else after the
- * delay of the room. Without what does not matter here: arrivals, expiry, lookups, topics.
+ * The reader's view of one member, as {@code RoomReader} follows a present member, one request at a
+ * time. A round requests the awaited edition, and the one after it at once if it was found. If it
+ * was not, the round requests the edition after it, which may have overtaken it, then the editions
+ * skipped so which may hold a missing message. The next round comes after the delay of the room.
+ * Without what does not matter here: arrivals, expiry, lookups, topics.
  */
 final class Follower {
 
 	/** What the members of a room share. */
 	static final class Room {
 		private long lastMessage = Long.MIN_VALUE;
+		/** Whether the room became active without making the rounds faster yet. */
+		private boolean speedUpDue = false;
 		private final List<Follower> followers;
 
 		Room(List<Follower> followers) {
 			this.followers = followers;
+		}
+	}
+
+	/** An edition skipped since a later one was found first, as in {@code ReaderMember}. */
+	private static final class Skipped {
+		final long giveUpTime;
+		/** Its new messages have numbers between these two, exclusive: the highest one read before
+		 *  it was skipped, and the lowest one of an edition after it. */
+		final long above;
+		long below = Long.MAX_VALUE;
+
+		Skipped(long giveUpTime, long above) {
+			this.giveUpTime = giveUpTime;
+			this.above = above;
 		}
 	}
 
@@ -53,9 +73,17 @@ final class Follower {
 	private long lastEditionTime;
 	private boolean probed = false;
 
-	/** The editions which were skipped, read back newest first in a round if a message is missing.
-	 *  As in the plugin, each one is requested once only. */
-	private final TreeSet<Long> skipped = new TreeSet<Long>();
+	/** The editions which were skipped. They are read back newest first: at the end of every round
+	 *  if they may hold a missing message or, without {@link Settings#fixes}, at the start of a
+	 *  round if any message is missing, and once only. */
+	private final TreeMap<Long, Skipped> skipped = new TreeMap<Long, Skipped>();
+	/** The skipped editions from this one on were requested in this round. */
+	private long skippedDone = Long.MAX_VALUE;
+
+	/** The edition which a request is fetching, or -1. */
+	private long requested = -1;
+	/** The rounds in a row which ended with a failure, rather than with nothing new. */
+	private int failedRounds = 0;
 
 	private Cancellable timer;
 	private long timerDue;
@@ -103,26 +131,37 @@ final class Follower {
 			return;
 		if(timer != null)
 			timer.cancel();
+		skippedDone = Long.MAX_VALUE;
 		timerDue = now() + delay;
 		timer = executor.schedule(new Runnable() {
 			@Override public void run() {
 				timer = null;
-				continueReading();
+				if(settings.fixes)
+					fetch(nextEdition, "next");
+				else
+					continueReading();
 			}
 		}, delay);
 		scheduleLocalCheck();
 	}
 
-	/** As the plugin: looks for the awaited edition in the datastore until the next round. */
+	/**
+	 * Plans the next look in the datastore. With {@link Settings#fixes}, the looks go on for as long
+	 * as the run, else until the next round.
+	 */
 	private void scheduleLocalCheck() {
-		if(localTimer != null)
+		if(settings.fixes) {
+			if(localTimer != null)
+				return;
+		} else if(localTimer != null) {
 			localTimer.cancel();
-		localTimer = null;
-		if(stopped || !settings.localChecks || localRunning || timer == null)
+			localTimer = null;
+		}
+		if(stopped || !settings.localChecks || localRunning || !mayLookLocally())
 			return;
 		long delay =
 			Settings.between(localRandom, settings.minLocalCheck, settings.maxLocalCheck);
-		if(now() + delay >= timerDue)
+		if(!settings.fixes && now() + delay >= timerDue)
 			return;
 		localTimer = executor.schedule(new Runnable() {
 			@Override public void run() {
@@ -132,18 +171,41 @@ final class Follower {
 		}, delay);
 	}
 
-	private void checkLocally() {
-		if(stopped || localRunning || timer == null)
-			return;
-		lookLocally(nextEdition, nextEdition);
+	private boolean mayLookLocally() {
+		return settings.fixes || timer != null;
 	}
 
 	/**
-	 * Looks for an edition: the awaited one, then the one after it if the rounds request it too.
-	 * Without these requests it would be useless: ULPR only brings what was requested.
+	 * Looks for the awaited edition, then for the one after it if the rounds request it too:
+	 * without these requests it would be useless, since ULPR only brings what was requested. Then
+	 * for the skipped ones which may hold a missing message. A request which runs finds its own
+	 * edition as soon as it arrives.
 	 */
-	private void lookLocally(final long edition, final long awaited) {
+	private void checkLocally() {
+		if(stopped || localRunning || !mayLookLocally())
+			return;
+		if(localTimer != null) {
+			localTimer.cancel();
+			localTimer = null;
+		}
+		List<Long> editions = new ArrayList<Long>();
+		editions.add(nextEdition);
+		if(settings.lookAhead)
+			editions.add(nextEdition + 1);
+		if(settings.fixes)
+			editions.addAll(wantedSkipped());
+		lookLocally(editions);
+	}
+
+	private void lookLocally(final List<Long> editions) {
+		while(!editions.isEmpty() && editions.get(0) == requested)
+			editions.remove(0);
+		if(editions.isEmpty()) {
+			scheduleLocalCheck();
+			return;
+		}
 		localRunning = true;
+		final long edition = editions.remove(0);
 		String uri = RoomKeys.editionRequestURI(requestURI, roomName.toString(), edition)
 			.toString();
 		final long start = now();
@@ -153,21 +215,36 @@ final class Follower {
 				if(stopped)
 					return;
 				recorder.localCheckEnded(name, edition, start, now(), outcome.code);
-				if(timer == null)
+				if(!mayLookLocally())
 					return; // A round runs: it requests this edition.
-				if(awaited != nextEdition)
-					scheduleLocalCheck();
-				else if(outcome.isSuccess()) {
-					// The next round stays where it was, and requests the edition after this one.
-					advanceTo(edition);
-					read(edition, outcome.data);
-					checkLocally();
-				} else if(settings.lookAhead && edition == awaited)
-					lookLocally(edition + 1, awaited);
-				else
-					scheduleLocalCheck();
+				if(!outcome.isSuccess() || !isWanted(edition)) {
+					lookLocally(editions);
+					return;
+				}
+				// The rounds do not move, but for the awaited edition found between two of them.
+				accept(edition, outcome.data,
+					!settings.fixes || (edition == nextEdition && requested < 0));
+				checkLocally();
 			}
 		});
+	}
+
+	/** Whether an edition was not read yet, nor given up. */
+	private boolean isWanted(long edition) {
+		return edition >= nextEdition || skipped.containsKey(edition);
+	}
+
+	/**
+	 * Reads an edition which was not read yet, in order or not.
+	 *
+	 * @param mayMoveRounds Whether its messages may make the rounds faster at once.
+	 */
+	private void accept(long edition, byte[] data, boolean mayMoveRounds) {
+		if(edition < nextEdition)
+			skipped.remove(edition);
+		else
+			advanceTo(edition);
+		read(edition, data, mayMoveRounds);
 	}
 
 	private void scheduleNextRound() {
@@ -178,7 +255,7 @@ final class Follower {
 
 	/** A message made the room active: the rounds of all its members become faster at once. */
 	private void onRoomActive() {
-		if(timer == null)
+		if(timer == null || (settings.fixes && timerDue <= now() + settings.maxActivePoll))
 			return;
 		long delay = Settings.between(random, settings.minActivePoll, settings.maxActivePoll);
 		if(now() + delay < timerDue)
@@ -191,38 +268,93 @@ final class Follower {
 		String uri = RoomKeys.editionRequestURI(requestURI, roomName.toString(), edition)
 			.toString();
 		final long start = now();
+		requested = edition;
 		recorder.requestStarted(name, start);
+		if(settings.fixes)
+			scheduleLocalCheck();
 		transport.fetch(uri, Transport.FetchKind.EDITION, new Transport.Callback() {
 			@Override public void onDone(Transport.Outcome outcome) {
 				if(stopped)
 					return;
+				requested = -1;
 				recorder.requestEnded(name, edition, kind, start, now(), outcome.code);
-				if(kind.equals("gap"))
-					onGapFetched(edition, outcome);
-				else if(outcome.isSuccess())
-					onFound(edition, outcome.data);
-				else
-					onNotFound(kind, outcome);
+				onRequestEnded(kind, edition, outcome);
 			}
 		});
 	}
 
-	private void onNotFound(String kind, Transport.Outcome outcome) {
+	/** Goes on with the round. Meanwhile, a look in the datastore may have found any edition: only
+	 *  the number of the one requested counts, not why it was requested. */
+	private void onRequestEnded(String kind, long edition, Transport.Outcome outcome) {
+		if(outcome.isSuccess()) {
+			if(isWanted(edition) || !settings.fixes)
+				accept(edition, outcome.data, true);
+			if(settings.fixes && kind.equals("gap"))
+				endRound();
+			else
+				continueReading();
+			return;
+		}
 		boolean absent = outcome.code == Transport.Outcome.GET_DATA_NOT_FOUND
 			|| outcome.code == Transport.Outcome.GET_RECENTLY_FAILED;
-		boolean probe = kind.equals("next") && absent && (settings.lookAhead
-			|| (!probed && now() - lastEditionTime >= settings.silenceProbe));
-		if(probe) {
+		if(!settings.fixes && kind.equals("gap"))
+			continueReading();
+		else if(!absent)
+			onRoundFailed();
+		else if(kind.equals("gap") || edition > nextEdition)
+			endRound();
+		else if(edition < nextEdition)
+			fetch(nextEdition, "next");
+		else if(settings.lookAhead
+				|| (!probed && now() - lastEditionTime >= settings.silenceProbe)) {
 			probed = true;
 			fetch(nextEdition + 1, "probe");
 		} else
+			endRound();
+	}
+
+	/** The node was overloaded, for example: that says nothing about the edition. */
+	private void onRoundFailed() {
+		failedRounds++;
+		if(settings.fixes && failedRounds <= settings.maxQuickRetries)
+			schedule(Settings.between(random, settings.minActivePoll, settings.maxActivePoll));
+		else
 			scheduleNextRound();
 	}
 
-	private void onFound(long edition, byte[] data) {
-		advanceTo(edition);
-		read(edition, data);
-		continueReading();
+	/** Nothing new is left to find: requests each skipped edition which may hold a missing message
+	 *  once, then waits. Only a round which comes to its end forgets the failures before it. */
+	private void endRound() {
+		if(settings.fixes) {
+			for(long edition : wantedSkipped()) {
+				if(edition < skippedDone) {
+					skippedDone = edition;
+					fetch(edition, "gap");
+					return;
+				}
+			}
+		}
+		failedRounds = 0;
+		scheduleNextRound();
+	}
+
+	/** The skipped editions which may hold a missing message, newest first. Forgets those given up
+	 *  and those which cannot hold one any more, but the one being requested stays until its
+	 *  answer. */
+	private List<Long> wantedSkipped() {
+		List<Long> wanted = new ArrayList<Long>();
+		for(long number : new ArrayList<Long>(skipped.descendingKeySet())) {
+			Skipped edition = skipped.get(number);
+			Long message = missing.higher(edition.above);
+			boolean mayHold = message != null && message < edition.below;
+			boolean givenUp = edition.giveUpTime <= now();
+			if(mayHold && !givenUp)
+				wanted.add(number);
+			// Without a later edition with messages, one may turn out to be missing.
+			else if((givenUp || edition.below != Long.MAX_VALUE) && number != requested)
+				skipped.remove(number);
+		}
+		return wanted;
 	}
 
 	/** This edition was found: the one after it is awaited now. */
@@ -230,33 +362,38 @@ final class Follower {
 		lastEditionTime = now();
 		probed = false;
 		for(long n = nextEdition; n < edition; n++)
-			skipped.add(n);
+			skipped.put(n, new Skipped(now() + settings.skippedRetry, highestMessage));
+		while(settings.fixes && skipped.size() > settings.maxSkipped) {
+			long first = skipped.firstKey();
+			skipped.remove(first == requested ? skipped.higherKey(first) : first);
+		}
 		nextEdition = edition + 1;
 	}
 
-	private void onGapFetched(long edition, Transport.Outcome outcome) {
-		if(outcome.isSuccess())
-			read(edition, outcome.data);
-		continueReading();
-	}
-
-	/** Reads back the editions skipped while messages are missing, then goes forward. */
+	/** Goes forward. Without the fixes, first reads back the skipped editions, each one once. */
 	private void continueReading() {
-		if(!missing.isEmpty() && !skipped.isEmpty())
-			fetch(skipped.pollLast(), "gap");
+		if(!settings.fixes && !missing.isEmpty() && !skipped.isEmpty())
+			fetch(skipped.pollLastEntry().getKey(), "gap");
 		else {
-			skipped.clear();
+			if(!settings.fixes)
+				skipped.clear();
 			fetch(nextEdition, "next");
 		}
 	}
 
-	private void read(long number, byte[] data) {
+	private void read(long number, byte[] data, boolean mayMoveRounds) {
 		Edition edition;
 		try {
 			edition = EditionDecoder.decode(data, roomName, now() / 1000);
 		} catch(InvalidEditionException e) {
 			// Impossible with keys which only this program knows.
 			throw new IllegalStateException("Edition " + number + " of " + name, e);
+		}
+		if(!edition.getMessages().isEmpty()) {
+			// What the skipped editions before it held first has lower numbers.
+			long lowest = edition.getMessages().get(0).getNumber();
+			for(Skipped before : skipped.headMap(number).values())
+				before.below = Math.min(before.below, lowest);
 		}
 		boolean isNew = false;
 		for(Message message : edition.getMessages()) {
@@ -271,11 +408,14 @@ final class Follower {
 			recorder.received(name, n, number, now());
 		}
 		if(isNew) {
-			boolean wasActive = isRoomActive();
+			if(!isRoomActive())
+				room.speedUpDue = true;
 			room.lastMessage = now();
-			if(!wasActive)
-				for(Follower follower : room.followers)
-					follower.onRoomActive();
+			if(!room.speedUpDue || !mayMoveRounds)
+				return;
+			room.speedUpDue = false;
+			for(Follower follower : room.followers)
+				follower.onRoomActive();
 		}
 	}
 

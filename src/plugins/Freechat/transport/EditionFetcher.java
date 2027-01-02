@@ -10,10 +10,9 @@ import freenet.keys.FreenetURI;
  *
  * A request tries the network once and fails at once if the edition does not exist yet. It leaves
  * ULPR entries on its path, which offer the edition to the node as soon as it is inserted: the
- * room engine requests the next edition of each member again every 20 s to 2 min. Between two
- * requests, it looks for the offered edition in the datastore of the node, see
- * {@link #fetchLocally}. Freechat does not rely on fred's background
- * polling of USKs, which waits 30 min and more between rounds.
+ * room engine requests the next editions of each member again every 20 s to 2 min. Meanwhile, it
+ * looks for the offered editions in the datastore of the node, see {@link #fetchLocally}. Freechat
+ * does not rely on fred's background polling of USKs, which waits 30 min and more between rounds.
  */
 public interface EditionFetcher {
 
@@ -22,6 +21,11 @@ public interface EditionFetcher {
 	 * one fails with {@link TransportFailure.Kind#FATAL}, before it is decompressed further.
 	 */
 	int MAX_EDITION_SIZE = EditionInserter.MAX_EDITION_SIZE;
+
+	/** The latest edition accepted from a date hint or a lookup. An honest member never comes near
+	 *  it. Without it, a member could publish edition 2^63 - 1, and the one after it would be a
+	 *  negative number. */
+	long MAX_EDITION = 1L << 62;
 
 	/**
 	 * Starts the request of an edition. Returns at once: the result is given to the callback.

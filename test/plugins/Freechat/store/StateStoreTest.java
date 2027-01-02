@@ -152,7 +152,7 @@ public final class StateStoreTest {
 		List<PublishedMessage> messages = Arrays.asList(
 			new PublishedMessage(0, T0, "hello", false),
 			new PublishedMessage(1, T0 + MINUTE, "waves", true));
-		assertEquals(0, store.beginInsert(ALICE, ROOM, T0 + MINUTE));
+		assertEquals(0, store.beginInsert(ALICE, ROOM, StateStore.NEW_EDITION, T0 + MINUTE));
 		store.recordEditionInserted(ALICE, ROOM, 0, T0 + MINUTE, messages);
 		store.recordMemberEdition(ROOM, BOB, 7, T0 + 2 * MINUTE);
 		store.recordMemberEdition(OTHER_ROOM, CAROL, 3, T0);
@@ -241,7 +241,7 @@ public final class StateStoreTest {
 			// Expected.
 		}
 		try {
-			store.beginInsert(ALICE, ROOM, seconds);
+			store.beginInsert(ALICE, ROOM, StateStore.NEW_EDITION, seconds);
 			fail();
 		} catch(IllegalArgumentException e) {
 			// Expected.
@@ -311,7 +311,7 @@ public final class StateStoreTest {
 		StateStore reloaded = open();
 		assertEquals(12, reloaded.getNextEdition(ALICE, ROOM));
 		assertEquals(41, reloaded.getNextMessageNumber(ALICE, ROOM));
-		assertEquals(12, reloaded.beginInsert(ALICE, ROOM, T0));
+		assertEquals(12, reloaded.beginInsert(ALICE, ROOM, StateStore.NEW_EDITION, T0));
 		// A lookup which found nothing still creates the record.
 		assertTrue(reloaded.raiseCounters(ALICE, OTHER_ROOM, 0, 0));
 		assertTrue(open().hasPublicationRecord(ALICE, OTHER_ROOM));
@@ -581,7 +581,7 @@ public final class StateStoreTest {
 			// Expected: the temporary file cannot be created.
 		}
 		try {
-			store.beginInsert(ALICE, ROOM, T0);
+			store.beginInsert(ALICE, ROOM, StateStore.NEW_EDITION, T0);
 			fail();
 		} catch(IOException e) {
 			// Expected.
@@ -817,7 +817,7 @@ public final class StateStoreTest {
 		assertRefused(store, ALICE);
 		store.switchIdentity(ALICE, new Random());
 		assertRefused(store, BOB);
-		store.beginInsert(ALICE, ROOM, T0);
+		store.beginInsert(ALICE, ROOM, StateStore.NEW_EDITION, T0);
 		store.recordEditionInserted(ALICE, ROOM, 0, T0, NONE);
 		store.switchIdentity(BOB, new Random());
 		// During the switch, neither the previous identity nor the target may publish.
@@ -837,7 +837,7 @@ public final class StateStoreTest {
 			// Expected.
 		}
 		try {
-			store.beginInsert(identity, ROOM, T0);
+			store.beginInsert(identity, ROOM, StateStore.NEW_EDITION, T0);
 			fail();
 		} catch(IllegalStateException e) {
 			// Expected.
@@ -845,23 +845,72 @@ public final class StateStoreTest {
 	}
 
 	@Test
-	public void testOneInsertInFlightPerRoom() throws IOException {
+	public void testSeveralInsertsInFlightEndInAnyOrder() throws IOException {
 		StateStore store = openAsAlice();
-		assertEquals(0, store.beginInsert(ALICE, ROOM, T0));
-		assertTrue(store.isInsertInFlight(ALICE, ROOM));
+		assertEquals(0, store.beginInsert(ALICE, ROOM, StateStore.NEW_EDITION, T0));
+		assertEquals(1, store.beginInsert(ALICE, ROOM, StateStore.NEW_EDITION, T0));
+		assertEquals(2, store.beginInsert(ALICE, ROOM, StateStore.NEW_EDITION, T0));
+		assertEquals(0, store.beginInsert(ALICE, OTHER_ROOM, StateStore.NEW_EDITION, T0));
 		try {
-			store.beginInsert(ALICE, ROOM, T0);
+			store.beginInsert(ALICE, ROOM, 1, T0);
 			fail();
 		} catch(IllegalStateException e) {
-			// Expected.
+			// Expected: this edition is in flight.
 		}
-		assertEquals(0, store.beginInsert(ALICE, OTHER_ROOM, T0));
-		store.recordInsertFailed(ALICE, ROOM, T0 + MINUTE);
+		store.recordEditionInserted(ALICE, ROOM, 1, T0 + MINUTE,
+			Arrays.asList(new PublishedMessage(1, T0, "later", false)));
+		assertEquals(2, store.getNextEdition(ALICE, ROOM));
+		store.recordInsertFailed(ALICE, ROOM, 2, T0 + MINUTE);
+		assertTrue(store.isInsertInFlight(ALICE, ROOM));
+		store.recordInsertFailed(ALICE, ROOM, 0, T0 + MINUTE);
 		assertFalse(store.isInsertInFlight(ALICE, ROOM));
-		// The edition number was not used up.
-		assertEquals(0, store.beginInsert(ALICE, ROOM, T0 + MINUTE));
-		store.recordEditionInserted(ALICE, ROOM, 0, T0 + 2 * MINUTE, NONE);
-		assertEquals(1, store.beginInsert(ALICE, ROOM, T0 + 3 * MINUTE));
+		// A failed edition is inserted again at its number, before a later one which ended.
+		assertEquals(0, store.beginInsert(ALICE, ROOM, 0, T0 + 2 * MINUTE));
+		assertEquals(2, store.beginInsert(ALICE, ROOM, 2, T0 + 2 * MINUTE));
+		store.recordEditionInserted(ALICE, ROOM, 0, T0 + 3 * MINUTE,
+			Arrays.asList(new PublishedMessage(0, T0, "earlier", false)));
+		assertEquals(2, store.getNextEdition(ALICE, ROOM));
+		assertEquals("earlier", store.getLastMessages(ALICE, ROOM).get(0).getText());
+		assertEquals("later", store.getLastMessages(ALICE, ROOM).get(1).getText());
+		store.recordEditionInserted(ALICE, ROOM, 2, T0 + 3 * MINUTE, NONE);
+		assertEquals(3, store.beginInsert(ALICE, ROOM, StateStore.NEW_EDITION, T0 + 4 * MINUTE));
+	}
+
+	/** After a stop with several inserts in flight, a later edition may exist, but one insert alone
+	 *  only leaves the next edition in doubt. */
+	@Test
+	public void testLaterEditionMayExistAfterACrash() throws IOException {
+		StateStore store = openAsAlice();
+		store.beginInsert(ALICE, ROOM, StateStore.NEW_EDITION, T0);
+		assertFalse(store.mayHaveLaterEdition(ALICE, ROOM));
+		store.beginInsert(ALICE, ROOM, StateStore.NEW_EDITION, T0);
+		StateStore reloaded = open();
+		assertEquals(0, reloaded.getNextEdition(ALICE, ROOM));
+		assertTrue(reloaded.mayHaveLaterEdition(ALICE, ROOM));
+		reloaded.raiseCounters(ALICE, ROOM, 2, 0);
+		assertFalse(reloaded.mayHaveLaterEdition(ALICE, ROOM));
+	}
+
+	@Test
+	public void testNumberOfTheLastFailedInsertIsUsedAgain() throws IOException {
+		StateStore store = openAsAlice();
+		assertEquals(0, store.beginInsert(ALICE, ROOM, StateStore.NEW_EDITION, T0));
+		store.recordInsertFailed(ALICE, ROOM, 0, T0 + MINUTE);
+		assertEquals(0, store.beginInsert(ALICE, ROOM, StateStore.NEW_EDITION, T0 + MINUTE));
+	}
+
+	/** The switch waits for all of them, and a crash ends them all. */
+	@Test
+	public void testSwitchWaitsForEveryInsertInFlight() throws IOException {
+		StateStore store = openAsAlice();
+		store.beginInsert(ALICE, ROOM, StateStore.NEW_EDITION, T0);
+		store.beginInsert(ALICE, ROOM, StateStore.NEW_EDITION, T0 + MINUTE);
+		store.switchIdentity(BOB, fixedRandom(0));
+		store.recordEditionInserted(ALICE, ROOM, 1, T0 + 2 * MINUTE, NONE);
+		assertFalse(store.completeSwitchIfDue(T0 + 60 * MINUTE));
+		store.recordInsertFailed(ALICE, ROOM, 0, T0 + 3 * MINUTE);
+		assertFalse(store.completeSwitchIfDue(T0 + 3 * MINUTE + StateStore.MEMBER_EXPIRY - 1));
+		assertTrue(store.completeSwitchIfDue(T0 + 3 * MINUTE + StateStore.MEMBER_EXPIRY));
 	}
 
 	@Test
@@ -903,7 +952,7 @@ public final class StateStoreTest {
 	@Test
 	public void testSwitchWaitsForAnInsertInFlight() throws IOException {
 		StateStore store = openAsAlice();
-		store.beginInsert(ALICE, ROOM, T0);
+		store.beginInsert(ALICE, ROOM, StateStore.NEW_EDITION, T0);
 		int delay = 1000;
 		PendingSwitch pending = store.switchIdentity(BOB, fixedRandom(delay));
 		assertEquals(new PendingSwitch(ALICE, BOB, T0 + StateStore.MEMBER_EXPIRY + delay),
@@ -924,9 +973,9 @@ public final class StateStoreTest {
 	public void testFailedInsertPostponesTheSwitch() throws IOException {
 		StateStore store = openAsAlice();
 		store.recordEditionInserted(ALICE, ROOM, 0, T0, NONE);
-		store.beginInsert(ALICE, ROOM, T0 + MINUTE);
+		store.beginInsert(ALICE, ROOM, StateStore.NEW_EDITION, T0 + MINUTE);
 		store.switchIdentity(BOB, fixedRandom(0));
-		store.recordInsertFailed(ALICE, ROOM, T0 + 4 * MINUTE);
+		store.recordInsertFailed(ALICE, ROOM, 1, T0 + 4 * MINUTE);
 		long earliest = T0 + 4 * MINUTE + StateStore.MEMBER_EXPIRY;
 		assertEquals(earliest, store.getPendingSwitch().getEarliestPublishTime());
 		assertTrue(store.completeSwitchIfDue(earliest));
@@ -938,7 +987,7 @@ public final class StateStoreTest {
 	public void testInsertInFlightAtACrashIsEndedAtLoading() throws IOException {
 		StateStore store = openAsAlice();
 		store.recordEditionInserted(ALICE, ROOM, 0, T0, NONE);
-		store.beginInsert(ALICE, ROOM, T0 + MINUTE);
+		store.beginInsert(ALICE, ROOM, StateStore.NEW_EDITION, T0 + MINUTE);
 		store.switchIdentity(BOB, fixedRandom(0));
 
 		long restart = T0 + 10 * MINUTE;
@@ -998,7 +1047,7 @@ public final class StateStoreTest {
 		assertEquals(first, store.switchIdentity(BOB, noRandom()));
 
 		assertNull(store.switchIdentity(ALICE, noRandom()));
-		store.beginInsert(ALICE, ROOM, T0 + MINUTE);
+		store.beginInsert(ALICE, ROOM, StateStore.NEW_EDITION, T0 + MINUTE);
 		store.recordEditionInserted(ALICE, ROOM, 1, T0 + MINUTE, NONE);
 		assertEquals(new PendingSwitch(ALICE, BOB, T0 + MINUTE + StateStore.MEMBER_EXPIRY + 7),
 			store.switchIdentity(BOB, fixedRandom(7)));
@@ -1368,7 +1417,7 @@ public final class StateStoreTest {
 	public void testFileFormatIsReadable() throws IOException {
 		StateStore store = openAsAlice();
 		store.joinRoom(ROOM);
-		store.beginInsert(ALICE, ROOM, T0);
+		store.beginInsert(ALICE, ROOM, StateStore.NEW_EDITION, T0);
 		store.recordEditionInserted(ALICE, ROOM, 0, T0,
 			Collections.singletonList(new PublishedMessage(0, T0, "hi", true)));
 		store.setOwnTopic(ALICE, ROOM, "", T0);
@@ -1379,6 +1428,7 @@ public final class StateStoreTest {
 			+ "JoinedRoom.0=" + ROOM + "\n"
 			+ "Publication.0.Identity=" + ALICE + "\n"
 			+ "Publication.0.InsertsStarted=1\n"
+			+ "Publication.0.LastEditionStarted=0\n"
 			+ "Publication.0.LastEditionTime=" + T0 + "\n"
 			+ "Publication.0.NextEdition=1\n"
 			+ "Publication.0.NextMessageNumber=1\n"
@@ -1427,7 +1477,7 @@ public final class StateStoreTest {
 						for(int i = 0; i < perThread; i++) {
 							store.recordMemberEdition(ROOM, "member" + thread, i, T0 + i);
 							String room = "room" + thread;
-							assertEquals(i, store.beginInsert(ALICE, room, T0));
+							assertEquals(i, store.beginInsert(ALICE, room, StateStore.NEW_EDITION, T0));
 							store.recordEditionInserted(ALICE, room, i, T0, NONE);
 							if(i == 0)
 								store.joinRoom(room);
