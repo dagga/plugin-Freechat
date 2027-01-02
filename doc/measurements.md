@@ -1,6 +1,6 @@
 # Measurements on the real network
 
-**Status:** two short runs of issue #5 (latency) were made on 2027-01-01, see section 8: the two variants, then the local checks. The long runs of #5 and those of #6 (load of a room with 10 to 30 members) are prepared, not run. Every run inserts from a real node, so **each one needs the user's approval first**.
+**Status:** three short runs of issue #5 (latency) were made on 2027-01-01 and 02, see section 8: the two variants, the local checks, then the overlap with the local checks. The long runs of #5 and those of #6 (load of a room with 10 to 30 members) are prepared, not run. Every run inserts from a real node, so **each one needs the user's approval first**.
 
 The tool is in `tools/measure/`. It is never part of `Freechat.jar`.
 
@@ -109,7 +109,7 @@ measure latency $A --streams=20s:15,2m:8,12m:2x4 \
   --max-inserts=54 --max-requests=600 --max-duration=52m --out=../freechat-results/local-on
 ```
 
-**Overlap with local checks, next run.** The plugin as it is, against variant O with the local checks, at the same time. The streams are those where the insert before delays the messages: 3 authors every 20 s and 2 every 2 min, so 45 and 16 messages for each variant instead of 15 and 8. **Not approved yet:**
+**Overlap with local checks.** The plugin as it is, against variant O with the local checks, at the same time. The streams are those where the insert before delays the messages: 3 authors every 20 s and 2 every 2 min, so 45 and 16 messages for each variant instead of 15 and 8. Made on 2027-01-02 (section 8); another run needs a new approval:
 
 ```
 measure latency $A --streams=20s:15x3,2m:8x2 \
@@ -296,7 +296,46 @@ Variant P without and with the local checks, at the same time, in the evening of
 - **H3:** 91 of the 447 requests, 1 in 5, ended with code 30, twice the share of the first run.
 - **H2 was not tested** again: nothing was lost, and no message needed a later edition.
 
-**Next question:** overlapping inserts, now that the local checks are there. Variant O removed this wait in the first run, but lost it again in slower rounds. With local checks for N and N+1, it might keep the gain. The tool can measure it (section 3, "Overlap with local checks, next run"). **Not measured yet, and not written for the plugin.**
+**Next question:** overlapping inserts, now that the local checks are there. Variant O removed this wait in the first run, but lost it again in slower rounds. With local checks for N and N+1, it might keep the gain. The next run measures it.
+
+### Overlap with local checks, 2027-01-02 (#5)
+
+Variant P, which is the plugin as it is, and variant O, both with the local checks, at the same time, in the night. Same two nodes: the author node had 35 to 43 connected peers, the subscriber 15, one hour after it started again. They were not peers of each other. **In total 146 inserts and 380 requests in 21 min.** Every insert succeeded, and all 122 messages were received.
+
+**Latency from the sending,** what the user feels:
+
+| Variant | Gap | Received | Lost | min | median | mean | p90 | max | within 1 min |
+|---|---|---|---|---|---|---|---|---|---|
+| P | 20 s | 45 | 0 | 17 s | 63 s | 68 s | 110 s | 133 s | 44 % |
+| P | 2 min | 16 | 0 | 17 s | 38 s | 41 s | 65 s | 85 s | 81 % |
+| O | 20 s | 45 | 0 | 14 s | 34 s | 39 s | 64 s | 112 s | 87 % |
+| O | 2 min | 16 | 0 | 19 s | 34 s | 35 s | 49 s | 53 s | 100 % |
+
+**Inserts and requests:**
+
+| Variant | Inserts | Median insert | Requests | Found by a request | Found by a local check | Code 13 | Code 30 | Code 15 |
+|---|---|---|---|---|---|---|---|---|
+| P | 54 | 46 s | 151 | 23 | 31 | 103 | 18 | 7 |
+| O | 92 | 52 s | 229 | 44 | 40 | 124 | 43 | 16 |
+
+**What it says:**
+
+- **In an active room, the overlap nearly halves the latency:** the median goes from 63 to 34 s, and 35 of the 45 messages came sooner. The wait for the insert before disappears (median 36 s, then 3 s). From the insert to the reception, O is a little slower (30 s against 21 s): its editions follow each other faster than the rounds of the reader.
+- **With a message every 2 min, the gain is small:** the medians are close (38 and 34 s), but the slowest messages improve.
+- **H1 holds every 2 min, and nearly every 20 s:** there, p90 is 64 s and the maximum 112 s, for 60 and 90 s in section 6.
+- **The 6 messages above 1 min** are all from the first 3 min of two authors, and have two causes:
+  - a request ended with code 15 (overload) while the room was idle: the reader waited for the next idle round, 1 min 45 s later;
+  - a request lasted 59 s, and no local check runs during a request.
+- **The cost:** in the streams of 20 s, O made 58 inserts against 24 (2.4 times) and 143 requests against 81 (1.8 times). **To weigh in #6.**
+- **The repeated messages were useful** for the first time: 6 of the 61 messages of O were first received through a later edition than their own, and none of P.
+
+With 45 messages from 3 authors over about 5 min, this is one night and two nodes: enough to see a gain of this size, not to fix a p99.
+
+**What the plugin would need,** before it takes variant O. None of this is written nor measured:
+
+1. a skipped edition must be requested again in later rounds, not once only: otherwise a message which no later edition repeats is lost if its edition comes late;
+2. a request which ends with code 15 should be tried again soon, also in an idle room;
+3. local checks for the other edition while a request runs.
 
 ### Long runs
 
@@ -331,4 +370,4 @@ Variant P without and with the local checks, at the same time, in the evening of
 | 20 | | | | | | | | | | |
 | 30 | | | | | | | | | | |
 
-**Decisions:** the local checks stay. The short run does not support variant O as it is.
+**Decisions:** the local checks stay. Variant O is worth it with them, not without them. Whether the plugin takes it is open.
