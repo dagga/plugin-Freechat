@@ -76,6 +76,21 @@ public final class MainTest {
 		assertFalse(out.exists());
 	}
 
+	/** The plugin by default; the options give back what was measured before. */
+	@Test public void optionsGiveThePastVariants() throws IOException {
+		assertEquals(0, run("latency", "--streams=1m:2"));
+		assertTrue(output, output.contains("Author: as the plugin"));
+		assertTrue(output, output.contains("Reader: as the plugin"));
+		assertEquals(0, run("latency", "--streams=1m:2", "--no-fixes"));
+		assertTrue(output, output.contains("as measured on 2027-01-02"));
+		assertTrue(output, output.contains("both between two rounds, WITHOUT the fixes"));
+		assertEquals(0, run("latency", "--streams=1m:2", "--no-overlap", "--no-look-ahead",
+			"--no-local-checks", "--no-fixes"));
+		assertTrue(output, output.contains("one insert at a time"));
+		assertTrue(output, output.contains("awaited edition only, WITHOUT looks"));
+		assertEquals(2, run("latency", "--overlap"));
+	}
+
 	@Test public void nodesHaveNoDefault() throws IOException {
 		assertEquals(2, run("latency", "--" + Main.INSERT_FLAG));
 		assertTrue(output, output.contains("--author, --subscriber and --out are needed"));
@@ -114,7 +129,7 @@ public final class MainTest {
 	}
 
 	@Test(timeout = 30000) public void realRunWithTheFlag() throws IOException {
-		assertEquals(output, 0, runWithNodes("latency", "--streams=1s:1", "--overlap",
+		assertEquals(output, 0, runWithNodes("latency", "--streams=1s:1",
 			"--" + Main.INSERT_FLAG));
 		assertTrue(output, output.contains("MEASUREMENT on two real nodes"));
 		assertTrue(output, output.contains("End: complete"));

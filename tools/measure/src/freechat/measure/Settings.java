@@ -58,11 +58,26 @@ final class Settings {
 	long maxRetryDelay = Publisher.MAX_RETRY_DELAY;
 
 	/**
-	 * False: as the plugin does, an edition waits for the end of the insert before it, and the
-	 * follow-up is counted from that end. True: as in the measurement of epic #1, an edition does
-	 * not wait, and the follow-up is counted from the start of the insert.
+	 * True: as the plugin does, an edition does not wait for the end of the insert before it, and
+	 * the follow-up is counted from the start of the insert. False: as the plugin did until
+	 * 2027-01-02, one insert at a time, and the follow-up is counted from its end.
 	 */
-	boolean overlap = false;
+	boolean overlap = true;
+
+	/**
+	 * True: as the plugin does. False: without what was added to the plugin after the measurement
+	 * of 2027-01-02, so that the variants measured until then can be run again. It adds:
+	 * <ul>
+	 * <li>to an author whose inserts overlap: at most {@link #maxInsertsInFlight}, nothing beside
+	 *     the first edition nor beside one which failed, and a presence edition only once no
+	 *     insert is in flight;</li>
+	 * <li>to the reader: a skipped edition is requested again in the next rounds, a round which
+	 *     failed is tried again soon, and the datastore is looked in during a request too.</li>
+	 * </ul>
+	 */
+	boolean fixes = true;
+
+	int maxInsertsInFlight = Publisher.MAX_INSERTS_IN_FLIGHT;
 
 	/** The size of the text of a message, in bytes. */
 	int textBytes = 100;
@@ -74,20 +89,36 @@ final class Settings {
 	long minIdlePoll = RoomReader.PRESENT_IDLE_MIN;
 	long maxIdlePoll = RoomReader.PRESENT_IDLE_MAX;
 	long activeWindow = RoomReader.ACTIVE_ROOM_WINDOW;
-	long silenceProbe = RoomReader.SILENCE_PROBE;
+
+	/** Of the plugin until 2027-01-02, see {@link #lookAhead}. */
+	long silenceProbe = MINUTES.toMillis(12);
 
 	/**
-	 * False: as the plugin does, the edition after the awaited one is only requested after
-	 * {@link #silenceProbe} without any edition. True: it is requested in every round which did
-	 * not find the awaited one, so that a follow-up edition can replace a lost one at once.
+	 * True: as the plugin does, the edition after the awaited one is requested in every round
+	 * which did not find the awaited one, so that a follow-up edition can replace a lost one at
+	 * once. False: as the plugin did until 2027-01-02, it is requested once, after
+	 * {@link #silenceProbe} without any edition.
 	 */
-	boolean lookAhead = false;
+	boolean lookAhead = true;
+
+	// With {@link #fixes} only.
+
+	/** For how long a skipped edition is requested again, while a message is missing. */
+	long skippedRetry = RoomReader.SKIPPED_RETRY;
+
+	/** How many skipped editions are kept. */
+	int maxSkipped = RoomReader.MAX_SKIPPED;
+
+	/** How many times in a row a round which failed is followed by one after the delay of an
+	 *  active room, also in an idle one. */
+	int maxQuickRetries = RoomReader.MAX_FAST_RETRIES;
 
 	/**
 	 * True: as the plugin does, the awaited edition is looked for in the datastore of the node
-	 * between two rounds, which sends nothing to the network. False: only in the rounds, as the
-	 * plugin did before. With {@link #lookAhead}, the edition after the awaited one is looked for
-	 * as well: the rounds request it, so ULPR can bring it.
+	 * between two rounds, which sends nothing to the network. With {@link #lookAhead}, the edition
+	 * after it is looked for as well: the rounds request it, so ULPR can bring it. With
+	 * {@link #fixes}, the skipped ones too, and also while a request runs. False: only in the
+	 * rounds, as the plugin did until 2027-01-01.
 	 */
 	boolean localChecks = true;
 	long minLocalCheck = RoomReader.LOCAL_CHECK_MIN;
@@ -108,6 +139,27 @@ final class Settings {
 
 	/** The run stops by itself after this long. */
 	long maxDuration = Long.MAX_VALUE;
+
+	/** What the author does, for the plan and the results. */
+	String describeAuthor() {
+		if(!overlap)
+			return "one insert at a time, follow-up counted from its end";
+		return fixes ? "as the plugin, at most " + maxInsertsInFlight + " inserts which overlap"
+			: "overlapping inserts without a limit, as measured on 2027-01-02";
+	}
+
+	/** What the reader does, for the plan and the results. */
+	String describeReader() {
+		String text = lookAhead && fixes && localChecks ? "as the plugin, " : "";
+		text += lookAhead ? "requests the awaited edition and the one after it"
+			: "requests the awaited edition only";
+		if(localChecks)
+			text += ", looks in the datastore for " + (lookAhead ? "both" : "it")
+				+ (fixes ? ", also during a request" : " between two rounds");
+		else
+			text += ", WITHOUT looks in the datastore";
+		return text + (fixes ? "" : ", WITHOUT the fixes made after 2027-01-02");
+	}
 
 	/**
 	 * Adds one author alone in its room, whose messages are separated by gap &plusmn; 50 %, drawn

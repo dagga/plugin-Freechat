@@ -98,7 +98,8 @@ final class FredLatestEditionLookup implements LatestEditionLookup {
 	 * Parses a date hint as fred writes it, {@code USKDateHint.getData()}: "HINT", the edition
 	 * and the date, on three lines. It reads it as fred's USKFetcher does.
 	 *
-	 * @return The edition, or -1 if the data is not a valid hint.
+	 * @return The edition, or -1 if the data is not a valid hint or if the edition is after
+	 * 	{@link EditionFetcher#MAX_EDITION}.
 	 */
 	static long parseDateHint(byte[] data) {
 		String[] lines = new String(data, StandardCharsets.UTF_8).split("\n");
@@ -106,7 +107,7 @@ final class FredLatestEditionLookup implements LatestEditionLookup {
 			return -1;
 		try {
 			long edition = Long.parseLong(lines[1]);
-			return edition >= 0 ? edition : -1;
+			return edition >= 0 && edition <= EditionFetcher.MAX_EDITION ? edition : -1;
 		} catch(NumberFormatException e) {
 			return -1;
 		}
@@ -236,11 +237,11 @@ final class FredLatestEditionLookup implements LatestEditionLookup {
 					if(startCandidates.isEmpty())
 						noneFound = true;
 					edition = noneFound ? -1 : startCandidates.get(0);
-				} else if(probes >= MAX_PROBES) {
+				} else if(probes >= MAX_PROBES || found >= EditionFetcher.MAX_EDITION) {
 					done = true;
 					edition = -1;
 				} else if(missing < 0) {
-					edition = found + step;
+					edition = Math.min(found + step, EditionFetcher.MAX_EDITION);
 				} else if(missing - found <= 1) {
 					done = true;
 					edition = -1;

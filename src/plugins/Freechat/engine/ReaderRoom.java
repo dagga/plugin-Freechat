@@ -46,6 +46,10 @@ final class ReaderRoom {
 	/** When a message was last received or sent, or {@link ReaderMember#NONE}. */
 	long lastActivity = ReaderMember.NONE;
 
+	/** Whether the room became active by a message found in the datastore which did not make the
+	 *  polls faster: the next message received in another way does. */
+	boolean speedUpDue;
+
 	ReaderRoom(RoomName name) {
 		this.name = name;
 	}

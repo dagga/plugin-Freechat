@@ -1,6 +1,6 @@
 # Measurements on the real network
 
-**Status:** three short runs of issue #5 (latency) were made on 2027-01-01 and 02, see section 8: the two variants, the local checks, then the overlap with the local checks. The long runs of #5 and those of #6 (load of a room with 10 to 30 members) are prepared, not run. Every run inserts from a real node, so **each one needs the user's approval first**.
+**Status:** three short runs of issue #5 (latency) were made on 2027-01-01 and 02, see section 8: the two variants, the local checks, then the overlap with the local checks. Since then, the plugin took the overlap and three corrections of its reader: a control run is proposed in section 3, **not approved yet**. The long runs of #5 and those of #6 (load of a room with 10 to 30 members) are prepared, not run. Every run inserts from a real node, so **each one needs the user's approval first**.
 
 The tool is in `tools/measure/`. It is never part of `Freechat.jar`.
 
@@ -15,21 +15,29 @@ The tool is in `tools/measure/`. It is never part of `Freechat.jar`.
 | H3 | A request repeated every 20 to 30 s really leaves the node. It may not: after failures, fred can answer `RECENTLY_FAILED` (code 30) by itself for some minutes | fred's `FailureTable` and `PeerManager` |
 | H4 | A room can hold between a few dozen and about a hundred present members | epic #1, section 4 |
 
-### Two variants
+### Three variants
 
-Reading the plugin showed two differences from the epic, which change what H1 and H2 can give:
+Reading the plugin before the first run showed two differences from the epic, which change what H1 and H2 can give:
 
-- **One insert at a time.** `Publisher` waits for the end of an insert (median 74 s in the epic) before the next one in the same room, and counts the 20 to 30 s of the follow-up from that end. The epic overlapped its inserts and counted from the message.
-- **Only the next edition is requested.** While edition N is missing, `RoomReader` does not request N+1 before 12 min of silence. A follow-up in edition N+1 therefore cannot replace a lost edition N quickly.
+- **One insert at a time.** `Publisher` waited for the end of an insert (median 74 s in the epic) before the next one in the same room, and counted the 20 to 30 s of the follow-up from that end. The epic overlapped its inserts and counted from the message.
+- **Only the next edition was requested.** While edition N was missing, `RoomReader` did not request N+1 before 12 min of silence. A follow-up in edition N+1 therefore could not replace a lost edition N quickly.
 
-So the tool runs one of these:
+So the tool measured P and O, and the plugin has now become N:
 
 | Variant | Options | Behaviour |
 |---|---|---|
-| **P**, as the plugin | none | as above |
-| **O**, overlap and look-ahead | `--overlap --look-ahead` | inserts overlap, the follow-up is counted from the start of the insert, and each empty round also requests N+1 |
+| **P**, the plugin until 2027-01-02 | `--no-overlap --no-look-ahead --no-fixes` | as above |
+| **O**, overlap and look-ahead, as measured on 2027-01-02 | `--no-fixes` | inserts overlap without a limit, the follow-up is counted from the start of the insert, and each empty round also requests N+1 |
+| **N**, the plugin now | none | O with the rules below |
 
-**With the local checks** (section 6 of `protocol.md`), the reader of variant P looks in its datastore for the edition it waits for. The reader of variant O looks for N, then for N+1. This only works because its rounds request both: ULPR only brings an edition which was requested before. An edition N which was skipped is read back in the next round, never at once, and only if one of its messages is missing. As in the plugin, it is requested once only.
+What N adds to O:
+
+- **Author:** at most 5 inserts at the same time in a room. The first edition is alone, and so is a presence edition, which is counted from the end of the last insert. After a failed insert, nothing new starts until the failed editions are inserted again, one at a time. Inserts which were in flight together count as one failure, so the delay before the next try does not grow for each of them.
+- **Skipped editions:** each one is requested once at the end of every round, for 10 min, at most 8 of them, as long as the numbers of the messages read before and after it show that it may hold a missing one.
+- **Failed requests:** after a code other than 13 and 30, the next round comes after 20 to 30 s, also in an idle room, at most 3 times in a row. Only a round which comes to its end without such a failure starts this count again.
+- **Local checks during a request** too, except for the edition which it requests: fred ends the request itself when that edition arrives. They also look for the skipped editions which may hold a missing message. An edition found so moves the next round only if it is the awaited one, found between two rounds, and wakes up an idle room.
+
+**With the local checks** (section 6 of `protocol.md`), the reader of variant P looks in its datastore for the edition it waits for. The readers of O and of the plugin now look for N, then for N+1. This only works because its rounds request both: ULPR only brings an edition which was requested before. In variants P and O, an edition N which was skipped is read back in the next round, only if one of its messages is missing, and it is requested once only.
 
 ### What the arithmetic already says
 
@@ -54,8 +62,36 @@ These numbers are without the local checks. The same simulation with the medians
 | O, without local checks | 72 / 118 s | 30 % | 61 / 82 s | 48 % | 93 / 140 s | 17 % |
 | **O, with local checks** | **40 / 49 s** | **99 %** | **32 / 49 s** | **100 %** | **30 / 40 s** | **100 %** |
 
-- Variant O with the local checks is the only one which could hold H1 in an active room.
+- Of these four, only variant O with the local checks could hold H1 in an active room.
 - **Its cost:** in the stream of 20 s, 2.3 times the inserts and 1.5 times the requests of variant P with the local checks. This matters for #6.
+
+**The plugin now (N).** The same medians and 30 seeds, all with the local checks. Here a request also ends as soon as its edition arrives, as in fred, so P and O differ a little from the table above. "Failures": 5 % of the requests end with code 15 after 24 s. "Varying": each edition arrives after 10 to 60 s, drawn at random, so editions overtake each other. **Still not a measurement:**
+
+| Simulated, from the sending | Variant | 20 s: median / p90 / max | within 1 min | 2 min: median / p90 / max | within 1 min | 12 min: median / p90 / max | within 1 min |
+|---|---|---|---|---|---|---|---|
+| Arrival after 23 s | P | 58 / 80 / 127 s | 54 % | 34 / 72 / 82 s | 79 % | 29 / 35 / 124 s | 96 % |
+| | O | 30 / 41 / 61 s | 99 % | 30 / 38 / 41 s | 100 % | 30 / 35 / 43 s | 100 % |
+| | **N** | 30 / 49 / 73 s | 96 % | 29 / 33 / 41 s | 100 % | 29 / 32 / 42 s | 100 % |
+| Failures | P | 60 / 90 / 161 s | 49 % | 33 / 73 / 94 s | 77 % | 29 / 39 / 147 s | 95 % |
+| | O | 35 / 79 / 161 s | 80 % | 30 / 40 / 56 s | 100 % | 30 / 34 / 49 s | 100 % |
+| | **N** | 31 / 63 / 105 s | 87 % | 29 / 34 / 57 s | 100 % | 29 / 33 / 44 s | 100 % |
+| Varying | P | 69 / 99 / 137 s | 30 % | 51 / 93 / 114 s | 62 % | 44 / 65 / 151 s | 78 % |
+| | O | 47 / 63 / 92 s | 82 % | 41 / 60 / 72 s | 89 % | 41 / 61 / 75 s | 88 % |
+| | **N** | 47 / 67 / 108 s | 77 % | 41 / 59 / 69 s | 93 % | 41 / 59 / 67 s | 90 % |
+| Varying, failures | P | 72 / 103 / 161 s | 28 % | 52 / 91 / 122 s | 62 % | 44 / 65 / 147 s | 79 % |
+| | O | 54 / 84 / 161 s | 64 % | 43 / 62 / 102 s | 86 % | 42 / 60 / 76 s | 88 % |
+| | **N** | 52 / 81 / 127 s | 64 % | 41 / 59 / 79 s | 90 % | 41 / 60 / 69 s | 88 % |
+
+| Simulated, per run, arrival after 23 s, no failure | 20 s: inserts / requests | 2 min | 12 min |
+|---|---|---|---|
+| P | 7.8 / 14.8 | 14.6 / 33.4 | 20.6 / 103.8 |
+| O | 18.2 / 21.9 | 17.0 / 46.6 | 21.9 / 169.2 |
+| **N** | 16.5 / 21.2 | 17.0 / 48.1 | 21.1 / 169.9 |
+
+- **The corrections shorten the slow cases when requests fail,** most of all every 20 s: p90 goes from 79 to 63 s, and the maximum from 161 to 105 s. Without failures they change little.
+- **Without failures, N is a little slower than O every 20 s,** because of the first messages only: they are sent while the first edition is inserted, which is now alone. From the fourth message on, its p90 is 33 s, against 39 s for O.
+- **Nothing was lost in any case,** also by P and O: the next editions of an author repeat its last two messages. So this simulation does not show what requesting a skipped edition again is worth. Only the tests of the tool do, with messages which no later edition repeats.
+- **The cost of N is about that of O:** the corrections add almost no request.
 
 ## 2. Setup
 
@@ -80,14 +116,30 @@ Without `--yes-insert-on-the-real-network`, each command below only prints its p
 
 **Hard limits.** `--max-inserts`, `--max-requests` and `--max-duration` are never exceeded: the run stops instead of starting one more insert or request, retries included. Without them, a run stops at about twice its plan.
 
+**Options of the variants.** Without any, the tool does as the plugin does now. Until the run of 2027-01-02, its options were the opposite: none for P, `--overlap --look-ahead` for O. The commands of past runs below are written with the options of today, and give the same plans as then.
+
+**Control run, N. Not approved yet.** The plugin as it is now, in the streams of the overlap run, to compare with its results in section 8, and in a stream of 12 min, which neither O with the local checks nor the quick retries have had yet:
+
+```
+measure latency $A --streams=20s:15x3,2m:8x2,12m:2x4 \
+  --max-inserts=130 --max-requests=1000 --max-duration=52m --out=../freechat-results/control
+```
+
+| Control run | Planned | Inserts, planned / limit | Requests, planned / limit |
+|---|---|---|---|
+| N | **31 min, at most 52 min** | **115 / 130** | **671 / 1000** |
+
+It gives 45, 16 and 8 messages. It is made on another day than O, so only a large difference between the two would mean something. What to look at: p90 at most 60 s in the three streams, no loss, the time to the next round after a code 15, the editions found locally during a request, and the number of requests per message.
+
 **Short run, for #5.** Made on 2027-01-01 (section 8); another one needs a new approval. First the pilot, then the two variants at the same time, in two terminals:
 
 ```
-measure latency $A --streams=20s:4 --overlap --look-ahead --no-local-checks \
+measure latency $A --streams=20s:4 --no-fixes --no-local-checks \
   --max-inserts=8 --max-requests=60 --max-duration=8m --out=../freechat-results/short-pilot
-measure latency $A --streams=20s:15,2m:8,12m:2x4 --no-local-checks \
+measure latency $A --streams=20s:15,2m:8,12m:2x4 --no-overlap --no-look-ahead --no-fixes \
+  --no-local-checks \
   --max-inserts=54 --max-requests=600 --max-duration=52m --out=../freechat-results/short-p
-measure latency $A --streams=20s:15,2m:8,12m:2x4 --overlap --look-ahead --no-local-checks \
+measure latency $A --streams=20s:15,2m:8,12m:2x4 --no-fixes --no-local-checks \
   --max-inserts=68 --max-requests=940 --max-duration=52m --out=../freechat-results/short-o
 ```
 
@@ -100,21 +152,22 @@ measure latency $A --streams=20s:15,2m:8,12m:2x4 --overlap --look-ahead --no-loc
 
 It compares the two variants in an active room, with 15 and 8 messages each. It gives only 8 messages after a silence per variant, none after 90 min, and too few for a p99 or for the rate of losses: the criteria of section 6 need the long run below. Messages sent in the last 20 min before a stop may stay "open".
 
-**Local checks.** Since this run, the plugin looks for the next edition in the datastore every 3 to 5 s between two requests (section 6 of `protocol.md`), and so does the tool, unless `--no-local-checks` is given. These looks send nothing, and the limits do not count them. To measure the gain, variant P was run with and without them at the same time. Made on 2027-01-01 too (section 8); another run needs a new approval:
+**Local checks.** Since this run, the plugin looks for the next edition in the datastore every 3 to 5 s (section 6 of `protocol.md`), and so does the tool, unless `--no-local-checks` is given. These looks send nothing, and the limits do not count them. To measure the gain, variant P was run with and without them at the same time. Made on 2027-01-01 too (section 8); another run needs a new approval:
 
 ```
-measure latency $A --streams=20s:15,2m:8,12m:2x4 --no-local-checks \
+measure latency $A --streams=20s:15,2m:8,12m:2x4 --no-overlap --no-look-ahead --no-fixes \
+  --no-local-checks \
   --max-inserts=54 --max-requests=600 --max-duration=52m --out=../freechat-results/local-off
-measure latency $A --streams=20s:15,2m:8,12m:2x4 \
+measure latency $A --streams=20s:15,2m:8,12m:2x4 --no-overlap --no-look-ahead --no-fixes \
   --max-inserts=54 --max-requests=600 --max-duration=52m --out=../freechat-results/local-on
 ```
 
-**Overlap with local checks.** The plugin as it is, against variant O with the local checks, at the same time. The streams are those where the insert before delays the messages: 3 authors every 20 s and 2 every 2 min, so 45 and 16 messages for each variant instead of 15 and 8. Made on 2027-01-02 (section 8); another run needs a new approval:
+**Overlap with local checks.** The plugin as it was, variant P, against variant O with the local checks, at the same time. The streams are those where the insert before delays the messages: 3 authors every 20 s and 2 every 2 min, so 45 and 16 messages for each variant instead of 15 and 8. Made on 2027-01-02 (section 8); another run needs a new approval:
 
 ```
-measure latency $A --streams=20s:15x3,2m:8x2 \
+measure latency $A --streams=20s:15x3,2m:8x2 --no-overlap --no-look-ahead --no-fixes \
   --max-inserts=60 --max-requests=360 --max-duration=45m --out=../freechat-results/overlap-off
-measure latency $A --streams=20s:15x3,2m:8x2 --overlap --look-ahead \
+measure latency $A --streams=20s:15x3,2m:8x2 --no-fixes \
   --max-inserts=104 --max-requests=640 --max-duration=45m --out=../freechat-results/overlap-on
 ```
 
@@ -129,15 +182,17 @@ The steps below are the long version, **not approved**.
 **Step 1, pilot.** A few minutes, to check the setup:
 
 ```
-measure latency $A --streams=20s:10 --out=../freechat-results/pilot-p
-measure latency $A --streams=20s:10 --overlap --look-ahead --out=../freechat-results/pilot-o
+measure latency $A --streams=20s:10 --no-overlap --no-look-ahead --no-fixes \
+  --out=../freechat-results/pilot-p
+measure latency $A --streams=20s:10 --out=../freechat-results/pilot-n
 ```
 
-**Step 2, latency (#5).** The two variants at the same time, in two terminals, so that both see the same network:
+**Step 2, latency (#5).** The plugin as it was and as it is now, at the same time, in two terminals, so that both see the same network:
 
 ```
-measure latency $A --out=../freechat-results/latency-p
-measure latency $A --overlap --look-ahead --out=../freechat-results/latency-o
+measure latency $A --no-overlap --no-look-ahead --no-fixes \
+  --out=../freechat-results/latency-p
+measure latency $A --out=../freechat-results/latency-n
 ```
 
 Each one runs these streams together, each author with its own key. The gaps vary at random by up to 50 %, so that the inserts fall anywhere between two requests of the subscriber:
@@ -149,7 +204,7 @@ Each one runs these streams together, each author with its own key. The gaps var
 | 15 min | 4 authors × 25 | first message after a silence |
 | 90 min | 2 authors × 4 | after a long silence |
 
-**Step 3, load (#6).** One size after the other, never together, with the variant chosen after step 2 (add `--overlap --look-ahead` for O):
+**Step 3, load (#6).** One size after the other, never together, with the plugin as it is now:
 
 ```
 measure load $A --members=10 --out=../freechat-results/load-10
@@ -167,18 +222,18 @@ Printed by the plan with the seed 1. For the long version. **Estimates, not resu
 
 | Run | Duration | At most | Inserts | Requests | Inserts per min | Requests per min | Sent for the inserts |
 |---|---|---|---|---|---|---|---|
-| Pilot, P | 8 min | 44 min | 6 | 20 | 0.8 | 2.5 | under 0.1 MiB |
-| Pilot, O | 5 min | 44 min | 13 | 29 | 2.2 | 5.0 | 0.1 MiB |
-| Latency, P | 7 h 47 | 8 h 24 | 578 | 4123 | 1.2 | 8.8 | 3.6 MiB |
-| Latency, O | 7 h 46 | 8 h 24 | 733 | 7477 | 1.6 | 16.0 | 4.6 MiB |
-| Load 10, P | 1 h 03 | 1 h 39 | 198 | 1567 | 3.1 | 24.6 | 1.2 MiB |
-| Load 20, P | 1 h 03 | 1 h 39 | 419 | 3159 | 6.6 | 49.7 | 2.6 MiB |
-| Load 30, P | 1 h 03 | 1 h 39 | 642 | 4751 | 10.1 | 74.7 | 4.0 MiB |
-| Load 10, O | 1 h 01 | 1 h 39 | 232 | 2693 | 3.8 | 43.7 | 1.4 MiB |
-| Load 20, O | 1 h 01 | 1 h 39 | 498 | 5434 | 8.1 | 88.1 | 3.1 MiB |
-| Load 30, O | 1 h 12 | 1 h 39 | 802 | 8970 | 11.1 | 123.7 | 5.0 MiB |
+| Pilot, P | 8 min | 44 min | 6 | 15 | 0.8 | 1.9 | under 0.1 MiB |
+| Pilot, N | 5 min | 44 min | 12 | 20 | 2.1 | 3.5 | 0.1 MiB |
+| Latency, P | 7 h 47 | 8 h 24 | 578 | 3562 | 1.2 | 7.6 | 3.6 MiB |
+| Latency, N | 7 h 47 | 8 h 24 | 685 | 6827 | 1.5 | 14.6 | 4.3 MiB |
+| Load 10, P | 1 h 03 | 1 h 39 | 198 | 1406 | 3.1 | 22.1 | 1.2 MiB |
+| Load 20, P | 1 h 03 | 1 h 39 | 419 | 2815 | 6.6 | 44.3 | 2.6 MiB |
+| Load 30, P | 1 h 03 | 1 h 39 | 642 | 4220 | 10.1 | 66.4 | 4.0 MiB |
+| Load 10, N | 1 h 01 | 1 h 39 | 224 | 2500 | 3.7 | 40.9 | 1.4 MiB |
+| Load 20, N | 1 h 01 | 1 h 39 | 483 | 5029 | 7.9 | 81.9 | 3.0 MiB |
+| Load 30, N | 1 h 02 | 1 h 39 | 753 | 7734 | 12.0 | 122.9 | 4.7 MiB |
 
-- **In total:** about 8 h for steps 1 and 2 (a night), then about 3 h 10 for step 3 with one variant.
+- **In total:** about 8 h for steps 1 and 2 (a night), then about 3 h 10 for step 3. The loads of P are only there to compare.
 - **Sent for the inserts** counts 3 blocks per insert (fred's 2 extra inserts), to the first node of each path only. The traffic of the requests is not estimated.
 - **A real room** spreads this load: each node only inserts its own editions, but requests those of all the others.
 
@@ -199,7 +254,7 @@ The seed (`--seed`) gives the same schedule again. The keys and the network are 
 **#5, latency from the sending, in each stream:**
 
 - **H1 holds** if p90 is at most 60 s, p99 at most 90 s, and nothing is lost. These thresholds are a proposal for "about 1 min".
-- **If only variant O passes** in the streams of 20 s and 2 min: change `Publisher` and `RoomReader` that way, and section 5 of `protocol.md`.
+- **If only variant O passes** in the streams of 20 s and 2 min: change `Publisher` and `RoomReader` that way, and section 5 of `protocol.md`. Done after the run of 2027-01-02, before the long run: N must now pass.
 - **If the streams of 15 and 90 min fail**, as the arithmetic says: either accept about 2 min for the first message after a silence and write it in `protocol.md`, or request more often in idle rooms, at the cost that #6 gives.
 - **H3:** if most of the unsuccessful requests end with code 30 instead of 13, requesting more often brings little. Compare the latency of the messages before choosing shorter intervals.
 
@@ -300,7 +355,7 @@ Variant P without and with the local checks, at the same time, in the evening of
 
 ### Overlap with local checks, 2027-01-02 (#5)
 
-Variant P, which is the plugin as it is, and variant O, both with the local checks, at the same time, in the night. Same two nodes: the author node had 35 to 43 connected peers, the subscriber 15, one hour after it started again. They were not peers of each other. **In total 146 inserts and 380 requests in 21 min.** Every insert succeeded, and all 122 messages were received.
+Variant P, which was the plugin that day, and variant O, both with the local checks, at the same time, in the night. Same two nodes: the author node had 35 to 43 connected peers, the subscriber 15, one hour after it started again. They were not peers of each other. **In total 146 inserts and 380 requests in 21 min.** Every insert succeeded, and all 122 messages were received.
 
 **Latency from the sending,** what the user feels:
 
@@ -331,7 +386,7 @@ Variant P, which is the plugin as it is, and variant O, both with the local chec
 
 With 45 messages from 3 authors over about 5 min, this is one night and two nodes: enough to see a gain of this size, not to fix a p99.
 
-**What the plugin would need,** before it takes variant O. None of this is written nor measured:
+**What the plugin needed** to take variant O. All three are in the plugin now (variant N, section 1), simulated but **not measured**:
 
 1. a skipped edition must be requested again in later rounds, not once only: otherwise a message which no later edition repeats is lost if its edition comes late;
 2. a request which ends with code 15 should be tried again soon, also in an idle room;
@@ -344,7 +399,7 @@ With 45 messages from 3 authors over about 5 min, this is one night and two node
 | Run | Date | Peers (author / subscriber) | End |
 |---|---|---|---|
 | Latency, P | | | |
-| Latency, O | | | |
+| Latency, N | | | |
 | Load 10 | | | |
 | Load 20 | | | |
 | Load 30 | | | |
@@ -357,10 +412,10 @@ With 45 messages from 3 authors over about 5 min, this is one night and two node
 | P | 2 min | | | | | | | | | |
 | P | 15 min | | | | | | | | | |
 | P | 90 min | | | | | | | | | |
-| O | 20 s | | | | | | | | | |
-| O | 2 min | | | | | | | | | |
-| O | 15 min | | | | | | | | | |
-| O | 90 min | | | | | | | | | |
+| N | 20 s | | | | | | | | | |
+| N | 2 min | | | | | | | | | |
+| N | 15 min | | | | | | | | | |
+| N | 90 min | | | | | | | | | |
 
 **Load (#6)**
 
@@ -370,4 +425,4 @@ With 45 messages from 3 authors over about 5 min, this is one night and two node
 | 20 | | | | | | | | | | |
 | 30 | | | | | | | | | | |
 
-**Decisions:** the local checks stay. Variant O is worth it with them, not without them. Whether the plugin takes it is open.
+**Decisions:** the local checks stay. Variant O is worth it with them, not without them. The plugin took it, with the limits and the three corrections of variant N. Whether to make the control run is open.

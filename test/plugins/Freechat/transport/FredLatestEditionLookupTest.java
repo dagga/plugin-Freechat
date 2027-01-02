@@ -190,6 +190,19 @@ public final class FredLatestEditionLookupTest {
 		assertEquals("none found", lookUp(50));
 	}
 
+	/** Edition 2^63 - 1 has no next one: nothing near it is accepted, nor requested. */
+	@Test
+	public void testEditionsNearTheLastPossibleOneAreRefused() {
+		latest = Long.MAX_VALUE;
+		dayHint = Long.MAX_VALUE;
+		olderHints = EditionFetcher.MAX_EDITION - 2;
+		assertEquals("found " + EditionFetcher.MAX_EDITION, lookUp(0));
+		for(FakeFredNode.Fetch fetch : node.fetches) {
+			if(!fetch.uri.getDocName().contains(DATE_HINT))
+				assertTrue(fetch.uri.getEdition() <= EditionFetcher.MAX_EDITION);
+		}
+	}
+
 	/** With a gap, the result is an edition which exists, before or after the gap. */
 	@Test
 	public void testGapGivesAnExistingEdition() {
@@ -200,6 +213,16 @@ public final class FredLatestEditionLookupTest {
 		assertTrue(result, result.startsWith("found "));
 		long found = Long.parseLong(result.substring("found ".length()));
 		assertTrue(result, found <= latest && !gaps.contains(found));
+	}
+
+	/** The publisher relies on it: after a stop, it requests its own editions one by one instead. */
+	@Test
+	public void testLookupEndsIfItsFirstEditionIsMissing() {
+		latest = 6;
+		gaps.add(5L);
+		dayHint = 2;
+		olderHints = 0;
+		assertEquals("none found", lookUp(5));
 	}
 
 	@Test

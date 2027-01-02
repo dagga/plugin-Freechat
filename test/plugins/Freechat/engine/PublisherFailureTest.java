@@ -194,15 +194,16 @@ public final class PublisherFailureTest extends PublisherTestBase {
 	@Test
 	public void storeRefusingTheInsertIsRetriedLater() throws IOException {
 		startPresent();
-		// An insert recorded in flight behind the publisher's back makes beginInsert() fail.
-		store.beginInsert(ALICE.getID(), "hyphanet", executor.currentTimeMillis());
-		send(ROOM, "hello");
-		executor.advance(2 * SECOND);
+		// A presence edition takes no message number: only the record of its insert fails.
+		executor.advance(9 * MINUTE - 1);
+		setStoreWritable(false);
+		executor.advance(1);
 		assertEquals(1, insertCount());
-		store.recordInsertFailed(ALICE.getID(), "hyphanet", executor.currentTimeMillis());
-		executor.advance(Publisher.FIRST_RETRY_DELAY);
+		setStoreWritable(true);
+		executor.advance(shortestRetry(1));
 		assertEquals(2, insertCount());
-		assertEquals(Arrays.asList("0:hello"), messages(inserter.last()));
+		assertEquals(1, inserter.last().edition);
+		assertTrue(inserter.last().presenceEdition);
 	}
 
 	/** An edition of ALICE in ROOM with the given message numbers. */

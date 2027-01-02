@@ -162,7 +162,8 @@ public final class ChatEngineIdentityTest extends ChatEngineTestBase {
 		store.switchIdentity(ALICE.id, random);
 		store.joinRoom(ROOM.toString());
 		store.raiseCounters(ALICE.id, ROOM.toString(), 0, 0);
-		long edition = store.beginInsert(ALICE.id, ROOM.toString(), ManualExecutor.START);
+		long edition = store.beginInsert(ALICE.id, ROOM.toString(),
+			StateStore.NEW_EDITION, ManualExecutor.START);
 		store.recordEditionInserted(ALICE.id, ROOM.toString(), edition, ManualExecutor.START,
 			Collections.<PublishedMessage>emptyList());
 		directory.ownWaits = true;

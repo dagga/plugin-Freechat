@@ -6,6 +6,7 @@ package freechat.measure;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
+import java.util.TreeMap;
 
 import freenet.keys.FreenetURI;
 import plugins.Freechat.engine.EngineExecutor;
@@ -46,6 +47,34 @@ final class Author {
 
 	/** The inserts which did not succeed yet, including those which wait for a retry. */
 	private int unfinished = 0;
+
+	// As the plugin, when its inserts overlap with the fixes: see isLimited().
+
+	/** An edition whose insert failed. */
+	private static final class Attempt {
+		final byte[] bytes;
+		final String kind;
+		final List<Message> newMessages;
+
+		Attempt(byte[] bytes, String kind, List<Message> newMessages) {
+			this.bytes = bytes;
+			this.kind = kind;
+			this.newMessages = newMessages;
+		}
+	}
+
+	/** The editions to insert again, one at a time, the earliest one first. */
+	private final TreeMap<Long, Attempt> failed = new TreeMap<Long, Attempt>();
+	/** The failures in a row. The inserts which were in flight together fail for the same reason:
+	 *  they count once, and only the first one delays the next insert. */
+	private int failures = 0;
+	private long insertsStarted = 0;
+	/** {@link #insertsStarted} at the last failure which counted. */
+	private long startedAtFailure = 0;
+	/** No insert before this time, after a failure. */
+	private long notBefore = 0;
+	/** Whether an edition was inserted: until then, the next one waits. */
+	private boolean present = false;
 
 	private long messagesDue = NEVER;
 	private long followUpDue = NEVER;
@@ -101,19 +130,44 @@ final class Author {
 		return queue.isEmpty() && unfinished == 0 && followUpDue == NEVER;
 	}
 
+	/** Whether the overlap follows the rules of {@code Publisher}, rather than none. */
+	private boolean isLimited() {
+		return settings.overlap && settings.fixes;
+	}
+
+	/** When the next edition is due, or NEVER. */
+	private long dueTime() {
+		if(!isLimited())
+			return unfinished > 0 && !settings.overlap ? NEVER
+				: Math.min(messagesDue, Math.min(followUpDue, presenceDue));
+		int inFlight = unfinished - failed.size();
+		boolean mayOverlap = present && failures == 0 && inFlight < settings.maxInsertsInFlight;
+		if(inFlight > 0 && !mayOverlap)
+			return NEVER;
+		long due = !failed.isEmpty() ? now() : messagesDue != NEVER ? messagesDue
+			: Math.min(followUpDue, inFlight == 0 ? presenceDue : NEVER);
+		return Math.max(due, notBefore);
+	}
+
 	private void reschedule() {
 		if(timer != null)
 			timer.cancel();
 		timer = null;
-		if(stopped || (unfinished > 0 && !settings.overlap))
+		if(stopped)
 			return;
-		long due = Math.min(messagesDue, Math.min(followUpDue, presenceDue));
+		long due = dueTime();
 		if(due == NEVER)
 			return;
 		timer = executor.schedule(new Runnable() {
 			@Override public void run() {
 				timer = null;
-				publish();
+				if(failed.isEmpty()) {
+					publish();
+					return;
+				}
+				long edition = failed.firstKey();
+				Attempt attempt = failed.remove(edition);
+				insertLimited(edition, attempt);
 			}
 		}, Math.max(0, due - now()));
 	}
@@ -134,11 +188,60 @@ final class Author {
 		followUpDue = NEVER;
 		presenceDue = NEVER;
 		unfinished++;
+		if(isLimited()) {
+			insertLimited(nextEdition++, new Attempt(encoded.getBytes(), kind, included));
+			return;
+		}
 		boolean hasMessages = !included.isEmpty();
 		if(settings.overlap)
 			planNext(hasMessages);
 		insert(nextEdition++, encoded.getBytes(), kind, included, hasMessages, 0);
 		reschedule();
+	}
+
+	/** Inserts an edition as {@code Publisher} does, see {@link Settings#fixes}. */
+	private void insertLimited(final long edition, final Attempt attempt) {
+		if(stopped || !recorder.mayInsert())
+			return;
+		final long start = now();
+		final long order = ++insertsStarted;
+		if(edition == nextEdition - 1)
+			followUpDue = attempt.newMessages.isEmpty() ? NEVER : start + Settings.between(random,
+				settings.minFollowUpDelay, settings.maxFollowUpDelay);
+		recorder.insertStarted(name, edition, attempt.kind, attempt.newMessages, start,
+			attempt.bytes.length);
+		String uri = RoomKeys.editionInsertURI(insertURI, room.toString(), edition).toString();
+		transport.insert(uri, attempt.bytes, new Transport.Callback() {
+			@Override public void onDone(Transport.Outcome outcome) {
+				if(stopped)
+					return;
+				recorder.insertEnded(name, edition, attempt.kind, start, now(), outcome.code);
+				if(outcome.isSuccess() || outcome.code == Transport.Outcome.PUT_COLLISION) {
+					unfinished--;
+					present = true;
+					if(failed.isEmpty()) {
+						failures = 0;
+						notBefore = 0;
+					}
+					presenceDue = now() + Settings.between(random, settings.minPresenceInterval,
+						settings.maxPresenceInterval);
+				} else {
+					failed.put(edition, attempt);
+					if(failures == 0 || order > startedAtFailure) {
+						notBefore = now() + retryDelay(failures++);
+						startedAtFailure = insertsStarted;
+					}
+				}
+				reschedule();
+			}
+		});
+		reschedule();
+	}
+
+	private long retryDelay(int failures) {
+		long delay = Math.min(settings.maxRetryDelay,
+			settings.firstRetryDelay << Math.min(failures, 20));
+		return Settings.between(random, delay * 4 / 5, delay * 6 / 5);
 	}
 
 	/** Plans the follow-up and the presence edition after an edition. */
@@ -170,13 +273,11 @@ final class Author {
 					reschedule();
 					return;
 				}
-				long delay = Math.min(settings.maxRetryDelay,
-					settings.firstRetryDelay << Math.min(failures, 20));
 				executor.schedule(new Runnable() {
 					@Override public void run() {
 						insert(edition, bytes, kind, newMessages, hasMessages, failures + 1);
 					}
-				}, Settings.between(random, delay * 4 / 5, delay * 6 / 5));
+				}, retryDelay(failures));
 			}
 		});
 	}

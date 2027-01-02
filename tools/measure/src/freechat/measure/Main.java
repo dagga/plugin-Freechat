@@ -35,9 +35,11 @@ public final class Main {
 		+ "  --author=HOST:PORT --subscriber=HOST:PORT  the FCP ports of two nodes, no default\n"
 		+ "  --out=DIRECTORY     a new directory for the results\n"
 		+ "  --seed=NUMBER       of the schedule, never of the keys (1)\n"
-		+ "  --overlap           do not wait for the end of an insert before the next one\n"
-		+ "  --look-ahead        also request the edition after the awaited one in each round\n"
-		+ "  --no-local-checks   do not look in the datastore between two rounds\n"
+		+ "  Without the next four options, the tool does as the plugin.\n"
+		+ "  --no-overlap        wait for the end of an insert before the next one\n"
+		+ "  --no-look-ahead     do not request the edition after the awaited one in each round\n"
+		+ "  --no-local-checks   do not look in the datastore\n"
+		+ "  --no-fixes          without what the plugin added after the run of 2027-01-02\n"
 		+ "  --text-bytes=N      size of the messages (100)\n"
 		+ "  --max-inserts=N --max-requests=N --max-duration=1h  hard limits of this run\n"
 		+ "  --peers-checked-by-hand  if the nodes refuse to tell their peers\n"
@@ -108,8 +110,9 @@ public final class Main {
 
 	private int measure(boolean load) throws IOException {
 		settings.seed = number("seed", "1", Long.MIN_VALUE, Long.MAX_VALUE);
-		settings.overlap = flag("overlap");
-		settings.lookAhead = flag("look-ahead");
+		settings.overlap = !flag("no-overlap");
+		settings.lookAhead = !flag("no-look-ahead");
+		settings.fixes = !flag("no-fixes");
 		settings.localChecks = !flag("no-local-checks");
 		settings.textBytes = (int)number("text-bytes", "100", 30, 400);
 		if(load) {
