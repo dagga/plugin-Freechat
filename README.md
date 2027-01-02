@@ -2,8 +2,8 @@
 
 Freechat is a chat plugin for [Hyphanet](https://www.hyphanet.org/) (formerly Freenet).
 
-It is a "half-minute chat": a message takes about 20 seconds to reach the other members of a room,
-never as fast as IRC. It uses:
+It is a "half-minute chat": a message usually takes half a minute to a minute to reach the other
+members of a room, never as fast as IRC. It uses:
 
 - the [Web of Trust](https://github.com/hyphanet/plugin-WebOfTrust) plugin for identities and
   spam filtering, like Freetalk, Sone and Freemail;
